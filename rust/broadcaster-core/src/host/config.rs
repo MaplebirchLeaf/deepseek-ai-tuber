@@ -77,6 +77,7 @@ pub struct HostConfig {
     pub policy_library: Value,
     pub mock_provider: bool,
     pub no_audio: bool,
+    pub companion_events_enabled: bool,
 }
 
 fn section<'a>(value: &'a Value, key: &str) -> Result<&'a Value, ConfigError> {
@@ -477,6 +478,8 @@ impl HostConfig {
             return Err(ConfigError::PolicyUnavailable);
         }
         let stage_port = stage_port(&value)?;
+        let companion_events_enabled =
+            flag(section(&value, "companion_events")?, "enabled", false)?;
         if stage_port == port || stage_port == callback_port {
             return Err(ConfigError::InvalidField);
         }
@@ -506,6 +509,7 @@ impl HostConfig {
             policy_library: library,
             mock_provider,
             no_audio,
+            companion_events_enabled,
         })
     }
 }

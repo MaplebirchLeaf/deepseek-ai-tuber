@@ -4,8 +4,9 @@ use super::{
     http::{self, Request, Response},
     load_game_guidance, new_boot_id,
 };
+mod events;
 use crate::{
-    broadcast::{BroadcastStore, InteractionKind, ManualEvent, clock_seconds},
+    broadcast::{BroadcastStore, FeedConnection, InteractionKind, ManualEvent, clock_seconds},
     completion,
     conversation::{
         CompletedTurn, ConversationCore, CoreError, ModelReply, ModelRequest, MusicAction,
@@ -68,6 +69,7 @@ struct App {
     connections: AtomicUsize,
     recent: Mutex<[VecDeque<(String, String)>; 2]>,
     broadcast: Mutex<BroadcastStore>,
+    broadcast_connection: Mutex<(FeedConnection, u64)>,
 }
 fn actor_name(actor: Character) -> &'static str {
     if actor == Character::Pet {
@@ -131,6 +133,9 @@ impl App {
         text: &str,
     ) -> Result<(bool, bool), Response> {
         // This is an operator-only local ingress, never an authoritative platform event.
+        if !self.policy.check(username).allowed || !self.policy.check(text).allowed {
+            return Err(Response::error(422, "private_interaction_rejected"));
+        }
         if ["source", "simulated", "points", "date", "occurred_at"]
             .iter()
             .any(|key| data.get(key).is_some())
@@ -679,9 +684,18 @@ impl App {
                     Ok(value) => Response::ok(value),
                     Err(code) => Response::error(503, code),
                 },
-                "/broadcast/status" => match clock_seconds()
-                    .and_then(|seconds| self.broadcast.lock().unwrap().status(seconds))
-                {
+                "/broadcast/status" => match clock_seconds().and_then(|seconds| {
+                    let mut value = self
+                        .broadcast
+                        .lock()
+                        .unwrap()
+                        .public_status(seconds, &self.policy)?;
+                    let (connection, heartbeat) = *self.broadcast_connection.lock().unwrap();
+                    let effective = connection.with_freshness(heartbeat, seconds);
+                    value["connection"] = json!(effective.connection_label());
+                    value["source_state"] = json!(effective.source_label());
+                    Ok(value)
+                }) {
                     Ok(value) => Response::ok(value),
                     Err(_) => Response::error(503, "broadcast_status_unavailable"),
                 },
@@ -1229,10 +1243,17 @@ pub fn run(mut config: HostConfig) -> Result<(), Box<dyn std::error::Error>> {
         connections: AtomicUsize::new(0),
         recent: Mutex::new([VecDeque::new(), VecDeque::new()]),
         broadcast: Mutex::new(broadcast),
+        broadcast_connection: Mutex::new((FeedConnection::Disconnected, 0)),
     });
     let engine = {
         let app = app.clone();
         thread::spawn(move || conversation_loop(app))
+    };
+    let event_source = if app.config.companion_events_enabled {
+        let app = app.clone();
+        Some(thread::spawn(move || events::poll_loop(app)))
+    } else {
+        None
     };
     eprintln!("rust_broadcaster_ready");
     while app.running.load(Ordering::SeqCst) {
@@ -1260,5 +1281,8 @@ pub fn run(mut config: HostConfig) -> Result<(), Box<dyn std::error::Error>> {
     app.reject_pending("core_stopped");
     app.worker.lock().unwrap().close();
     let _ = engine.join();
+    if let Some(source) = event_source {
+        let _ = source.join();
+    }
     Err(io::Error::other("capability_owner_stopped").into())
 }

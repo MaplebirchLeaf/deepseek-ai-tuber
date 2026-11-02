@@ -46,13 +46,15 @@
     function render(raw) {
       const envelope = record(raw), data = envelope.code === 200 ? record(envelope.data) : {};
       const connected = data.connection === "connected", today = record(data.today), simulation = record(data.simulation);
-      connection.textContent = connected ? "已连接" : "待接入";
+      const source = text(data.source_state, 24), waiting = source === "attached" || source === "waiting_live";
+      const pending = waiting ? "待开播" : "待接入";
+      connection.textContent = connected ? "已连接" : source === "attached" ? "已加载" : pending;
       moments.dataset.connection = connected ? "connected" : "disconnected";
       const date = text(data.date, 10);
       day.textContent = /^\d{4}-\d{2}-\d{2}$/.test(date) && data.timezone === "Asia/Shanghai" ? `${date.slice(5).replace("-", "/")} · 每日累计` : "每日累计";
       for (const [view, key] of [[food, "fish_food"], [entries, "entries"]]) {
         const actual = count(today[key]), test = count(simulation[key]);
-        view.value.textContent = connected && actual !== null ? numberLabel(actual) : "待接入";
+        view.value.textContent = connected && actual !== null ? numberLabel(actual) : pending;
         view.simulation.hidden = test === null || test === 0;
         view.simulation.textContent = test !== null && test > 0 ? `本地模拟 ${numberLabel(test)}` : "";
       }
@@ -90,7 +92,8 @@
         }
       simulated.hidden = !hasSimulation;
       if (!recent.children.length)
-        recent.append(element("li", "bh-empty", connected ? "等待下一条互动" : `互动通道待接入
+        recent.append(element("li", "bh-empty", connected ? "等待下一条互动" : waiting ? `桥接已加载
+等待公开直播事件` : `互动通道待接入
 收到后在这里留下回执`));
     }
     render(null);

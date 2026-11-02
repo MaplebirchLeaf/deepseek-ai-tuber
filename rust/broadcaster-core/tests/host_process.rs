@@ -334,6 +334,51 @@ fn broadcast_status_is_stage_readonly_and_manual_events_never_become_real() {
 }
 
 #[test]
+fn historical_and_new_public_receipts_are_guarded_and_no_http_real_ingress_exists() {
+    let mut host = Host::new();
+    let mut profile: Value = serde_json::from_slice(&fs::read(&host.profile).unwrap()).unwrap();
+    profile["content_safety"] = json!({"private_terms":["PRIVATE_CANARY"]});
+    profile["companion_events"] = json!({"enabled":true});
+    fs::write(&host.profile, serde_json::to_vec(&profile).unwrap()).unwrap();
+    host.migrate();
+    let db = Connection::open(&host.database).unwrap();
+    db.execute_batch("INSERT INTO broadcast_events(source,event_id,kind,occurred_at,day_key,username,text,quantity,points,simulated) VALUES('manual','historical','comment',1,strftime('%Y-%m-%d','now','+8 hours'),'观众','PRIVATE_CANARY',1,0,1)").unwrap();
+    host.start();
+    let (code, status) = host.request("GET", "/broadcast/status", Value::Null);
+    assert_eq!(code, 200);
+    assert_eq!(status["data"]["connection"], "disconnected");
+    assert!(!status.to_string().contains("PRIVATE_CANARY"));
+    assert_eq!(
+        host.request(
+            "POST",
+            "/broadcast/events",
+            json!({"source":"official","simulated":false})
+        )
+        .0,
+        404
+    );
+    assert_eq!(host.control("resume").0, 200);
+    assert_eq!(
+        host.request(
+            "POST",
+            "/send",
+            json!({"type":"comment","data":{"username":"观众","content":"PRIVATE_CANARY"}})
+        )
+        .0,
+        422
+    );
+    let (_, status) = host.request("GET", "/broadcast/status", Value::Null);
+    assert!(!status.to_string().contains("PRIVATE_CANARY"));
+    assert_eq!(
+        db.query_row("SELECT COUNT(*) FROM broadcast_events", [], |row| row
+            .get::<_, i64>(0))
+            .unwrap(),
+        1
+    );
+    assert_eq!(host.status()["model_requests"], 0);
+}
+
+#[test]
 fn actual_mock_host_preserves_legacy_memory_and_handles_operator_lifecycle() {
     let mut host = Host::new();
     let profile = fs::read(&host.profile).unwrap();

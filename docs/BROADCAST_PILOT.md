@@ -1,6 +1,6 @@
 # 试播画面的互动数据
 
-当前 Rust 核心已提供 `GET /broadcast/status`，舞台显示以下三个组件。**真实平台事件入口尚未接通，`connection` 固定为 `disconnected`。** 界面因此显示“待接入”，不能把本地演示称为真实观众互动。
+Rust 核心通过 `GET /broadcast/status` 提供以下三个组件的数据。事件适配默认关闭，`connection=disconnected`。启用后只有官方伴侣的当前公开房间、开播状态和新鲜心跳均核实，才返回 `connection=connected`；`source_state` 另提供 `disconnected|attached|waiting_live|live`，其中桥接附着、等待开播均不表示正在直播，过期心跳转断开。2026-11-03 本机已安装版本限定适配并启用生产轮询，暂停状态稳定为 `attached`，未新增模型或合成请求；**真实观众聊天、礼物与进场仍需公开测试验收**，不能把管道就绪称为平台事件已经收通。
 
 | 组件 | 当前含义 |
 | --- | --- |
@@ -12,10 +12,12 @@
 
 同一 `(source,event_id)` 只记一次，重复请求不会覆盖原数量、日期或内容，也不会再次安排模型回复。不提供事件 ID 时由服务端生成；需要安全重试的调用方应复用原事件 ID。事件记录与回复调度分开：暂停、限流或队列拒绝回复，不等于事件没有收到。
 
+可信事件由 Rust 主动从受管 worker 的 `broadcast.poll` 获取，数据库事务成功后才 `broadcast.ack`；没有浏览器可写的真实来源入口。真实礼物的累计量通过持久去重和组合高水位换算为正增量，重复结束回执、旧累计量和连接器重启不重复加分。来源实例 ID 不参与持久去重；昵称不作为观众身份，缺稳定平台 ID 的消息使用单事件会话。公开文本先按完整原文检查再截断，禁止内容不展示、不排回复；合法礼物与进场事实仍可计数。历史公开回执也按当前策略重新检查。
+
 日期按配置时区 `Asia/Shanghai` 每天零点划分，当前接收时间使用 UTC+08:00；00:00 后查询切换到新日，旧记录保留。近期接口最多返回当日 5 条，舞台最多展示 2 条。后台重启保留已落库事件，浏览器刷新不会增加计数。
 
-账本复用原 `events.db`，显式迁移前先备份，仅新增 `broadcast_events` 表及索引，不改旧问答或遗留礼物表，也不使用可清理的 `runtime_records` 日志计数。统计写入失败时不停止普通对话；统计读取失败则显示待接入，不用假数字补齐。舞台只获歌曲状态和互动快照的 GET 权限，不获运行控制权限。
+账本复用原 `events.db`，显式迁移前先备份；新增 `broadcast_events`、`broadcast_ingress_seen`、`broadcast_combo_totals` 及所需索引，不改旧问答或遗留礼物表，也不使用可清理的 `runtime_records` 日志计数。统计写入失败时不停止普通对话，真实批次不确认以便重发；统计读取失败则显示待接入，不用假数字补齐。舞台只获歌曲状态和互动快照的 GET 权限，不获运行控制权限。
 
-后续真实接入还需要可信平台适配器、稳定事件 ID、连击数量增量处理和实际收发验证；登录直播伴侣或取得推流画面本身不等于这些入口已经接通。本片的 SQLite、Mock HTTP 和浏览器验证不能代替公开观众、真实礼物和进场链路的验收。
+首次正式接入仍须安装并核验相应版本的本机适配器，再验证公开房间的真实事件；登录直播伴侣或取得推流画面本身不等于事件入口已经接通。本片的 SQLite、Mock HTTP 和浏览器验证不能代替公开观众、真实礼物和进场链路的验收。
 
 实现与回归：[Rust 账本](../rust/broadcaster-core/src/broadcast.rs)、[Host 接线](../rust/broadcaster-core/src/host/runner.rs)、[舞台组件](../src/stage/broadcast-hud.ts)、[SQLite 测试](../rust/broadcaster-core/tests/broadcast.rs)、[真实 Mock 进程测试](../rust/broadcaster-core/tests/host_process.rs)。
