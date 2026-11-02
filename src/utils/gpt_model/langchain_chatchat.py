@@ -22,7 +22,6 @@ def extract_and_parse_json(data_string):
             return None
     
 # from utils.common import Common
-# from utils.logger import Configure_logger
 
 
 class Langchain_ChatChat:
@@ -30,7 +29,6 @@ class Langchain_ChatChat:
         # self.common = Common()
         # 日志文件路径
         # file_path = "./log/log-" + self.common.get_bj_time(1) + ".txt"
-        # Configure_logger(file_path)
 
         self.api_ip_port = data["api_ip_port"]
         self.chat_type = data["chat_type"]
@@ -191,4 +189,3 @@ if __name__ == '__main__':
     elif data["chat_type"] == "搜索引擎":  
         logger.info(langchain_chatchat.get_resp("伊卡洛斯是谁"))
         logger.info(langchain_chatchat.get_resp("伊卡洛斯的英文名"))
-    

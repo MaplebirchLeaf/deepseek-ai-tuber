@@ -2,7 +2,6 @@
 # their implementation language or claim a runtime performance improvement.
 Live2D/js/bundle.songroom-lipsync.js linguist-generated=true
 Live2D/js/jquery.min.js linguist-vendored=true
-Live2D/font/iconfont.js linguist-generated=true
 Live2D/font/iconfont.css linguist-generated=true
 Live2D/js/stage-performance.js linguist-generated=true
 Live2D/js/stage-client.js linguist-generated=true

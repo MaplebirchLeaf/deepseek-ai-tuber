@@ -1701,7 +1701,6 @@ if __name__ == "__main__":
     config = Config(config_path)
     # 日志文件路径
     log_path = "./log/log-" + common.get_bj_time(1) + ".txt"
-    # Configure_logger(log_path)
 
     platform = config.get("platform")
 
