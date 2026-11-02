@@ -55,7 +55,7 @@ jobs:
           npm exec --yes --package=typescript@6.0.3 -- tsc --project src/stage/tsconfig.json --noEmit
           bun tools/build_admin.mjs --check
           bun tools/build_stage.mjs --check
-          node --test tests/js/*.test.cjs
+          node --test tests/js/*.test.cjs tools/companion_events/tests/*.test.cjs
 
       # PyAudio 在 Linux 上没有预编译 wheel，需要 portaudio 开发头文件现编
       # 游戏截图裁剪使用 FFmpeg；隔离显示边界检查先核验 Xwayland/xauth/xdpyinfo。
@@ -92,7 +92,9 @@ jobs:
           cargo run --release --locked --manifest-path rust/broadcaster-core/Cargo.toml --example mock_conversation
 
       - name: Unit tests
-        run: python -m pytest
+        run: |
+          python -m pytest
+          python -m unittest discover -s tools/companion_events/tests -p 'test_*.py'
 
       - name: Offline launcher and capability smoke
         run: python tools/smoke_test.py

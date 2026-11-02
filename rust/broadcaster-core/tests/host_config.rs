@@ -85,6 +85,7 @@ fn preserves_personas_existing_context_and_distinct_roles_without_writes() {
     assert!(c.runtime_storage_enabled);
     assert_eq!(c.model, "configured-model");
     assert!(!c.core.music_tools);
+    assert!(!c.companion_events_enabled);
     assert!(c.core.music_actions.is_empty());
     assert_eq!(fs::read(&f.database).unwrap(), before);
     assert_eq!(fs::read(&f.config).unwrap(), profile);
@@ -92,6 +93,21 @@ fn preserves_personas_existing_context_and_distinct_roles_without_writes() {
         c.origins,
         ["http://127.0.0.1:8081", "http://127.0.0.1:8082"]
     );
+}
+
+#[test]
+fn companion_ingress_requires_an_explicit_bool_without_retaining_owner_secrets() {
+    let f = Fixture::new();
+    let mut value = f.base();
+    value["companion_events"] =
+        json!({"enabled":true,"owner_file":"PRIVATE_OWNER_PATH","token":"PRIVATE_CANARY"});
+    f.write(&value);
+    assert!(f.load().unwrap().companion_events_enabled);
+    for invalid in [json!(1), json!("true"), Value::Null] {
+        value["companion_events"]["enabled"] = invalid;
+        f.write(&value);
+        assert!(matches!(f.load(), Err(ConfigError::InvalidField)));
+    }
 }
 
 #[test]

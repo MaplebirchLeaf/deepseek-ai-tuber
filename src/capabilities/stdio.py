@@ -22,6 +22,7 @@ PARAMETERS = {
     'music.play': ENVELOPE | {'query'}, 'music.skip': ENVELOPE, 'music.stop': ENVELOPE,
     'music.volume': ENVELOPE | {'percent'}, 'music.status': OWNER, 'game.status': OWNER,
     'speech.status': OWNER,
+    'broadcast.poll': OWNER, 'broadcast.ack': OWNER | {'batch_id'},
     'game.control': ENVELOPE | GAME_GENERATION | {'action'}, 'game.observe': ENVELOPE | GAME_GENERATION,
     'game.move': ENVELOPE | GAME_GENERATION | {'x', 'y'}, 'game.click': ENVELOPE | GAME_GENERATION | {'x', 'y'},
     'game.drag': ENVELOPE | GAME_GENERATION | {'fromX', 'fromY', 'toX', 'toY'},
@@ -49,6 +50,7 @@ class Worker:
         self.ports, self.write = ports, write
         self._output = asyncio.Lock()
         self.provider_task = self.game_task = self.synthesis_task = None
+        self.broadcast_task = None
         self.assets = {}
         self.closed = False
         self._registered_boot = None
@@ -101,10 +103,35 @@ class Worker:
                                            'synthesis': 'synthesis_failed'}[operation])
 
     def revoke_background(self):
-        for task in (self.provider_task, self.game_task, self.synthesis_task):
+        for task in (self.provider_task, self.game_task, self.synthesis_task, self.broadcast_task):
             if task is not None and not task.done(): task.cancel()
         self.ports.game_mode = 'manual'
         self.ports.game_epoch += 1
+
+    async def broadcast_query(self, rpc, data):
+        try:
+            loop=asyncio.get_running_loop(); future=loop.create_future()
+            def execute():
+                try:
+                    value = self.ports.broadcast.poll() if data['op']=='broadcast.poll' else self.ports.broadcast.ack(data['batch_id'])
+                    error = None
+                except Exception as caught: value, error = None, caught
+                def finish():
+                    if future.done(): return
+                    if error is None: future.set_result(value)
+                    else: future.set_exception(error)
+                try: loop.call_soon_threadsafe(finish)
+                except RuntimeError: pass
+            threading.Thread(target=execute,name='bounded-broadcast-query',daemon=True).start()
+            result=await future
+            self.ports.executor.check_owner(data['boot_id'],data['epoch'],data['actor'])
+            await self.reply(rpc,result=result)
+        except asyncio.CancelledError:
+            await self.reply(rpc,error='cancelled')
+        except CapabilityRejected as error:
+            await self.reply(rpc,error=error.code)
+        except Exception:
+            await self.reply(rpc,error='broadcast_source_unavailable')
 
     def register_asset(self, file_path):
         if type(file_path) is not str or len(self.assets)>=64: raise CapabilityRejected('invalid_asset')
@@ -142,6 +169,14 @@ class Worker:
                 executor.check_owner(data['boot_id'], data['epoch'], data['actor'])
                 if op == 'speech.status': result = self.ports.speech_status()
                 else: result = self.ports.music('status', {}) if op == 'music.status' else self.ports.game_status()
+            elif op in ('broadcast.poll','broadcast.ack'):
+                executor.check_owner(data['boot_id'],data['epoch'],data['actor'])
+                if data['actor']!='main': raise CapabilityRejected('invalid_actor')
+                if self.broadcast_task is not None and not self.broadcast_task.done(): raise CapabilityRejected('broadcast_busy')
+                if op=='broadcast.ack' and (type(data['batch_id']) is not str or not 1<=len(data['batch_id'])<=96 or any(ord(c)<32 or ord(c)==127 for c in data['batch_id'])):
+                    raise CapabilityRejected('invalid_broadcast_batch')
+                self.broadcast_task=asyncio.create_task(self.broadcast_query(rpc,data))
+                return
             elif op in ('speech.enqueue', 'speech.priority'):
                 result = asdict(executor.enqueue_speech(self.envelope(data), data['text'],
                     priority='high' if op == 'speech.priority' else 'normal'))
@@ -198,7 +233,8 @@ class Worker:
     async def close(self):
         self.closed = True
         self.revoke_background()
-        await asyncio.gather(*(task for task in (self.provider_task, self.game_task, self.synthesis_task)
+        self.ports.broadcast.close()
+        await asyncio.gather(*(task for task in (self.provider_task, self.game_task, self.synthesis_task, self.broadcast_task)
                                if task is not None), return_exceptions=True)
         self.assets.clear()
         self.ports.close()

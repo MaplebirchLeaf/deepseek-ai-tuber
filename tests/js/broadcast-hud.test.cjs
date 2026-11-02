@@ -74,3 +74,18 @@ test('oversized or invalid data is pending and unknown statuses never imply succ
   const tooBig=mount(async()=>({ok:true,text:async()=>' '.repeat(32769)}));await flush();
   assert.equal(tooBig.nodes.get('broadcast-hud').querySelector('.bh-value').textContent,'待接入');tooBig.event('pagehide');
 });
+
+
+test('attached and waiting-live states do not display real counters until live and reset on disconnect',async()=>{
+  let current=payload({source_state:'attached',today:{fish_food:99,entries:88}});
+  const h=mount(async()=>response(current));await flush();const root=h.nodes.get('broadcast-hud');
+  assert.deepEqual(root.querySelectorAll('.bh-value').map(n=>n.textContent),['待开播','待开播']);
+  assert.equal(root.querySelector('.bh-connection').textContent,'已加载');
+  assert.match(root.querySelector('.bh-empty').textContent,/等待公开直播事件/);
+  current=payload({source_state:'waiting_live'});await h.clock.advance(3000);
+  assert.equal(root.querySelector('.bh-connection').textContent,'待开播');
+  current=payload({connection:'connected',source_state:'live',today:{fish_food:2,entries:3}});await h.clock.advance(3000);
+  assert.deepEqual(root.querySelectorAll('.bh-value').map(n=>n.textContent),['2','3']);
+  current=payload({source_state:'disconnected',today:{fish_food:2,entries:3}});await h.clock.advance(3000);
+  assert.deepEqual(root.querySelectorAll('.bh-value').map(n=>n.textContent),['待接入','待接入']);h.event('pagehide');
+});

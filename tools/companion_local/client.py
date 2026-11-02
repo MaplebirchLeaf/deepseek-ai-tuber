@@ -3,6 +3,7 @@
 """One allowlisted local companion call. --validate-only never launches Wine."""
 import argparse
 import json
+import math
 import ntpath
 import os
 from pathlib import Path
@@ -35,17 +36,45 @@ def loopback_payload(value):
                     for key, wanted in expected.items()),
             'Source payload must equal the fixed loopback test preset.')
 
+def manual_tuning_patch(value, resolution):
+    message = 'Manual tuning must contain exactly the matching 1080p resolution and integer 30 fps.'
+    require(isinstance(value, str), message)
+    def unique_fields(pairs):
+        result = dict(pairs)
+        require(len(result) == len(pairs), message)
+        return result
+    try:
+        patch = json.loads(value, object_pairs_hook=unique_fields)
+    except (ValueError, RecursionError):
+        raise ValueError(message) from None
+    require(isinstance(patch, dict) and set(patch) == {'resolution','fps'}
+            and isinstance(patch['resolution'], list)
+            and all(type(v) is int for v in patch['resolution'])
+            and patch['resolution'] == resolution
+            and type(patch['fps']) is int and patch['fps'] == 30, message)
+
 def validate(value):
     require(isinstance(value, dict) and set(value) == {'method','args'}, 'Use exactly method and args.')
     method, args = value['method'], value['args']
     require(isinstance(method, str) and isinstance(args, list), 'Invalid method/args types.')
     if method in ('getVideoFormats','stopRecord'):
         require(args == [], 'This method takes no arguments.')
-    elif method in ('getSourceData','setCurrentActiveSource'):
-        require(len(args) == (1 if method == 'getSourceData' else 2), 'Invalid source arguments.')
+    elif method in ('getSourceData','getAudioData','setCurrentActiveSource'):
+        require(len(args) == (2 if method == 'setCurrentActiveSource' else 1), 'Invalid source arguments.')
         source_id(args[0])
         if method == 'setCurrentActiveSource':
             require(type(args[1]) is int and args[1] == 0, 'Only canvas 0 is allowed.')
+    elif method == 'updateSourceAudio':
+        require(len(args) == 3 and args[2] is True, 'Only source audio may change.')
+        source_id(args[0])
+        patch = args[1]
+        require(isinstance(patch, dict), 'One finite source audio patch is required.')
+        output_only = (set(patch) == {'monitorType'} and type(patch['monitorType']) is int
+                       and patch['monitorType'] == 1)
+        bounded_delay = (set(patch) == {'syncOffset'} and type(patch['syncOffset']) is int
+                         and 0 <= patch['syncOffset'] <= 900)
+        require(output_only or bounded_delay,
+                'Use output-only monitoring or an integer source delay of 0–900 ms, separately.')
     elif method == 'updateSource':
         require(len(args) == 3 and args[0] == 'onlineMedia', 'Only onlineMedia reload is allowed.')
         source_id(args[1])
@@ -83,11 +112,15 @@ def validate(value):
     elif method == 'updateSettings':
         require(len(args) == 1 and isinstance(args[0], dict) and bool(args[0]), 'One nonempty settings object required.')
         changes = args[0]
-        require(set(changes) <= {'resolution','fps','recordFolder','videoSaveFormat'}, 'Only local video/record settings may change.')
+        require(set(changes) <= {'resolution','fps','recordFolder','videoSaveFormat','smartRecommendTuningPatchJson'}, 'Only local video/record settings may change.')
         if 'resolution' in changes:
             require(changes['resolution'] in ([1920,1080],[1080,1920]) and all(type(v) is int for v in changes['resolution']), 'Only 1080p canvas dimensions are allowed.')
         if 'fps' in changes:
             require(type(changes['fps']) is int and changes['fps'] == 30, 'Only 30 fps is allowed.')
+        if 'smartRecommendTuningPatchJson' in changes:
+            require('resolution' in changes and 'fps' in changes,
+                    'Manual tuning requires resolution and fps in the same patch.')
+            manual_tuning_patch(changes['smartRecommendTuningPatchJson'], changes['resolution'])
         if 'videoSaveFormat' in changes:
             require(changes['videoSaveFormat'] == 'mkv', 'Only local MKV recording is allowed.')
         if 'recordFolder' in changes:
@@ -116,7 +149,30 @@ def app_running(prefix):
             continue
     return False
 
+def audio_settings(data):
+    require(isinstance(data, dict), 'Audio properties must be an object.')
+    result = {}
+    for key in ('volume','balancing','monitorType','syncOffset','isDownmixMono'):
+        if key not in data:
+            continue
+        value = data[key]
+        valid = type(value) in (int, float) and math.isfinite(value)
+        if key == 'monitorType':
+            valid = type(value) is int and 0 <= value <= 3
+        elif key == 'isDownmixMono':
+            valid = type(value) is bool
+        require(valid, 'Invalid public audio property.')
+        result[key] = value
+    return result
+
 def filtered(method, args, data):
+    if method == 'getAudioData':
+        if data is None:
+            return None
+        result = audio_settings(data)
+        if 'setting' in data:
+            result['setting'] = audio_settings(data['setting'])
+        return result
     if method == 'getSourceData' and isinstance(data, str):
         item = json.loads(data)
         require(isinstance(item, dict), 'Source reply is not an object.')
@@ -124,7 +180,7 @@ def filtered(method, args, data):
         result = {k:item[k] for k in ('type','name','viewIndex','secondSource','liveScene','transform','clip') if k in item}
         result['payload'] = {k:payload[k] for k in ('hardwareDecode','bufferSize','timeout','activeRestartPlay','playEndNoDisplay','linearAlpha','colorRange') if k in payload}
         result['loopback_url_matches'] = payload.get('url') == UDP
-        result['audio_setting'] = payload.get('audio',{}).get('setting',{})
+        result['audio_setting'] = audio_settings(payload.get('audio',{}).get('setting',{}))
         return result
     if method == 'CANVAS_CALL':
         kind = args[0]['path'][0]

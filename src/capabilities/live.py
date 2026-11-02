@@ -36,6 +36,8 @@ class MediaPorts:
         self.game_generation = 0
         self._game_slot = threading.Lock()
         self._synthesis_slot = threading.Lock()
+        from .broadcast_adapter import BroadcastAdapter
+        self.broadcast = BroadcastAdapter(self.root, None if mock else config)
         self.runtime = RuntimeControl({'start_paused': True})
         self.songs = self.game = None
         if mock:
@@ -176,6 +178,7 @@ class MediaPorts:
 
     def close(self):
         self.game_mode = 'manual'; self.game_epoch += 1
+        self.broadcast.close()
         try:
             if self.songs is not None: self.songs.control('stop')
         finally:
