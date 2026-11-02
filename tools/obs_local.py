@@ -1,4 +1,4 @@
-"""Authenticated OBS local-recording helper. No streaming requests are exposed."""
+"""Authenticated OBS helper; streaming control is restricted to fixed local SRT."""
 import argparse
 import asyncio
 import base64
@@ -15,9 +15,17 @@ import requests
 import websockets
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from tools.stream_audio import SINK, enable as enable_quiet, settings as audio_settings, status as audio_route_status
+from tools.companion_local.relay import CALLER_URL as LOCAL_ENCODED_URL
 
 CREDENTIALS = Path.home() / '.config/dafeiyu/obs-local.json'
 _REQUEST_TIMEOUT = 15
+_STREAM_STATE_TIMEOUT = 15
+LOCAL_ENCODED_PROFILE = '伴侣本地采集'
+_STREAM_STATES = {
+    'OBS_WEBSOCKET_OUTPUT_STARTING', 'OBS_WEBSOCKET_OUTPUT_STARTED',
+    'OBS_WEBSOCKET_OUTPUT_STOPPING', 'OBS_WEBSOCKET_OUTPUT_STOPPED',
+    'OBS_WEBSOCKET_OUTPUT_RECONNECTING', 'OBS_WEBSOCKET_OUTPUT_RECONNECTED',
+}
 
 
 class OBS:
@@ -27,7 +35,7 @@ class OBS:
         try:
             hello = json.loads(await self.ws.recv())['d']
             auth = hello.get('authentication')
-            identify = {'rpcVersion': 1, 'eventSubscriptions': 1 << 16}
+            identify = {'rpcVersion': 1, 'eventSubscriptions': (1 << 16) | 64}
             if auth:
                 secret = base64.b64encode(hashlib.sha256((settings['password'] + auth['salt']).encode()).digest()).decode()
                 identify['authentication'] = base64.b64encode(hashlib.sha256((secret + auth['challenge']).encode()).digest()).decode()
@@ -42,12 +50,17 @@ class OBS:
         self.audio_peaks = {}
         self._pending = {}
         self._receiver_error = None
+        self.output_control_lock = asyncio.Lock()
+        self._stream_sequence = 0
+        self._stream_state = None
+        self._stream_changed = asyncio.Event()
         self._receiver = asyncio.create_task(self._receive())
         return self
 
     async def __aexit__(self, *args):
         if self._receiver_error is None:
             self._receiver_error = RuntimeError('OBS connection closed')
+        self._stream_changed.set()
         self._receiver.cancel()
         await asyncio.gather(self._receiver, return_exceptions=True)
         await self.ws.close()
@@ -61,6 +74,11 @@ class OBS:
                 if value['op'] == 5:
                     event = value['d']
                     self.events.append(event)
+                    if event.get('eventType') == 'StreamStateChanged':
+                        state = event.get('eventData', {}).get('outputState')
+                        self._stream_sequence += 1
+                        self._stream_state = state if isinstance(state, str) and state in _STREAM_STATES else 'unknown'
+                        self._stream_changed.set()
                     if event.get('eventType') == 'InputVolumeMeters':
                         for item in event['eventData']['inputs']:
                             peak = max((channel[1] for channel in item.get('inputLevelsMul', [])), default=0)
@@ -76,6 +94,7 @@ class OBS:
         finally:
             if self._receiver_error is None:
                 self._receiver_error = RuntimeError('OBS connection closed')
+            self._stream_changed.set()
             for future in self._pending.values():
                 if not future.done():
                     future.set_exception(self._receiver_error)
@@ -84,6 +103,10 @@ class OBS:
         # This helper intentionally has no general-purpose CLI request passthrough.
         if ('Stream' in request and request != 'GetStreamStatus') or 'VirtualCam' in request:
             raise ValueError('Only local scene and recording operations are allowed')
+        return await self._exchange(request, data)
+
+    async def _exchange(self, request, data=None):
+        """Transport primitive; callers must expose only their fixed validated operations."""
         if self._receiver_error is not None:
             raise RuntimeError('OBS connection unavailable') from self._receiver_error
         rid = str(uuid.uuid4())
@@ -105,6 +128,103 @@ class OBS:
                 future.cancel()
             elif not future.cancelled():
                 future.exception()  # Also retrieve errors if send() failed first.
+
+    @property
+    def stream_state(self):
+        return self._stream_state
+
+    def mark_stream_state(self):
+        if self._receiver_error is not None:
+            raise RuntimeError('OBS connection unavailable') from self._receiver_error
+        return self._stream_sequence
+
+    async def wait_stream_state(self, state, *, after, timeout=None):
+        """Wait for an exact new stream terminal event on this connection."""
+        timeout = _STREAM_STATE_TIMEOUT if timeout is None else timeout
+        if (state not in ('OBS_WEBSOCKET_OUTPUT_STARTED', 'OBS_WEBSOCKET_OUTPUT_STOPPED')
+                or type(after) is not int or not 0 <= after <= self._stream_sequence
+                or type(timeout) not in (int, float) or not 0 < timeout <= 30):
+            raise ValueError('Invalid OBS stream state wait')
+        deadline = asyncio.get_running_loop().time() + timeout
+        while True:
+            if self._receiver_error is not None:
+                raise RuntimeError('OBS connection unavailable') from self._receiver_error
+            if self._stream_state == 'unknown':
+                raise RuntimeError('OBS stream state unknown')
+            if self._stream_sequence > after and self._stream_state == state:
+                return
+            self._stream_changed.clear()
+            remaining = deadline - asyncio.get_running_loop().time()
+            if remaining <= 0:
+                raise asyncio.TimeoutError('OBS local stream state did not complete')
+            await asyncio.wait_for(self._stream_changed.wait(), remaining)
+
+    async def _local_encoded_snapshot(self):
+        profile = await self.call('GetProfileList')
+        service = await self._exchange('GetStreamServiceSettings')
+        settings = service.get('streamServiceSettings')
+        if (profile.get('currentProfileName') != LOCAL_ENCODED_PROFILE
+                or service.get('streamServiceType') != 'rtmp_custom'
+                or not isinstance(settings, dict)
+                or settings.get('server') != LOCAL_ENCODED_URL
+                or settings.get('key') != '' or settings.get('use_auth') is not False
+                or settings.get('username') != '' or settings.get('password') != ''):
+            raise RuntimeError('OBS local encoded target rejected')
+        status = await self.call('GetStreamStatus')
+        recording = await self.call('GetRecordStatus')
+        active = status.get('outputActive')
+        if (type(active) is not bool or status.get('outputReconnecting') is not False
+                or recording.get('outputActive') is not False):
+            raise RuntimeError('OBS local output status unknown or conflicting')
+        state = self._stream_state
+        if (state not in (None, 'OBS_WEBSOCKET_OUTPUT_STARTED', 'OBS_WEBSOCKET_OUTPUT_STOPPED',
+                          'OBS_WEBSOCKET_OUTPUT_RECONNECTED')
+                or state == 'OBS_WEBSOCKET_OUTPUT_STOPPED' and active
+                or state in ('OBS_WEBSOCKET_OUTPUT_STARTED', 'OBS_WEBSOCKET_OUTPUT_RECONNECTED') and not active):
+            raise RuntimeError('OBS local stream is not in a stable state')
+        return active
+
+    async def local_encoded_stream(self, action):
+        """Control only the fixed local encoded SRT target, with no URL input.
+
+        Requires an exclusive owner session: OBS has no atomic service-check and
+        start operation. Checks before/after a command do not prevent concurrent
+        external UI changes. Terminal events are logical lifecycle notifications,
+        not a native-resource teardown barrier. No automatic retry is performed.
+        """
+        if action not in ('status', 'start', 'stop'):
+            raise ValueError('Unsupported local encoded stream action')
+        async with self.output_control_lock:
+            try:
+                active = await self._local_encoded_snapshot()
+                route = audio_route_status()
+                muted = route.get('physical_outputs_muted')
+                if type(muted) is not bool or action == 'start' and not muted:
+                    raise RuntimeError('OBS local physical audio status rejected')
+                if action != 'status':
+                    expected = action == 'start'
+                    # Re-read the target immediately before any side effect.
+                    active = await self._local_encoded_snapshot()
+                    if expected and audio_route_status().get('physical_outputs_muted') is not True:
+                        raise RuntimeError('OBS local physical audio status rejected')
+                    if active is not expected:
+                        mark = self.mark_stream_state()
+                        await self._exchange('StartStream' if expected else 'StopStream')
+                        target = 'OBS_WEBSOCKET_OUTPUT_STARTED' if expected else 'OBS_WEBSOCKET_OUTPUT_STOPPED'
+                        await self.wait_stream_state(target, after=mark)
+                    active = await self._local_encoded_snapshot()
+                    if active is not expected:
+                        raise RuntimeError('OBS local encoded state readback rejected')
+                    muted = audio_route_status().get('physical_outputs_muted')
+                    if type(muted) is not bool or expected and not muted:
+                        raise RuntimeError('OBS local physical audio status rejected')
+                return {'local_encoded_output': active, 'target_matches': True,
+                        'public_stream_active': False, 'recording_active': False,
+                        'physical_outputs_muted': muted}
+            except asyncio.TimeoutError:
+                raise asyncio.TimeoutError('OBS 本地编码输出切换超时。') from None
+            except Exception:
+                raise RuntimeError('OBS 本地编码输出未完成验证或切换。') from None
 
 
 async def sync_audio_source(obs, quiet):
