@@ -54,3 +54,82 @@ def test_public_stream_operations_remain_rejected():
     for method in ('startStream', 'startTransmitStream', 'setSourceData', 'restartSource'):
         with pytest.raises(ValueError):
             client.validate({'method': method, 'args': []})
+
+
+SOURCE_ID = '5eca679b-ec78-462a-9186-17d2fa119c90'
+
+
+def test_audio_read_and_output_only_patch_preserve_the_request():
+    for request in (
+        {'method': 'getAudioData', 'args': [SOURCE_ID]},
+        {'method': 'updateSourceAudio', 'args': [SOURCE_ID, {'monitorType': 1}, True]},
+    ):
+        before = deepcopy(request)
+        assert client.validate(request) == (request['method'], request['args'])
+        assert request == before
+
+
+@pytest.mark.parametrize('args', [
+    [SOURCE_ID, {'monitorType': 0}, True],
+    [SOURCE_ID, {'monitorType': 2}, True],
+    [SOURCE_ID, {'monitorType': 3}, True],
+    [SOURCE_ID, {'monitorType': True}, True],
+    [SOURCE_ID, {'monitorType': 1.0}, True],
+    [SOURCE_ID, {'monitorType': 1, 'syncOffset': 3000}, True],
+    [SOURCE_ID, {'monitorType': 1, 'outputDeviceId': 'device'}, True],
+    [SOURCE_ID, {'monitorType': 1}, False],
+    [SOURCE_ID, {'monitorType': 1}, 1],
+    [SOURCE_ID, {'monitorType': 1}, True, False],
+    ['not-a-source-uuid', {'monitorType': 1}, True],
+])
+def test_audio_route_patch_cannot_expand_fields_or_target_non_sources(args):
+    with pytest.raises(ValueError):
+        client.validate({'method': 'updateSourceAudio', 'args': args})
+
+
+@pytest.mark.parametrize('args', [[], ['bad'], [SOURCE_ID, True]])
+def test_audio_read_requires_exactly_one_source_uuid(args):
+    with pytest.raises(ValueError):
+        client.validate({'method': 'getAudioData', 'args': args})
+
+
+def test_audio_readback_projects_only_public_scalar_properties():
+    setting = {'volume': 1, 'balancing': 0.5, 'monitorType': 1,
+               'syncOffset': 0, 'isDownmixMono': False}
+    raw = {**setting, 'setting': {**setting, 'renderId': 'private-device'},
+           'outputDeviceId': 'private-device', 'unknown': 'do-not-return'}
+    assert client.filtered('getAudioData', [SOURCE_ID], raw) == {
+        **setting, 'setting': setting,
+    }
+    assert client.filtered('getAudioData', [SOURCE_ID], None) is None
+
+
+@pytest.mark.parametrize('raw', [
+    'unexpected raw reply', {'monitorType': 'private-device'},
+    {'setting': {'volume': float('nan')}}, {'isDownmixMono': 'false'},
+])
+def test_audio_readback_rejects_non_scalar_or_non_finite_values(raw):
+    with pytest.raises(ValueError):
+        client.filtered('getAudioData', [SOURCE_ID], raw)
+
+
+@pytest.mark.parametrize('offset', [0, 390, 900])
+def test_source_audio_delay_accepts_integer_milliseconds_with_rollback(offset):
+    request = {'method': 'updateSourceAudio',
+               'args': [SOURCE_ID, {'syncOffset': offset}, True]}
+    before = deepcopy(request)
+    assert client.validate(request) == ('updateSourceAudio', request['args'])
+    assert request == before
+
+
+@pytest.mark.parametrize('patch', [
+    {'syncOffset': -1}, {'syncOffset': 901},
+    {'syncOffset': False}, {'syncOffset': True}, {'syncOffset': 390.0},
+    {'syncOffset': '390'}, {'syncOffset': None},
+    {'syncOffset': 390, 'monitorType': 1},
+    {'syncOffset': 390, 'volume': 1},
+    {'syncOffset': 390, 'outputDeviceId': 'device'},
+])
+def test_source_audio_delay_cannot_expand_the_finite_patch(patch):
+    with pytest.raises(ValueError):
+        client.validate({'method': 'updateSourceAudio', 'args': [SOURCE_ID, patch, True]})

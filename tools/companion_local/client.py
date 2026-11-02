@@ -3,6 +3,7 @@
 """One allowlisted local companion call. --validate-only never launches Wine."""
 import argparse
 import json
+import math
 import ntpath
 import os
 from pathlib import Path
@@ -41,11 +42,22 @@ def validate(value):
     require(isinstance(method, str) and isinstance(args, list), 'Invalid method/args types.')
     if method in ('getVideoFormats','stopRecord'):
         require(args == [], 'This method takes no arguments.')
-    elif method in ('getSourceData','setCurrentActiveSource'):
-        require(len(args) == (1 if method == 'getSourceData' else 2), 'Invalid source arguments.')
+    elif method in ('getSourceData','getAudioData','setCurrentActiveSource'):
+        require(len(args) == (2 if method == 'setCurrentActiveSource' else 1), 'Invalid source arguments.')
         source_id(args[0])
         if method == 'setCurrentActiveSource':
             require(type(args[1]) is int and args[1] == 0, 'Only canvas 0 is allowed.')
+    elif method == 'updateSourceAudio':
+        require(len(args) == 3 and args[2] is True, 'Only source audio may change.')
+        source_id(args[0])
+        patch = args[1]
+        require(isinstance(patch, dict), 'One finite source audio patch is required.')
+        output_only = (set(patch) == {'monitorType'} and type(patch['monitorType']) is int
+                       and patch['monitorType'] == 1)
+        bounded_delay = (set(patch) == {'syncOffset'} and type(patch['syncOffset']) is int
+                         and 0 <= patch['syncOffset'] <= 900)
+        require(output_only or bounded_delay,
+                'Use output-only monitoring or an integer source delay of 0–900 ms, separately.')
     elif method == 'updateSource':
         require(len(args) == 3 and args[0] == 'onlineMedia', 'Only onlineMedia reload is allowed.')
         source_id(args[1])
@@ -116,7 +128,30 @@ def app_running(prefix):
             continue
     return False
 
+def audio_settings(data):
+    require(isinstance(data, dict), 'Audio properties must be an object.')
+    result = {}
+    for key in ('volume','balancing','monitorType','syncOffset','isDownmixMono'):
+        if key not in data:
+            continue
+        value = data[key]
+        valid = type(value) in (int, float) and math.isfinite(value)
+        if key == 'monitorType':
+            valid = type(value) is int and 0 <= value <= 3
+        elif key == 'isDownmixMono':
+            valid = type(value) is bool
+        require(valid, 'Invalid public audio property.')
+        result[key] = value
+    return result
+
 def filtered(method, args, data):
+    if method == 'getAudioData':
+        if data is None:
+            return None
+        result = audio_settings(data)
+        if 'setting' in data:
+            result['setting'] = audio_settings(data['setting'])
+        return result
     if method == 'getSourceData' and isinstance(data, str):
         item = json.loads(data)
         require(isinstance(item, dict), 'Source reply is not an object.')
@@ -124,7 +159,7 @@ def filtered(method, args, data):
         result = {k:item[k] for k in ('type','name','viewIndex','secondSource','liveScene','transform','clip') if k in item}
         result['payload'] = {k:payload[k] for k in ('hardwareDecode','bufferSize','timeout','activeRestartPlay','playEndNoDisplay','linearAlpha','colorRange') if k in payload}
         result['loopback_url_matches'] = payload.get('url') == UDP
-        result['audio_setting'] = payload.get('audio',{}).get('setting',{})
+        result['audio_setting'] = audio_settings(payload.get('audio',{}).get('setting',{}))
         return result
     if method == 'CANVAS_CALL':
         kind = args[0]['path'][0]
