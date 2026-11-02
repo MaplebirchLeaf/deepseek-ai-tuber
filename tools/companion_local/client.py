@@ -36,6 +36,23 @@ def loopback_payload(value):
                     for key, wanted in expected.items()),
             'Source payload must equal the fixed loopback test preset.')
 
+def manual_tuning_patch(value, resolution):
+    message = 'Manual tuning must contain exactly the matching 1080p resolution and integer 30 fps.'
+    require(isinstance(value, str), message)
+    def unique_fields(pairs):
+        result = dict(pairs)
+        require(len(result) == len(pairs), message)
+        return result
+    try:
+        patch = json.loads(value, object_pairs_hook=unique_fields)
+    except (ValueError, RecursionError):
+        raise ValueError(message) from None
+    require(isinstance(patch, dict) and set(patch) == {'resolution','fps'}
+            and isinstance(patch['resolution'], list)
+            and all(type(v) is int for v in patch['resolution'])
+            and patch['resolution'] == resolution
+            and type(patch['fps']) is int and patch['fps'] == 30, message)
+
 def validate(value):
     require(isinstance(value, dict) and set(value) == {'method','args'}, 'Use exactly method and args.')
     method, args = value['method'], value['args']
@@ -95,11 +112,15 @@ def validate(value):
     elif method == 'updateSettings':
         require(len(args) == 1 and isinstance(args[0], dict) and bool(args[0]), 'One nonempty settings object required.')
         changes = args[0]
-        require(set(changes) <= {'resolution','fps','recordFolder','videoSaveFormat'}, 'Only local video/record settings may change.')
+        require(set(changes) <= {'resolution','fps','recordFolder','videoSaveFormat','smartRecommendTuningPatchJson'}, 'Only local video/record settings may change.')
         if 'resolution' in changes:
             require(changes['resolution'] in ([1920,1080],[1080,1920]) and all(type(v) is int for v in changes['resolution']), 'Only 1080p canvas dimensions are allowed.')
         if 'fps' in changes:
             require(type(changes['fps']) is int and changes['fps'] == 30, 'Only 30 fps is allowed.')
+        if 'smartRecommendTuningPatchJson' in changes:
+            require('resolution' in changes and 'fps' in changes,
+                    'Manual tuning requires resolution and fps in the same patch.')
+            manual_tuning_patch(changes['smartRecommendTuningPatchJson'], changes['resolution'])
         if 'videoSaveFormat' in changes:
             require(changes['videoSaveFormat'] == 'mkv', 'Only local MKV recording is allowed.')
         if 'recordFolder' in changes:

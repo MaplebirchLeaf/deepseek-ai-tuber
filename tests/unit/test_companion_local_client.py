@@ -1,5 +1,6 @@
 """Offline validation only: never starts Wine or calls the companion."""
 from copy import deepcopy
+import json
 
 import pytest
 
@@ -133,3 +134,63 @@ def test_source_audio_delay_accepts_integer_milliseconds_with_rollback(offset):
 def test_source_audio_delay_cannot_expand_the_finite_patch(patch):
     with pytest.raises(ValueError):
         client.validate({'method': 'updateSourceAudio', 'args': [SOURCE_ID, patch, True]})
+
+
+def tuning_request(resolution=None):
+    resolution = [1920, 1080] if resolution is None else resolution
+    settings = {'resolution': resolution, 'fps': 30}
+    return {'method': 'updateSettings', 'args': [{
+        **settings, 'smartRecommendTuningPatchJson': json.dumps(settings),
+    }]}
+
+
+@pytest.mark.parametrize('resolution', [[1920, 1080], [1080, 1920]])
+def test_manual_1080p_tuning_override_requires_matching_outer_settings(resolution):
+    request = tuning_request(resolution)
+    before = deepcopy(request)
+    assert client.validate(request) == ('updateSettings', request['args'])
+    assert request == before
+
+
+@pytest.mark.parametrize('serialized', [
+    None, True, 30, {'resolution': [1920, 1080], 'fps': 30},
+    '', 'not json', 'null', '[]', '"settings"',
+    '{"resolution":[1920,1080]}', '{"fps":30}',
+    '{"resolution":[1280,720],"fps":30}',
+    '{"resolution":[1080,1920],"fps":30}',
+    '{"resolution":[1920.0,1080],"fps":30}',
+    '{"resolution":[true,1080],"fps":30}',
+    '{"resolution":[1920,1080,1],"fps":30}',
+    '{"resolution":[1920,1080],"fps":60}',
+    '{"resolution":[1920,1080],"fps":30.0}',
+    '{"resolution":[1920,1080],"fps":"30"}',
+    '{"resolution":[1920,1080],"fps":true}',
+    '{"resolution":[1920,1080],"fps":NaN}',
+    '{"resolution":[1920,1080],"fps":30,"level":0}',
+    '{"resolution":[1920,1080],"fps":30,"bitrate":9000}',
+    '{"resolution":[1280,720],"resolution":[1920,1080],"fps":30}',
+    '{"resolution":[1920,1080],"fps":60,"fps":30}',
+])
+def test_manual_tuning_json_cannot_expand_fields_types_or_mismatch_the_patch(serialized):
+    request = tuning_request()
+    request['args'][0]['smartRecommendTuningPatchJson'] = serialized
+    with pytest.raises(ValueError):
+        client.validate(request)
+
+
+@pytest.mark.parametrize('change', [
+    'missing_resolution', 'missing_fps', 'bad_resolution', 'bad_fps', 'extra_level',
+])
+def test_manual_tuning_override_cannot_omit_or_expand_outer_settings(change):
+    request = tuning_request()
+    settings = request['args'][0]
+    if change.startswith('missing_'):
+        del settings[change.removeprefix('missing_')]
+    elif change == 'bad_resolution':
+        settings['resolution'] = [1280, 720]
+    elif change == 'bad_fps':
+        settings['fps'] = 60
+    else:
+        settings['level'] = 0
+    with pytest.raises(ValueError):
+        client.validate(request)
