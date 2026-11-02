@@ -1,33 +1,17 @@
-import pytest
-
-from tools.verify_music_agent import MeteredCompletion
-
-
-def test_verification_never_exceeds_two_transport_attempts_or_saves_reasoning():
-    count = []
-    def complete(*args):
-        count.append(1)
-        return {'role': 'assistant', 'reasoning_content': 'private', 'content': '已提交',
-                'tool_calls': [{'function': {'name': 'music_skip'}}]}
-    receipt = {'model_calls': []}
-    run = MeteredCompletion(complete, receipt, lambda: None)
-    run([], [])
-    run([], [])
-    with pytest.raises(RuntimeError):
-        run([], [])
-    assert len(count) == 2
-    assert 'private' not in repr(receipt)
+"""Request accounting is owned by the real Rust host, replacing the retired SDK verifier."""
+from rust_host import Host
 
 
-def test_timeout_consumes_an_attempt_without_retry():
-    count = []
-    def complete(*args):
-        count.append(1)
-        raise TimeoutError('do not persist raw exception or credentials')
-    receipt = {'model_calls': []}
-    run = MeteredCompletion(complete, receipt, lambda: None)
-    with pytest.raises(TimeoutError):
-        run([], [])
-    assert len(count) == 1
-    assert receipt['model_calls'][0]['error_type'] == 'TimeoutError'
-    assert 'credentials' not in repr(receipt)
+def test_global_budget_never_restarts_after_controls_or_retries_a_denied_request():
+    with Host(request_limit=2) as host:
+        # Every host boot starts paused until the operator explicitly resumes it.
+        assert host.request('/runtime/control', {'action': 'resume'})[0] == 200
+        payload = {'type': 'chatgpt', 'username': '观众', 'content': '只测试Mock回复'}
+        assert host.request('/llm', payload)[0] == 200
+        assert host.request('/llm', payload)[0] == 200
+        assert host.status()['model_requests'] == 2
+        assert host.request('/runtime/control', {'action': 'pause'})[0] == 200
+        assert host.request('/runtime/control', {'action': 'resume'})[0] == 200
+        status, _ = host.request('/llm', payload)
+        assert status == 429
+        assert host.status()['model_requests'] == 2

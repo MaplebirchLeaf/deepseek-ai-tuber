@@ -215,5 +215,7 @@ def _configured_store(config_path):
 
 
 def get_store():
+    if os.environ.get('LUNA_CAPABILITY_WORKER') == '1':
+        return None  # Rust exclusively owns durable memory; this worker is media only.
     config = os.environ.get('LUNA_CONFIG_PATH')
     return _configured_store(str(Path(config).resolve())) if config else None

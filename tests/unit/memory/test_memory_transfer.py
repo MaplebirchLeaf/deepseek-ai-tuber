@@ -23,11 +23,9 @@ def source(tmp_path):
     writer.execute('PRAGMA wal_autocheckpoint=0')
     writer.execute('CREATE TABLE gift (username TEXT, amount INTEGER)')
     writer.execute('INSERT INTO gift VALUES (?,?)', ('viewer', 7))
-    for role, channel in [('main', 'live'), ('main', 'qq'), ('pet', 'live')]:
-        writer.execute('''INSERT INTO conversation_turns
-            (character_id,channel,session_id,question,answer,created_at) VALUES (?,?,?,?,?,?)''',
-            (role, channel, 'private-session', 'private-question', 'private-answer', 1))
     writer.commit()
+    for role, channel in [('main', 'live'), ('main', 'qq'), ('pet', 'live')]:
+        store.save_turn(role, channel, 'private-session', 'private-question', 'private-answer')
     config = root / 'config.json'
     config.write_text(json.dumps({
         'database': {'path': 'data/events.db'},
@@ -238,8 +236,7 @@ def test_restore_copy_failure_removes_only_its_new_directory(source, tmp_path, m
     assert archive.is_file()
 
 
-def test_custom_character_and_channel_restore_real_adapter_history(source, tmp_path, monkeypatch):
-    from utils.gpt_model import chatgpt as module
+def test_custom_character_and_channel_restore_persisted_history(source, tmp_path):
     root, _, config_path, store = source
     config = json.loads(config_path.read_text())
     scopes = {'main': ('fish-owner-001', 'offline:local'), 'pet': ('fish-helper-002', 'qq:private')}
@@ -252,17 +249,20 @@ def test_custom_character_and_channel_restore_real_adapter_history(source, tmp_p
     assert export_memories(config_path, archive, root=root)['schema_version'] == 2
     restored = restore_memories(archive, tmp_path / 'restore')
     new_store = RuntimeStore(restored['database'], root=tmp_path / 'restore')
-    monkeypatch.setattr(module, 'get_store', lambda: new_store)
     characters = json.loads(Path(restored['characters']).read_text())
     for role, (character_id, channel) in scopes.items():
         assert characters[role]['name'] == f'{role} 自定义显示名'
         assert characters[role]['character_id'] == character_id
         assert characters[role]['channel'] == channel
-        adapter = module.Chatgpt({}, characters[role])
-        assert adapter.get_chat_session('same-viewer')['msg'][-2:] == [
-            {'role': 'user', 'content': f'{role}-question'},
-            {'role': 'assistant', 'content': f'{role}-answer'},
+        assert new_store.conversation_history(
+            characters[role]['character_id'], characters[role]['channel'],
+            'same-viewer', characters[role]['memory']['max_turns']) == [
+            (f'{role}-question', f'{role}-answer'),
         ]
+        assert new_store.conversation_history(character_id, channel, 'another-viewer', 50) == []
+    columns = 'id,character_id,channel,session_id,question,answer,created_at'
+    assert new_store.fetch_all(f'SELECT {columns} FROM conversation_turns ORDER BY id') == \
+        store.fetch_all(f'SELECT {columns} FROM conversation_turns ORDER BY id')
 
 
 @pytest.mark.parametrize('definition', [

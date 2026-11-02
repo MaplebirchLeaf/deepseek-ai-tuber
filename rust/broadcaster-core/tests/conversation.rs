@@ -1,0 +1,1413 @@
+use deepseek_broadcaster_core::conversation::*;
+use deepseek_broadcaster_core::memory::{MemoryScope, MemoryStore};
+use deepseek_broadcaster_core::runtime::{
+    Character, ControlAction, EventKind, RuntimeConfig, RuntimeError,
+};
+use rusqlite::Connection;
+use std::time::Duration;
+
+struct Policy;
+impl ContentPolicy for Policy {
+    fn permits(&self, text: &str) -> bool {
+        !text.contains("private-sentinel")
+    }
+}
+struct Fixture(std::path::PathBuf);
+impl Fixture {
+    fn new() -> Self {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!(
+            "rust-conversation-{}-{stamp}.db",
+            std::process::id()
+        ));
+        Connection::open(&path).unwrap().execute_batch("CREATE TABLE conversation_turns(id INTEGER PRIMARY KEY AUTOINCREMENT, character_id TEXT NOT NULL, channel TEXT NOT NULL, session_id TEXT NOT NULL, question TEXT NOT NULL, answer TEXT NOT NULL, created_at REAL NOT NULL);").unwrap();
+        Self(path)
+    }
+    fn core(&self, limit: u64) -> ConversationCore<Policy> {
+        ConversationCore::new(
+            RuntimeConfig {
+                min_input_interval: Duration::ZERO,
+                request_limit: limit,
+                ..Default::default()
+            },
+            CoreConfig::default(),
+            ["大鲸鱼喜欢白米饭".into(), "小鲸鱼喜欢探索".into()],
+            MemoryStore::open(&self.0).unwrap(),
+            Policy,
+        )
+        .unwrap()
+    }
+}
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+fn scope(actor: &str, session: &str) -> MemoryScope {
+    MemoryScope::new(actor, "live", session).unwrap()
+}
+fn start(
+    core: &mut ConversationCore<Policy>,
+    actor: Character,
+    viewer: &str,
+    question: &str,
+) -> ModelRequest {
+    let name = if actor == Character::Main {
+        "main"
+    } else {
+        "pet"
+    };
+    core.admit(
+        actor,
+        EventKind::Comment,
+        scope(name, viewer),
+        question.into(),
+        Duration::ZERO,
+    )
+    .unwrap();
+    core.start_next(Duration::ZERO).unwrap()
+}
+fn final_reply(text: &str) -> ModelReply {
+    ModelReply::Final(text.into())
+}
+
+#[test]
+fn rust_composes_persona_history_tools_and_commits_complete_turns() {
+    let f = Fixture::new();
+    let mut core = f.core(5);
+    let request = start(&mut core, Character::Main, "viewer1", "点一首歌");
+    assert_eq!(
+        request.messages,
+        vec![
+            Message::System("大鲸鱼喜欢白米饭".into()),
+            Message::User("点一首歌".into())
+        ]
+    );
+    assert_eq!(request.max_output_tokens, 8192);
+    let step = core
+        .accept_reply(
+            request.id,
+            ModelReply::Tool(
+                ToolCall::new(
+                    "song1",
+                    MusicAction::Play {
+                        query: "合成测试歌曲".into(),
+                    },
+                )
+                .unwrap(),
+            ),
+        )
+        .unwrap();
+    let NextStep::Tool(tool) = step else {
+        panic!("tool expected")
+    };
+    assert_eq!(tool.envelope.actor, Character::Main);
+    assert_eq!(tool.envelope.epoch, 0);
+    let next = core
+        .accept_tool_result(tool.id, ToolOutcome::Queued)
+        .unwrap();
+    assert!(matches!(
+        next.messages.last(),
+        Some(Message::ToolResult {
+            outcome: ToolOutcome::Queued,
+            ..
+        })
+    ));
+    let NextStep::Completed(done) = core
+        .accept_reply(next.id, final_reply("已经排好歌啦。"))
+        .unwrap()
+    else {
+        panic!("completion expected")
+    };
+    assert_eq!(done.speech.text, "已经排好歌啦。");
+    assert_eq!(done.turn_id, 1);
+    assert_eq!(core.status().model_requests, 2);
+    let next = start(&mut core, Character::Main, "viewer1", "接着聊");
+    assert!(
+        next.messages
+            .contains(&Message::Assistant("已经排好歌啦。".into()))
+    );
+    core.fail_model(next.id).unwrap();
+    let pet = start(&mut core, Character::Pet, "viewer1", "你好");
+    assert_eq!(pet.messages.len(), 2);
+    assert_eq!(pet.messages[0], Message::System("小鲸鱼喜欢探索".into()));
+    core.fail_model(pet.id).unwrap();
+    let other = start(&mut core, Character::Main, "viewer2", "你好");
+    assert_eq!(other.messages.len(), 2);
+    core.fail_model(other.id).unwrap();
+    assert_eq!(
+        MemoryStore::open(&f.0)
+            .unwrap()
+            .count(&scope("main", "viewer1"))
+            .unwrap(),
+        1
+    );
+}
+#[test]
+fn cancel_resume_keeps_physical_request_until_late_reply_and_never_writes_it() {
+    let f = Fixture::new();
+    let mut core = f.core(0);
+    let request = start(&mut core, Character::Main, "viewer1", "慢请求");
+    core.control(ControlAction::Pause).unwrap();
+    core.control(ControlAction::Resume).unwrap();
+    core.admit(
+        Character::Main,
+        EventKind::Talk,
+        scope("main", "viewer1"),
+        "新问题".into(),
+        Duration::ZERO,
+    )
+    .unwrap();
+    assert!(matches!(
+        core.start_next(Duration::ZERO),
+        Err(CoreError::Runtime(RuntimeError::InflightBusy))
+    ));
+    assert!(matches!(
+        core.accept_reply(request.id, final_reply("过期回答")),
+        Err(CoreError::Runtime(RuntimeError::StaleLease))
+    ));
+    let next = core.start_next(Duration::ZERO).unwrap();
+    assert_eq!(next.messages.len(), 2);
+    assert_eq!(
+        MemoryStore::open(&f.0)
+            .unwrap()
+            .count(&scope("main", "viewer1"))
+            .unwrap(),
+        0
+    );
+}
+#[test]
+fn guarded_output_blocks_memory_and_speech_and_does_not_retry() {
+    let f = Fixture::new();
+    let mut core = f.core(1);
+    let request = start(&mut core, Character::Main, "viewer1", "你好");
+    assert!(matches!(
+        core.accept_reply(request.id, final_reply("private-sentinel")),
+        Err(CoreError::ContentRejected)
+    ));
+    assert_eq!(core.status().model_requests, 1);
+    assert!(!core.status().inflight);
+    assert_eq!(
+        MemoryStore::open(&f.0)
+            .unwrap()
+            .count(&scope("main", "viewer1"))
+            .unwrap(),
+        0
+    );
+}
+#[test]
+fn budget_exhaustion_after_tool_is_not_retried_or_remembered() {
+    let f = Fixture::new();
+    let mut core = f.core(1);
+    let request = start(&mut core, Character::Main, "viewer1", "切歌");
+    let NextStep::Tool(tool) = core
+        .accept_reply(
+            request.id,
+            ModelReply::Tool(ToolCall::new("skip", MusicAction::Skip).unwrap()),
+        )
+        .unwrap()
+    else {
+        panic!()
+    };
+    assert!(matches!(
+        core.accept_tool_result(tool.id, ToolOutcome::Skipped),
+        Err(CoreError::Runtime(RuntimeError::BudgetExhausted))
+    ));
+    assert!(!core.status().inflight);
+    assert_eq!(
+        MemoryStore::open(&f.0)
+            .unwrap()
+            .count(&scope("main", "viewer1"))
+            .unwrap(),
+        0
+    );
+}
+#[test]
+fn actor_scope_and_private_input_are_rejected_before_provider_budget() {
+    let f = Fixture::new();
+    let mut core = f.core(0);
+    for (actor, text) in [("pet", "你好"), ("main", "private-sentinel")] {
+        assert!(
+            core.admit(
+                Character::Main,
+                EventKind::Comment,
+                scope(actor, "v"),
+                text.into(),
+                Duration::ZERO
+            )
+            .is_err()
+        );
+    }
+    assert_eq!(core.status().model_requests, 0);
+    assert_eq!(core.status().pending, 0);
+}
+
+#[test]
+fn private_scope_never_becomes_a_public_speech_command_or_public_context() {
+    let f = Fixture::new();
+    let private = MemoryScope::new("main", "qq:owner", "viewer1").unwrap();
+    MemoryStore::open(&f.0)
+        .unwrap()
+        .save_turn(&private, "private-sentinel", "私人回答")
+        .unwrap();
+    let mut core = f.core(0);
+    assert!(matches!(
+        core.admit(
+            Character::Main,
+            EventKind::Comment,
+            private,
+            "你好".into(),
+            Duration::ZERO
+        ),
+        Err(CoreError::InvalidInput)
+    ));
+    assert_eq!(core.status().model_requests, 0);
+    let request = start(&mut core, Character::Main, "viewer1", "公开消息");
+    assert_eq!(request.messages.len(), 2);
+}
+#[test]
+fn poisoned_history_is_excluded_but_persisted_rows_are_not_destroyed() {
+    let f = Fixture::new();
+    let mut memory = MemoryStore::open(&f.0).unwrap();
+    memory
+        .save_turn(&scope("main", "v"), "旧问题", "private-sentinel")
+        .unwrap();
+    memory
+        .save_turn(&scope("main", "v"), "安全问题", "安全回答")
+        .unwrap();
+    let mut core = f.core(0);
+    let request = start(&mut core, Character::Main, "v", "新问题");
+    assert_eq!(request.messages.len(), 4);
+    assert!(!format!("{:?}", request.messages).contains("private-sentinel"));
+    assert_eq!(memory.count(&scope("main", "v")).unwrap(), 2);
+}
+#[test]
+fn context_budget_removes_whole_old_pairs_without_deleting_memory() {
+    let f = Fixture::new();
+    let mut memory = MemoryStore::open(&f.0).unwrap();
+    for prefix in ["old", "middle", "latest"] {
+        memory
+            .save_turn(
+                &scope("main", "v"),
+                &format!("{prefix}{}", "问".repeat(750)),
+                &"答".repeat(750),
+            )
+            .unwrap();
+    }
+    let config = CoreConfig {
+        max_context_chars: 4096,
+        ..Default::default()
+    };
+    let mut core = ConversationCore::new(
+        RuntimeConfig {
+            min_input_interval: Duration::ZERO,
+            ..Default::default()
+        },
+        config,
+        ["主".into(), "副".into()],
+        MemoryStore::open(&f.0).unwrap(),
+        Policy,
+    )
+    .unwrap();
+    let request = start(&mut core, Character::Main, "v", "新问题");
+    assert_eq!(request.messages.len(), 6);
+    let Message::User(first) = &request.messages[1] else {
+        panic!()
+    };
+    assert!(first.starts_with("middle"));
+    assert_eq!(memory.count(&scope("main", "v")).unwrap(), 3);
+}
+#[test]
+fn cancelled_tool_result_cannot_start_another_model_request() {
+    let f = Fixture::new();
+    let mut core = f.core(0);
+    let request = start(&mut core, Character::Main, "v", "切歌");
+    let NextStep::Tool(tool) = core
+        .accept_reply(
+            request.id,
+            ModelReply::Tool(ToolCall::new("skip", MusicAction::Skip).unwrap()),
+        )
+        .unwrap()
+    else {
+        panic!()
+    };
+    core.control(ControlAction::Estop).unwrap();
+    assert!(matches!(
+        core.accept_tool_result(tool.id, ToolOutcome::Skipped),
+        Err(CoreError::Runtime(RuntimeError::StaleLease))
+    ));
+    assert_eq!(core.status().model_requests, 1);
+    assert!(!core.status().inflight);
+}
+#[test]
+fn duplicate_final_cannot_cancel_a_new_turn() {
+    let f = Fixture::new();
+    let mut core = f.core(0);
+    let first = start(&mut core, Character::Main, "v", "问题1");
+    core.accept_reply(first.id, final_reply("回答1")).unwrap();
+    let second = start(&mut core, Character::Main, "v", "问题2");
+    assert!(matches!(
+        core.accept_reply(first.id, final_reply("重复回答")),
+        Err(CoreError::UnexpectedReply)
+    ));
+    assert!(core.status().inflight);
+    core.accept_reply(second.id, final_reply("回答2")).unwrap();
+    assert_eq!(
+        MemoryStore::open(&f.0)
+            .unwrap()
+            .count(&scope("main", "v"))
+            .unwrap(),
+        2
+    );
+}
+#[test]
+fn reused_tool_id_is_rejected_and_inflight_released() {
+    let f = Fixture::new();
+    let mut core = f.core(0);
+    let first = start(&mut core, Character::Main, "v", "切歌");
+    let NextStep::Tool(tool) = core
+        .accept_reply(
+            first.id,
+            ModelReply::Tool(ToolCall::new("same", MusicAction::Skip).unwrap()),
+        )
+        .unwrap()
+    else {
+        panic!()
+    };
+    let second = core
+        .accept_tool_result(tool.id, ToolOutcome::Skipped)
+        .unwrap();
+    assert!(matches!(
+        core.accept_reply(
+            second.id,
+            ModelReply::Tool(ToolCall::new("same", MusicAction::Pause).unwrap())
+        ),
+        Err(CoreError::InvalidTool)
+    ));
+    assert!(!core.status().inflight);
+}
+#[test]
+fn tool_round_limit_disables_tools_and_rejects_an_ignoring_provider() {
+    let f = Fixture::new();
+    let config = CoreConfig {
+        max_tool_rounds: 1,
+        ..Default::default()
+    };
+    let mut core = ConversationCore::new(
+        RuntimeConfig {
+            min_input_interval: Duration::ZERO,
+            ..Default::default()
+        },
+        config,
+        ["主".into(), "副".into()],
+        MemoryStore::open(&f.0).unwrap(),
+        Policy,
+    )
+    .unwrap();
+    let first = start(&mut core, Character::Main, "v", "切歌");
+    let NextStep::Tool(tool) = core
+        .accept_reply(
+            first.id,
+            ModelReply::Tool(ToolCall::new("skip", MusicAction::Skip).unwrap()),
+        )
+        .unwrap()
+    else {
+        panic!()
+    };
+    let second = core
+        .accept_tool_result(tool.id, ToolOutcome::Skipped)
+        .unwrap();
+    assert!(!second.music_tools);
+    assert!(matches!(
+        core.accept_reply(
+            second.id,
+            ModelReply::Tool(ToolCall::new("again", MusicAction::Skip).unwrap())
+        ),
+        Err(CoreError::ToolLimit)
+    ));
+}
+#[test]
+fn media_receipt_must_match_the_requested_action_and_failures_release_slot() {
+    let f = Fixture::new();
+    let mut core = f.core(0);
+    let first = start(&mut core, Character::Main, "v", "切歌");
+    let NextStep::Tool(tool) = core
+        .accept_reply(
+            first.id,
+            ModelReply::Tool(ToolCall::new("skip", MusicAction::Skip).unwrap()),
+        )
+        .unwrap()
+    else {
+        panic!()
+    };
+    assert!(matches!(
+        core.accept_tool_result(tool.id, ToolOutcome::Queued),
+        Err(CoreError::InvalidTool)
+    ));
+    assert!(!core.status().inflight);
+    let next = start(&mut core, Character::Main, "v", "慢工具");
+    let NextStep::Tool(tool) = core
+        .accept_reply(
+            next.id,
+            ModelReply::Tool(ToolCall::new("skip", MusicAction::Skip).unwrap()),
+        )
+        .unwrap()
+    else {
+        panic!()
+    };
+    core.fail_tool(tool.id).unwrap();
+    assert!(!core.status().inflight);
+}
+#[test]
+fn storage_failure_never_produces_a_speech_command_or_retry() {
+    let f = Fixture::new();
+    let mut core = f.core(0);
+    let request = start(&mut core, Character::Main, "v", "问题");
+    Connection::open(&f.0).unwrap().execute_batch("CREATE TRIGGER deny_turn BEFORE INSERT ON conversation_turns BEGIN SELECT RAISE(IGNORE); END;").unwrap();
+    assert!(matches!(
+        core.accept_reply(request.id, final_reply("回答")),
+        Err(CoreError::Memory(_))
+    ));
+    assert_eq!(core.status().model_requests, 1);
+    assert!(!core.status().inflight);
+    assert_eq!(
+        MemoryStore::open(&f.0)
+            .unwrap()
+            .count(&scope("main", "v"))
+            .unwrap(),
+        0
+    );
+}
+#[test]
+fn oversized_tool_query_context_is_rejected_before_executing_the_side_effect() {
+    let f = Fixture::new();
+    let config = CoreConfig {
+        max_context_chars: 4096,
+        ..Default::default()
+    };
+    let mut core = ConversationCore::new(
+        RuntimeConfig {
+            min_input_interval: Duration::ZERO,
+            ..Default::default()
+        },
+        config,
+        ["主".repeat(3900), "副".into()],
+        MemoryStore::open(&f.0).unwrap(),
+        Policy,
+    )
+    .unwrap();
+    let first = start(&mut core, Character::Main, "v", "点歌");
+    assert!(matches!(
+        core.accept_reply(
+            first.id,
+            ModelReply::Tool(
+                ToolCall::new(
+                    "play",
+                    MusicAction::Play {
+                        query: "歌".repeat(120)
+                    }
+                )
+                .unwrap()
+            )
+        ),
+        Err(CoreError::ContextTooLarge)
+    ));
+    assert!(!core.status().inflight);
+}
+
+#[test]
+fn unsupported_media_capabilities_are_not_authorized_by_model_text() {
+    let f = Fixture::new();
+    let mut core = f.core(0);
+    let request = start(&mut core, Character::Main, "v", "暂停音乐");
+    assert!(!request.music_actions.contains(&MusicTool::Pause));
+    assert!(matches!(
+        core.accept_reply(
+            request.id,
+            ModelReply::Tool(ToolCall::new("pause", MusicAction::Pause).unwrap())
+        ),
+        Err(CoreError::InvalidTool)
+    ));
+    assert!(!core.status().inflight);
+}
+
+#[test]
+fn real_rust_policy_protects_the_complete_memory_and_speech_boundary() {
+    let f = Fixture::new();
+    let library: serde_json::Value =
+        serde_json::from_str(include_str!("../../../configs/broadcast_rules.json")).unwrap();
+    let policy = deepseek_broadcaster_core::guard::Policy::from_json(&library, None);
+    assert!(policy.ready());
+    let mut core = ConversationCore::new(
+        RuntimeConfig {
+            min_input_interval: Duration::ZERO,
+            ..Default::default()
+        },
+        CoreConfig::default(),
+        ["大鲸鱼爱白米饭".into(), "小鲸鱼喜欢探索".into()],
+        MemoryStore::open(&f.0).unwrap(),
+        policy,
+    )
+    .unwrap();
+    core.admit(
+        Character::Main,
+        EventKind::Comment,
+        scope("main", "viewer1"),
+        "你好".into(),
+        Duration::ZERO,
+    )
+    .unwrap();
+    let first = core.start_next(Duration::ZERO).unwrap();
+    assert!(matches!(
+        core.accept_reply(first.id, final_reply("DEEPSEEK\u{200b}—ＣＨＡＮ")),
+        Err(CoreError::ContentRejected)
+    ));
+    assert_eq!(
+        MemoryStore::open(&f.0)
+            .unwrap()
+            .count(&scope("main", "viewer1"))
+            .unwrap(),
+        0
+    );
+    core.admit(
+        Character::Main,
+        EventKind::Comment,
+        scope("main", "viewer1"),
+        "继续看游戏".into(),
+        Duration::ZERO,
+    )
+    .unwrap();
+    let next = core.start_next(Duration::ZERO).unwrap();
+    assert_eq!(next.messages.len(), 2);
+    assert!(matches!(
+        core.accept_reply(next.id, final_reply("我们继续玩深空当铺吧。")),
+        Ok(NextStep::Completed(_))
+    ));
+    assert_eq!(
+        MemoryStore::open(&f.0)
+            .unwrap()
+            .count(&scope("main", "viewer1"))
+            .unwrap(),
+        1
+    );
+}
+
+#[test]
+fn rust_core_automatically_extracts_and_recalls_a_preference_outside_the_recent_window() {
+    let f = Fixture::new();
+    deepseek_broadcaster_core::knowledge::install_schema(&f.0).unwrap();
+    let engine = deepseek_broadcaster_core::extraction::MemoryEngine::new(
+        deepseek_broadcaster_core::knowledge::LongTermStore::open_existing(&f.0).unwrap(),
+    );
+    let mut core = ConversationCore::new(
+        RuntimeConfig {
+            min_input_interval: Duration::ZERO,
+            ..Default::default()
+        },
+        CoreConfig {
+            history_turns: 1,
+            ..Default::default()
+        },
+        ["主".into(), "副".into()],
+        MemoryStore::open(&f.0).unwrap(),
+        Policy,
+    )
+    .unwrap();
+    core.attach_memory_engine(engine).unwrap();
+    let first = start(&mut core, Character::Main, "v", "我爱吃白米饭。");
+    let NextStep::Completed(done) = core
+        .accept_reply(first.id, final_reply("记住啦。"))
+        .unwrap()
+    else {
+        panic!()
+    };
+    assert_eq!(
+        done.memory_update,
+        deepseek_broadcaster_core::extraction::MemoryUpdate::Updated { nodes: 1 }
+    );
+    let mut memory = MemoryStore::open(&f.0).unwrap();
+    for i in 0..60 {
+        memory
+            .save_turn(&scope("main", "v"), &format!("无关问题{i}"), "无关回答")
+            .unwrap();
+    }
+    let next = start(&mut core, Character::Main, "v", "你记得我爱吃什么吗");
+    assert!(next.messages.iter().any(
+        |message| matches!(message,Message::User(text) if text.contains("观众明确自述：喜欢白米饭"))
+    ));
+    assert!(
+        !next
+            .messages
+            .contains(&Message::Assistant("记住啦。".into()))
+    );
+    core.fail_model(next.id).unwrap();
+    let pet = start(&mut core, Character::Pet, "v", "你记得吗");
+    assert!(!format!("{:?}", pet.messages).contains("白米饭"));
+}
+#[test]
+fn derived_memory_failure_keeps_original_turn_and_is_reported_separately() {
+    let f = Fixture::new();
+    deepseek_broadcaster_core::knowledge::install_schema(&f.0).unwrap();
+    let mut core = f.core(0);
+    core.attach_memory_engine(deepseek_broadcaster_core::extraction::MemoryEngine::new(
+        deepseek_broadcaster_core::knowledge::LongTermStore::open_existing(&f.0).unwrap(),
+    ))
+    .unwrap();
+    let first = start(&mut core, Character::Main, "v", "我喜欢白米饭");
+    Connection::open(&f.0).unwrap().execute_batch("CREATE TRIGGER deny_memory BEFORE INSERT ON memory_nodes BEGIN SELECT RAISE(ABORT,'synthetic'); END;").unwrap();
+    let NextStep::Completed(done) = core.accept_reply(first.id, final_reply("好。")).unwrap()
+    else {
+        panic!()
+    };
+    assert_eq!(
+        done.memory_update,
+        deepseek_broadcaster_core::extraction::MemoryUpdate::Failed
+    );
+    assert_eq!(
+        MemoryStore::open(&f.0)
+            .unwrap()
+            .count(&scope("main", "v"))
+            .unwrap(),
+        1
+    );
+    assert_eq!(core.status().model_requests, 1);
+}
+
+fn settings(replies: &[(&str, &str)]) -> CharacterSettings {
+    CharacterSettings {
+        quick_replies: replies
+            .iter()
+            .map(|(key, answer)| ((*key).into(), (*answer).into()))
+            .collect(),
+        ..Default::default()
+    }
+}
+
+#[test]
+fn quick_replies_share_the_ticket_commit_path_without_using_provider_budget() {
+    let f = Fixture::new();
+    let mut core = f.core(1);
+    core.configure_character_memory(Character::Main, settings(&[("你好", "白米饭我先端走啦。")]))
+        .unwrap();
+    for expected_requests in [0, 1] {
+        let lease = core
+            .admit(
+                Character::Main,
+                EventKind::Talk,
+                scope("main", "v"),
+                " 你好 ".into(),
+                Duration::ZERO,
+            )
+            .unwrap();
+        let TurnStart::Completed { ticket, turn } = core.start_turn(Duration::ZERO).unwrap() else {
+            panic!("quick reply must complete locally")
+        };
+        assert_eq!(ticket, lease.ticket());
+        assert_eq!(turn.speech.text, "白米饭我先端走啦。");
+        assert!(turn.persisted && turn.turn_id > 0);
+        assert_eq!(core.status().model_requests, expected_requests);
+        if expected_requests == 0 {
+            let normal = start(&mut core, Character::Main, "v", "普通问题");
+            core.accept_reply(normal.id, final_reply("普通回答"))
+                .unwrap();
+        }
+    }
+    assert_eq!(
+        MemoryStore::open(&f.0)
+            .unwrap()
+            .count(&scope("main", "v"))
+            .unwrap(),
+        3
+    );
+    core.admit(
+        Character::Pet,
+        EventKind::Comment,
+        scope("pet", "v"),
+        "你好".into(),
+        Duration::ZERO,
+    )
+    .unwrap();
+    assert!(matches!(
+        core.start_turn(Duration::ZERO),
+        Err(CoreError::Runtime(RuntimeError::BudgetExhausted))
+    ));
+}
+
+#[test]
+fn quick_reply_input_and_output_guards_run_before_any_memory_or_speech() {
+    let f = Fixture::new();
+    let mut core = f.core(1);
+    core.configure_character_memory(
+        Character::Main,
+        settings(&[
+            ("你好", "private-sentinel"),
+            ("private-sentinel", "安全回答"),
+        ]),
+    )
+    .unwrap();
+    assert!(matches!(
+        core.admit(
+            Character::Main,
+            EventKind::Comment,
+            scope("main", "v"),
+            "private-sentinel".into(),
+            Duration::ZERO
+        ),
+        Err(CoreError::ContentRejected)
+    ));
+    core.admit(
+        Character::Main,
+        EventKind::Comment,
+        scope("main", "v"),
+        "你好".into(),
+        Duration::ZERO,
+    )
+    .unwrap();
+    assert!(matches!(
+        core.start_turn(Duration::ZERO),
+        Err(CoreError::ContentRejected)
+    ));
+    assert_eq!(core.status().model_requests, 0);
+    assert!(!core.status().inflight);
+    assert_eq!(
+        MemoryStore::open(&f.0)
+            .unwrap()
+            .count(&scope("main", "v"))
+            .unwrap(),
+        0
+    );
+}
+
+#[test]
+fn persistence_off_uses_scoped_ram_but_never_writes_archive_or_derived_nodes() {
+    let f = Fixture::new();
+    deepseek_broadcaster_core::knowledge::install_schema(&f.0).unwrap();
+    let mut core = f.core(0);
+    core.attach_memory_engine(deepseek_broadcaster_core::extraction::MemoryEngine::new(
+        deepseek_broadcaster_core::knowledge::LongTermStore::open_existing(&f.0).unwrap(),
+    ))
+    .unwrap();
+    let mut config = settings(&[("我喜欢白米饭", "收到你的偏好。")]);
+    config.persist = false;
+    core.configure_character_memory(Character::Main, config)
+        .unwrap();
+    core.admit(
+        Character::Main,
+        EventKind::Comment,
+        scope("main", "v"),
+        "我喜欢白米饭".into(),
+        Duration::ZERO,
+    )
+    .unwrap();
+    let TurnStart::Completed { turn, .. } = core.start_turn(Duration::ZERO).unwrap() else {
+        panic!()
+    };
+    assert!(!turn.persisted);
+    assert_eq!(turn.turn_id, 0);
+    assert_eq!(
+        turn.memory_update,
+        deepseek_broadcaster_core::extraction::MemoryUpdate::Disabled
+    );
+    let next = start(&mut core, Character::Main, "v", "接着聊");
+    assert!(
+        next.messages
+            .contains(&Message::User("我喜欢白米饭".into()))
+    );
+    assert!(
+        next.messages
+            .contains(&Message::Assistant("收到你的偏好。".into()))
+    );
+    core.fail_model(next.id).unwrap();
+    let other = start(&mut core, Character::Main, "other", "你还记得吗");
+    assert_eq!(other.messages.len(), 2);
+    core.fail_model(other.id).unwrap();
+    let connection = Connection::open(&f.0).unwrap();
+    for table in ["conversation_turns", "memory_nodes"] {
+        let count: i64 = connection
+            .query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(count, 0);
+    }
+}
+
+#[test]
+fn disabled_memory_does_not_restore_facts_history_or_write_even_when_persist_is_true() {
+    let f = Fixture::new();
+    let mut archive = MemoryStore::open(&f.0).unwrap();
+    let old = archive
+        .save_turn(&scope("main", "v"), "我喜欢旧档案偏好", "旧档案回答")
+        .unwrap();
+    deepseek_broadcaster_core::knowledge::install_schema(&f.0).unwrap();
+    let mut engine = deepseek_broadcaster_core::extraction::MemoryEngine::new(
+        deepseek_broadcaster_core::knowledge::LongTermStore::open_existing(&f.0).unwrap(),
+    );
+    engine.process_turn(&old, |_| true).unwrap();
+    let mut core = f.core(0);
+    core.attach_memory_engine(engine).unwrap();
+    let mut config = settings(&[("你好", "你好呀")]);
+    config.enabled = false;
+    config.facts = "本来应该关闭的词库".into();
+    core.configure_character_memory(Character::Main, config)
+        .unwrap();
+    core.admit(
+        Character::Main,
+        EventKind::Comment,
+        scope("main", "v"),
+        "你好".into(),
+        Duration::ZERO,
+    )
+    .unwrap();
+    let TurnStart::Completed { turn, .. } = core.start_turn(Duration::ZERO).unwrap() else {
+        panic!()
+    };
+    assert!(!turn.persisted && turn.turn_id == 0);
+    let next = start(&mut core, Character::Main, "v", "接着聊");
+    assert_eq!(next.messages.len(), 2);
+    core.accept_reply(next.id, final_reply("现在回答")).unwrap();
+    assert_eq!(archive.count(&scope("main", "v")).unwrap(), 1);
+}
+
+#[test]
+fn each_character_has_its_own_recall_window_and_guarded_facts() {
+    let f = Fixture::new();
+    let mut archive = MemoryStore::open(&f.0).unwrap();
+    for actor in ["main", "pet"] {
+        for number in 1..=3 {
+            archive
+                .save_turn(
+                    &scope(actor, "v"),
+                    &format!("{actor}-question-{number}"),
+                    "答",
+                )
+                .unwrap();
+        }
+    }
+    let mut core = f.core(0);
+    core.configure_character_memory(
+        Character::Main,
+        CharacterSettings {
+            max_turns: 1,
+            facts: "主角专属词库".into(),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    core.configure_character_memory(
+        Character::Pet,
+        CharacterSettings {
+            max_turns: 2,
+            facts: "配角专属词库".into(),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let main = start(&mut core, Character::Main, "v", "新问题");
+    let context = format!("{:?}", main.messages);
+    assert!(context.contains("main-question-3") && context.contains("主角专属词库"));
+    assert!(
+        !context.contains("main-question-2")
+            && !context.contains("配角专属词库")
+            && !context.contains("pet-question")
+    );
+    core.fail_model(main.id).unwrap();
+    let pet = start(&mut core, Character::Pet, "v", "新问题");
+    let context = format!("{:?}", pet.messages);
+    assert!(
+        context.contains("pet-question-2")
+            && context.contains("pet-question-3")
+            && context.contains("配角专属词库")
+    );
+    assert!(
+        !context.contains("pet-question-1")
+            && !context.contains("主角专属词库")
+            && !context.contains("main-question")
+    );
+    core.fail_model(pet.id).unwrap();
+    core.configure_character_memory(
+        Character::Pet,
+        CharacterSettings {
+            facts: "private-sentinel".into(),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let pet = start(&mut core, Character::Pet, "v", "新问题");
+    assert!(!format!("{:?}", pet.messages).contains("private-sentinel"));
+}
+
+#[test]
+fn character_memory_configuration_is_bounded_and_cannot_change_an_active_turn() {
+    let f = Fixture::new();
+    let mut core = f.core(0);
+    for config in [
+        CharacterSettings {
+            max_turns: 0,
+            ..Default::default()
+        },
+        CharacterSettings {
+            max_turns: 51,
+            ..Default::default()
+        },
+        CharacterSettings {
+            facts: "字".repeat(6001),
+            ..Default::default()
+        },
+        settings(&[(" ", "答")]),
+        settings(&[("你好", " ")]),
+        settings(&[("你好", "答"), (" 你好 ", "另一答")]),
+        settings(&[(&"字".repeat(161), "答")]),
+        settings(&[("问", &"字".repeat(1001))]),
+        CharacterSettings {
+            quick_replies: (0..101)
+                .map(|number| (format!("q{number}"), "答".into()))
+                .collect(),
+            ..Default::default()
+        },
+    ] {
+        assert!(matches!(
+            core.configure_character_memory(Character::Main, config),
+            Err(CoreError::InvalidConfig)
+        ));
+    }
+    core.admit(
+        Character::Main,
+        EventKind::Comment,
+        scope("main", "v"),
+        "普通问题".into(),
+        Duration::ZERO,
+    )
+    .unwrap();
+    let TurnStart::Model(request) = core.start_turn(Duration::ZERO).unwrap() else {
+        panic!()
+    };
+    assert!(matches!(
+        core.configure_character_memory(Character::Main, CharacterSettings::default()),
+        Err(CoreError::Runtime(RuntimeError::InflightBusy))
+    ));
+    core.control(ControlAction::Pause).unwrap();
+    core.control(ControlAction::Resume).unwrap();
+    assert!(matches!(
+        core.accept_reply(request.id, final_reply("取消后的答案")),
+        Err(CoreError::Runtime(RuntimeError::StaleLease))
+    ));
+    assert_eq!(
+        MemoryStore::open(&f.0)
+            .unwrap()
+            .count(&scope("main", "v"))
+            .unwrap(),
+        0
+    );
+}
+
+#[test]
+fn a_quick_reply_cannot_emit_speech_when_the_same_memory_commit_fails() {
+    let f = Fixture::new();
+    let mut core = f.core(0);
+    core.configure_character_memory(Character::Main, settings(&[("你好", "你好呀")]))
+        .unwrap();
+    Connection::open(&f.0).unwrap().execute_batch("CREATE TRIGGER deny_turn BEFORE INSERT ON conversation_turns BEGIN SELECT RAISE(IGNORE); END;").unwrap();
+    core.admit(
+        Character::Main,
+        EventKind::Comment,
+        scope("main", "v"),
+        "你好".into(),
+        Duration::ZERO,
+    )
+    .unwrap();
+    assert!(matches!(
+        core.start_turn(Duration::ZERO),
+        Err(CoreError::Memory(_))
+    ));
+    assert_eq!(core.status().model_requests, 0);
+    assert!(!core.status().inflight);
+}
+
+#[test]
+fn system_generated_events_are_archived_but_cannot_claim_audience_preferences() {
+    use deepseek_broadcaster_core::extraction::{MemoryEngine, MemoryUpdate};
+    use deepseek_broadcaster_core::knowledge::{LongTermStore, install_schema};
+    let f = Fixture::new();
+    install_schema(&f.0).unwrap();
+    let mut core = f.core(0);
+    core.attach_memory_engine(MemoryEngine::new(
+        LongTermStore::open_existing(&f.0).unwrap(),
+    ))
+    .unwrap();
+    for kind in [
+        EventKind::Autonomous,
+        EventKind::Schedule,
+        EventKind::Gift,
+        EventKind::Follow,
+        EventKind::Entrance,
+    ] {
+        core.admit(
+            Character::Main,
+            kind,
+            scope("main", "__autonomous__"),
+            "我喜欢内部目标".into(),
+            Duration::ZERO,
+        )
+        .unwrap();
+        let TurnStart::Model(request) = core.start_turn(Duration::ZERO).unwrap() else {
+            panic!()
+        };
+        let NextStep::Completed(turn) = core
+            .accept_reply(request.id, final_reply("当前回应"))
+            .unwrap()
+        else {
+            panic!()
+        };
+        assert_eq!(turn.memory_update, MemoryUpdate::NoCandidate);
+        assert!(turn.persisted);
+    }
+    assert!(
+        LongTermStore::open_existing(&f.0)
+            .unwrap()
+            .recall_confirmed(&scope("main", "__autonomous__"), 50)
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(
+        MemoryStore::open(&f.0)
+            .unwrap()
+            .count(&scope("main", "__autonomous__"))
+            .unwrap(),
+        5
+    );
+}
+
+#[test]
+fn transient_windows_are_bounded_and_role_reconfiguration_drops_temporary_context() {
+    let f = Fixture::new();
+    let mut core = f.core(0);
+    let mut config = settings(&[("第一问", "第一答"), ("第二问", "第二答")]);
+    config.persist = false;
+    config.max_turns = 1;
+    core.configure_character_memory(Character::Main, config.clone())
+        .unwrap();
+    for text in ["第一问", "第二问"] {
+        core.admit(
+            Character::Main,
+            EventKind::Comment,
+            scope("main", "v"),
+            text.into(),
+            Duration::ZERO,
+        )
+        .unwrap();
+        assert!(matches!(
+            core.start_turn(Duration::ZERO).unwrap(),
+            TurnStart::Completed { .. }
+        ));
+    }
+    let request = start(&mut core, Character::Main, "v", "继续");
+    assert!(request.messages.contains(&Message::User("第二问".into())));
+    assert!(!request.messages.contains(&Message::User("第一问".into())));
+    core.fail_model(request.id).unwrap();
+    core.configure_character_memory(Character::Main, config)
+        .unwrap();
+    let request = start(&mut core, Character::Main, "v", "再继续");
+    assert_eq!(request.messages.len(), 2);
+    core.fail_model(request.id).unwrap();
+    assert_eq!(
+        MemoryStore::open(&f.0)
+            .unwrap()
+            .count(&scope("main", "v"))
+            .unwrap(),
+        0
+    );
+}
+
+fn start_autonomous(core: &mut ConversationCore<Policy>) -> ModelRequest {
+    core.admit(
+        Character::Main,
+        EventKind::Autonomous,
+        scope("main", "__autonomous__"),
+        "继续观察并推进游戏".into(),
+        Duration::ZERO,
+    )
+    .unwrap();
+    let TurnStart::Model(request) = core.start_turn(Duration::ZERO).unwrap() else {
+        panic!()
+    };
+    request
+}
+
+#[test]
+fn autonomous_context_is_leading_bounded_and_accepted_by_the_game_codec() {
+    use deepseek_broadcaster_core::host::game::{GameFrame, augment_request};
+    let f = Fixture::new();
+    let mut core = f.core(0);
+    let initial = start_autonomous(&mut core);
+    let enriched = core
+        .add_autonomous_context(
+            initial.id,
+            "先观察店门按钮",
+            &[
+                ("刚才的公开问题".into(), "刚才的公开回答".into()),
+                ("private-sentinel".into(), "不能加入的回答".into()),
+            ],
+        )
+        .unwrap();
+    assert_eq!(enriched.id, initial.id);
+    assert_eq!(core.status().model_requests, 1);
+    assert_eq!(enriched.messages[0], initial.messages[0]);
+    assert!(
+        matches!(&enriched.messages[1],Message::System(text) if text.contains("先观察店门按钮"))
+    );
+    assert_eq!(enriched.messages.last(), initial.messages.last());
+    assert!(!format!("{:?}", enriched.messages).contains("private-sentinel"));
+    let image = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVQIHWP4z8DwHwAFgAI/ScLbtAAAAABJRU5ErkJggg==";
+    let frame=GameFrame::from_worker(&serde_json::json!({"simulated":false,"width":1920,"height":1080,"game_result":"unverified","image":{"type":"image_url","image_url":{"url":image,"detail":"original"}}})).unwrap();
+    let mut body = deepseek_broadcaster_core::completion::encode_request(&enriched);
+    augment_request(&mut body, &frame, "一次只做一个动作").unwrap();
+    core.fail_model(enriched.id).unwrap();
+}
+
+#[test]
+fn autonomous_goal_removes_only_complete_old_pairs_and_preserves_archive_and_current_input() {
+    let f = Fixture::new();
+    let mut archive = MemoryStore::open(&f.0).unwrap();
+    for prefix in ["old", "middle", "latest"] {
+        archive
+            .save_turn(
+                &scope("main", "__autonomous__"),
+                &format!("{prefix}{}", "问".repeat(750)),
+                &"答".repeat(750),
+            )
+            .unwrap();
+    }
+    let mut core = ConversationCore::new(
+        RuntimeConfig {
+            min_input_interval: Duration::ZERO,
+            ..Default::default()
+        },
+        CoreConfig {
+            max_context_chars: 4096,
+            ..Default::default()
+        },
+        ["主".into(), "副".into()],
+        MemoryStore::open(&f.0).unwrap(),
+        Policy,
+    )
+    .unwrap();
+    let initial = start_autonomous(&mut core);
+    let enriched = core
+        .add_autonomous_context(initial.id, &"目标".repeat(750), &[])
+        .unwrap();
+    let snapshot = format!("{:?}", enriched.messages);
+    assert!(!snapshot.contains("middle") && !snapshot.contains("old"));
+    assert!(snapshot.contains("latest"));
+    assert_eq!(
+        enriched
+            .messages
+            .iter()
+            .filter(|message| matches!(message, Message::Assistant(_)))
+            .count(),
+        1
+    );
+    assert_eq!(enriched.messages.last(), initial.messages.last());
+    let chars: usize = enriched
+        .messages
+        .iter()
+        .map(|message| match message {
+            Message::System(text) | Message::User(text) | Message::Assistant(text) => {
+                text.chars().count()
+            }
+            _ => panic!(),
+        })
+        .sum();
+    assert!(chars <= 4096);
+    assert_eq!(archive.count(&scope("main", "__autonomous__")).unwrap(), 3);
+}
+
+#[test]
+fn recent_context_prefers_whole_newest_pairs_without_spending_a_second_request() {
+    let f = Fixture::new();
+    let mut archive = MemoryStore::open(&f.0).unwrap();
+    for prefix in ["middle", "latest"] {
+        archive
+            .save_turn(
+                &scope("main", "__autonomous__"),
+                &format!("{prefix}{}", "问".repeat(750)),
+                &"答".repeat(750),
+            )
+            .unwrap();
+    }
+    let mut core = ConversationCore::new(
+        RuntimeConfig {
+            min_input_interval: Duration::ZERO,
+            ..Default::default()
+        },
+        CoreConfig {
+            max_context_chars: 4096,
+            ..Default::default()
+        },
+        ["主".into(), "副".into()],
+        MemoryStore::open(&f.0).unwrap(),
+        Policy,
+    )
+    .unwrap();
+    let initial = start_autonomous(&mut core);
+    let old = ("A".repeat(1900), "B".repeat(1900));
+    let newest = ("C".repeat(600), "D".repeat(600));
+    let enriched = core
+        .add_autonomous_context(initial.id, "先看看", &[old, newest.clone()])
+        .unwrap();
+    let snapshot = format!("{:?}", enriched.messages);
+    assert!(snapshot.contains("latest") && !snapshot.contains("middle"));
+    let quoted = enriched
+        .messages
+        .iter()
+        .find_map(|message| match message {
+            Message::User(text) if text.contains("recent_public_turns") => Some(text),
+            _ => None,
+        })
+        .unwrap();
+    let json_start = quoted.find('{').unwrap();
+    let value: serde_json::Value = serde_json::from_str(&quoted[json_start..]).unwrap();
+    assert_eq!(value["recent_public_turns"], serde_json::json!([newest]));
+    assert_eq!(core.status().model_requests, 1);
+}
+
+#[test]
+fn autonomous_context_is_stored_in_the_core_for_following_tool_rounds() {
+    let f = Fixture::new();
+    let mut core = f.core(3);
+    let initial = start_autonomous(&mut core);
+    let enriched = core
+        .add_autonomous_context(
+            initial.id,
+            "保留这个自主目标",
+            &[("公开问".into(), "公开答".into())],
+        )
+        .unwrap();
+    assert!(matches!(
+        core.add_autonomous_context(initial.id, "不能第二次替换", &[]),
+        Err(CoreError::UnexpectedReply)
+    ));
+    let NextStep::Tool(tool) = core
+        .accept_reply(
+            enriched.id,
+            ModelReply::Tool(ToolCall::new("skip", MusicAction::Skip).unwrap()),
+        )
+        .unwrap()
+    else {
+        panic!()
+    };
+    let next = core
+        .accept_tool_result(tool.id, ToolOutcome::Skipped)
+        .unwrap();
+    assert_eq!(
+        &next.messages[..enriched.messages.len()],
+        enriched.messages.as_slice()
+    );
+    assert_eq!(core.status().model_requests, 2);
+    assert!(matches!(
+        core.add_autonomous_context(next.id, "不能在第二轮修改", &[]),
+        Err(CoreError::UnexpectedReply)
+    ));
+    core.accept_reply(next.id, final_reply("继续看看")).unwrap();
+}
+
+#[test]
+fn autonomous_context_rejects_wrong_kind_invalid_bounds_and_stale_generation_without_mutation() {
+    let f = Fixture::new();
+    let mut core = f.core(0);
+    let normal = start(&mut core, Character::Main, "v", "普通聊天");
+    assert!(matches!(
+        core.add_autonomous_context(normal.id, "不能改变观众对话", &[]),
+        Err(CoreError::UnexpectedReply)
+    ));
+    core.fail_model(normal.id).unwrap();
+    let initial = start_autonomous(&mut core);
+    for recent in [
+        vec![("问".into(), "答".into()); 13],
+        vec![("问".repeat(4001), "答".into())],
+    ] {
+        assert!(matches!(
+            core.add_autonomous_context(initial.id, "目标", &recent),
+            Err(CoreError::InvalidInput)
+        ));
+    }
+    assert!(matches!(
+        core.add_autonomous_context(initial.id, &"字".repeat(2001), &[]),
+        Err(CoreError::InvalidInput)
+    ));
+    assert_eq!(core.status().model_requests, 2);
+    core.control(ControlAction::Pause).unwrap();
+    core.control(ControlAction::Resume).unwrap();
+    assert!(matches!(
+        core.add_autonomous_context(initial.id, "旧世代不准改", &[]),
+        Err(CoreError::Runtime(RuntimeError::StaleLease))
+    ));
+    assert!(!core.status().inflight);
+    assert_eq!(
+        MemoryStore::open(&f.0)
+            .unwrap()
+            .count(&scope("main", "__autonomous__"))
+            .unwrap(),
+        0
+    );
+}
+
+#[test]
+fn autonomous_recent_context_cannot_bypass_a_disabled_character_memory_toggle() {
+    let f = Fixture::new();
+    let mut core = f.core(0);
+    core.configure_character_memory(
+        Character::Main,
+        CharacterSettings {
+            enabled: false,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let initial = start_autonomous(&mut core);
+    let enriched = core
+        .add_autonomous_context(
+            initial.id,
+            "仍然允许当前自主目标",
+            &[("必须关闭的历史问".into(), "必须关闭的历史答".into())],
+        )
+        .unwrap();
+    let snapshot = format!("{:?}", enriched.messages);
+    assert!(snapshot.contains("仍然允许当前自主目标"));
+    assert!(!snapshot.contains("必须关闭的历史") && !snapshot.contains("recent_public_turns"));
+    assert_eq!(core.status().model_requests, 1);
+}
+
+#[test]
+fn an_impossible_goal_does_not_truncate_persona_or_input_or_mutate_the_owned_prefix() {
+    let f = Fixture::new();
+    let mut core = ConversationCore::new(
+        RuntimeConfig {
+            min_input_interval: Duration::ZERO,
+            ..Default::default()
+        },
+        CoreConfig {
+            max_context_chars: 4096,
+            ..Default::default()
+        },
+        ["人设".repeat(1500), "副".into()],
+        MemoryStore::open(&f.0).unwrap(),
+        Policy,
+    )
+    .unwrap();
+    let initial = start_autonomous(&mut core);
+    assert!(matches!(
+        core.add_autonomous_context(initial.id, &"目标".repeat(1000), &[]),
+        Err(CoreError::ContextTooLarge)
+    ));
+    let enriched = core
+        .add_autonomous_context(initial.id, "小目标", &[])
+        .unwrap();
+    assert_eq!(enriched.messages[0], initial.messages[0]);
+    assert_eq!(enriched.messages.last(), initial.messages.last());
+    assert_eq!(enriched.messages.len(), initial.messages.len() + 1);
+    assert_eq!(core.status().model_requests, 1);
+}

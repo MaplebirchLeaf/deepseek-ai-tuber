@@ -100,23 +100,6 @@ def test_pet_silence_marker_mentioned_inside_normal_text_is_not_a_command():
     assert dispatch_chatgpt(handle, {'username': '观众', 'content': '这个符号是什么'}) == reply
 
 
-@pytest.mark.parametrize('action,mode', [(None, 'manual'), ('pause', 'paused'), ('estop', 'estopped')])
-@pytest.mark.parametrize('music_enabled', [False, True])
-def test_non_auto_game_keeps_mode_and_allows_original_chat_or_music(action, mode, music_enabled):
-    from utils.game_agent import GameAgent
-    from utils.gpt_model.chatgpt import Chatgpt
-    game = GameAgent({'enable': True}, lambda *_: pytest.fail('manual game cannot call model'))
-    if action:
-        game.control(action)
-    adapter = Chatgpt({}, {'preset': '公开主播人设'})
-    adapter.chat_with_gpt = lambda *_: '我们继续聊。'
-    adapter.get_tool_completion = lambda *_: {'role': 'assistant', 'content': '我们继续聊。'}
-    handle = handle_for({'game_agent': {'enable': True}, 'music_agent': {'enable': music_enabled}},
-        game_agent=game, chatgpt=adapter, song_requests=SimpleNamespace())
-    data = {'username': '观众', 'content': '今天怎么样', '_game_ingest_epoch': game.status()['epoch']}
-    assert dispatch_chatgpt(handle, data) == '我们继续聊。'
-    assert game.status()['mode'] == mode and game.status()['model_requests'] == 0
-    assert '_game_epoch' not in data
 
 
 @pytest.mark.parametrize('action', ['pause', 'estop'])
@@ -134,36 +117,6 @@ def test_global_pause_or_estop_still_rejects_non_auto_game_fallback(action, musi
                             runtime=runtime, runtime_epoch=0) is SKIP_CHAT_REPLY
 
 
-@pytest.mark.parametrize('command,action', [('下一首', 'skip'), ('切歌', 'skip'),
-    ('取消点歌', 'stop'), ('关闭歌曲', 'stop'), ('取消歌曲', 'stop'), ('别唱了', 'stop')])
-@pytest.mark.parametrize('cast', ['both', 'pet'])
-def test_explicit_music_control_uses_real_music_agent_without_calling_game(command, action, cast):
-    from utils.gpt_model.chatgpt import Chatgpt
-    from utils.music_agent import MusicAgent
-    calls, model_calls = [], []
-    songs = SimpleNamespace(status=lambda: {'available': True, 'enabled': True},
-        control=lambda value: calls.append(value) or {'available': True, 'enabled': True})
-    adapter = Chatgpt({}, {'preset': '公开主播人设', 'request_limit': 2})
-    def complete(messages, tools):
-        model_calls.append(1)
-        if len(model_calls) == 1:
-            assert {item['function']['name'] for item in tools} == {
-                'music_status', 'music_request', 'music_skip', 'music_stop'}
-            return {'role': 'assistant', 'tool_calls': [{'id': 'music-control', 'type': 'function',
-                'function': {'name': 'music_' + action, 'arguments': '{}'}}]}
-        return {'role': 'assistant', 'content': '已经处理歌曲，继续聊。'}
-    adapter.get_tool_completion = complete
-    handle = handle_for({'game_agent': {'enable': True}, 'music_agent': {'enable': True}, 'stage': {'cast': cast}},
-        game_agent=SimpleNamespace(enabled=True, respond=lambda *_a, **_k: pytest.fail('game must not receive music controls')),
-        song_requests=songs, chatgpt=adapter if cast == 'both' else SimpleNamespace(),
-        small_chatgpt=adapter if cast == 'pet' else None)
-    data = {'username': '观众', 'content': f'观众说：{command}', 'ori_content': command}
-    assert dispatch_chatgpt(handle, data) == '已经处理歌曲，继续聊。'
-    assert isinstance(handle.music_agent, MusicAgent)
-    assert calls == [action] and len(model_calls) == 2
-    assert '_game_epoch' not in data
-    if cast == 'pet':
-        assert data['_reply_speaker'] == 'pet'
 
 
 @pytest.mark.parametrize('text', ['聊聊下一首歌', '切歌然后买东西', '别唱了以后再唱', '点歌 普通歌曲'])

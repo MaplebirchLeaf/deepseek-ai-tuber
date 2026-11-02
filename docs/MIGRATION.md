@@ -1,5 +1,16 @@
 # deepseek-ai-tuber 迁移记录
 
+## 当前状态（2026-11-02）
+
+生产主进程已由 Go 实际切换为 Rust，原 Python 大脑已停止并退役；Python 仅保留
+管理及受限媒体/供应商能力。46 条原问答经备份和双向字段对比未变，缓存声画已完成
+18.03 秒横屏 1080p 有声回放，实体扬声器静音，未增加真实模型或 TTS 请求。
+最终 Python 回归为 **1052 passed / 1 skipped**，新的 29 项 Rust HTTP 防护、语音错误
+和预算验证全部通过。正式观众、持续游戏经营与公开推流不由这些结果代替。
+
+先看[实际接管与旧代码退休](#rust-实际接管与旧-python-大脑退休)。下方早期分支、
+数据库原型和 Python 运行记录是迁移历史，不表示仍有 Python 主播核心常驻运行。
+
 ## 来源与范围
 
 新仓库位于 `/home/maplebirch-leaf/Data/GitHub/deepseek-ai-tuber`，迁移分支为 `migration/linux`。来源为相邻旧仓库 `dafeiyu-ai-vtuber` 的本机工作树：
@@ -10,7 +21,7 @@
 - 最初复制的源码清单、大小与 SHA-256 在 [SOURCE_SNAPSHOT.json](upstream/SOURCE_SNAPSHOT.json)。后续迁移修复以新仓库 Git 记录为准，不回写来源快照。
 - [旧 README 快照](upstream/README.source-snapshot.md)原样保留，包含当时的来源、版权和许可声明；其中状态和路径是历史记录。
 
-保留原消息处理、LLM/TTS 适配、音频队列、Live2D、记忆和游戏工具，只搬迁有效代码与必要测试。没有用新框架替换主播核心。旧仓库源码、私有环境和原始录像保留，作为回退与历史证据；本轮不删除旧仓库。
+初次迁移先保留原消息处理与适配链路，再按用户要求由 Rust 接管业务核心；原音频、Live2D 和游戏控制能力继续复用。只搬迁有效代码与必要测试。旧仓库源码、私有环境和原始录像保留，作为回退与历史证据；本轮不删除旧仓库。
 
 ## 本机运行数据
 
@@ -106,3 +117,157 @@
 - 官方伴侣确认已登录、横屏，原素材存在；没有点击开始直播。20 分钟桌面控制已结束，锁屏抑制释放。窗口焦点不稳定，标题/分类、平台 AI 声明和正式电脑直播权限仍未完成核实；普通业务 JSB 与现有 MediaSDK pipe 分离，未假造权限、调用申请或提取登录凭据。
 
 当前聊天暂停、游戏手动，OBS 本地传输和伴侣录制均已停止；不自动进行下一轮 API 调用或公开开播。统一模式运行故障会退出受管进程并显示失败；原 Python/信号兼容方式仍可显式选择回退，原数据不随切换删除。
+
+## Rust 核心迁移与代码清理
+
+用户已选择：Rust 主核心完成验证后再开播。本节初次记录时生产业务仍是 Python；
+后续实际接管见文末。`rust/broadcaster-core` 在 `feature/rust-core` 分支验证，不以更改
+CI 名称冒充切换。
+
+首批删除五项已核对调用关系的过期文件，共 392,033 字节：未使用的 `utils/logger.py`、
+被同名活跃 package 遮蔽的旧 `protobuf/douyin.py`、未加载的 `iconfont.js` 与
+`iconfont.json`、未引用的 `favicon-256.ico`。保留真正使用的 protobuf package、
+`.proto`、CSS/字体、64px 图标、原始许可证和来源快照，移除旧日志调用注释及失效的
+Linguist 条目。清理后 Python 全套 1,705 passed / 1 skipped。
+
+Python 主程序、Audio 和旧 LLM/平台注册在实际 Rust 宿主接管前继续保留。NiceGUI
+兼容入口已在后续清理中退役，不能再使用 `start_legacy.sh` 或 `webui.py` 回退；回退
+应选择独立旧仓库和既有受保护配置。生成的浏览器 JS 仍是运行产物，不能因有 TS
+源文件就删掉。用户录像、数据库、音色、模型和配置不属于冗余代码。
+
+## Rust 记忆和思考协议独立验收
+
+在 `feature/rust-core` 实现调度、上下文、现存 SQLite 问答事务、内容防护、类型化音乐
+工具轮次及能力执行边界后，继续加入结构化长期记忆、自动偏好提炼、历史 FTS5、本地
+向量库和当前 DeepSeek 思考协议。共 161 项 Rust release 测试通过，严格 Clippy 无告警，
+格式检查及独立 Mock 进程通过；最后一次 Python 全套为 1,728 passed / 1 skipped。
+
+整体 SQLite 联测实际安装三套新 schema，验证重启、来源、角色/私聊隔离与跨层遗忘，
+逐字段确认原问答未变。只使用临时合成库；没有在当前私有 events.db 安装新表，也未
+使现用 Python 核心改用这套 Rust 记忆。通用模型提炼和语义 embedding 尚未实际接入。
+
+当前官方最新思考接法按 2026-10-17 的 V4.1-Flash-1017 和现行文档核对；工具回合
+推理只作有界私有回传，最终正文才交给记忆和媒体。第三方网关是否提供同代模型与
+接受这些参数尚未消耗 API 实测。DeepInfer 本机不安装，详见 [供应商记录](DEEPSEEK_PROVIDER.md)。
+
+本轮仍为 0 新模型 / 0 TTS / 0 公开开播，生产聊天暂停。下一片需接 Rust 受管宿主、
+provider 与原能力 RPC，再验证真实声画、游戏和连续运行，之后才能宣布生产核心切换。
+源码与测试会保存到既定私有仓库；未把用户模型、账号、原私聊或录制提交。
+
+
+## Rust 宿主启动接线与旧界面退休
+
+本节记录 2026-11-02 本轮源码与离线检查，不能替代现场生产切换结果。Go 已实际启动 Rust 主核心，旧 Python 大脑已停止并进入源码退休；正式开播仍需完成
+全场互动和游戏验证。
+
+Go 的新启动计划直接运行 `rust/broadcaster-core/target/release/deepseek-broadcaster`，
+保留 `main` 进程名、独立进程组、PID/启动时间核验和停止规则。缺少可执行文件时
+明确提示 `bash tools/build_core.sh`，不会自动降级到旧大脑。就绪检查必须返回
+`code=200` 与 `data.brain_backend="rust"`。根 `main.py` 只提供 `exec` 兼容门面，
+不再启动 `src/main.py` 或常驻 Python 父进程。Go 的 Python 管理 worker 仅负责配置、
+数据管理与本机工具；Rust 持有业务循环，原媒体能力由受限 stdio worker 执行。
+
+已退役 50 个旧 UI 源文件（661,224 字节）以及 21 份 NiceGUI 专属测试文件和基线。
+进程记录读取模块移至 `src/utils/process_records.py`，继续核验真实 PID、进程组与
+启动时间；管理 worker 已不依赖旧 UI。混合测试保留 provider、播放、权限、预算、
+隐私、取消和队列部分，旧 UI 的组件布局检查随入口退休。全局 pytest fixture
+不再预加载旧 UI 或旧大脑，所需旧大脑 fixture 使用局部导入。
+
+三份已有用户改动 `src/webui_app/live2d_controls.py`、
+`ui/admin/src/views/stage.ts`、`ui/admin/assets/admin.js` 保留原字节，未纳入删除。
+前者仅为保留尚未合并的界面改动，同时保留其小型 `PageConfig` 定义；它不是新的
+运行入口，不要求重新安装 NiceGUI。模型、声音、私有配置、数据库、原始许可和
+来源快照均未删改。
+
+本轮离线检查包括 Go race/vet/build、127 项相关 Python 测试、282 项静态与路径测试，
+以及 17 项配置测试的 debug/release 验证。配置测试使用合成的私有临时 JSON 和 SQLite，
+验证 2MiB 限制、0600/当前 UID、最终文件拒符号链接、缺库拒绝、不改原数据、人设与
+轮数保持、角色 scope 碰撞拒绝、错误规则 fail closed；配置加载不保存供应商地址、
+Key、Fish 凭据或 Cookie。后续联合测试总数以最终切换收据为准。
+
+## Python 依赖收束
+
+去除 NiceGUI 直接依赖，并把管理 worker 需要的 FastAPI、Starlette、Uvicorn、HTTPX、
+aiohttp 和 Pydantic 显式列入 Linux 最小集，避免依靠旧 UI 的间接依赖。只为旧 UI
+显式钉住且没有源码引用的 `docutils` 也已解除。保持既有版本约束，未升级保留的包。
+
+| 当前安装锁 | 清理前包数 | 清理后包数 |
+| --- | ---: | ---: |
+| `requirements/core.lock.txt` | 82 | 58 |
+| `requirements/linux-local.lock.txt` | 74 | 51 |
+| `requirements/linux-speech.lock.txt` | 76 | 53 |
+
+仅从官方 PyPI 读取解析所需数据，旧源码包的 metadata 使用临时隔离环境生成；
+没有向本机 `.venv` 或系统安装、卸载、升级任何包，也没有编译音频扩展。
+每个保留包的版本都与原锁逐项对比，未增加新运行包。生成用临时约束和收据位于
+`.local/core-host-migration/dependency-probe/`，它们不进入 Git。
+
+旧 `requirements/llm.txt`、`platform.txt` 及对应两个组合锁已随退休的 provider/平台注册
+删除，Poetry 对应组也已移除；不保留可误装的入口。其余 ASR、visual、chat-with-file
+及额外 TTS 组合仍是历史或按需适配依赖，不属于当前 Rust 启动必需安装集；下一片
+按剩余媒体调用逐项核查，不为了启动主播安装全部可选组。固定 Gitee SDK 来源仅在
+Git/上游快照保留，没有伪造为 PyPI 来源。
+
+CI 在系统 SQLite/媒体开发依赖和 Python 能力依赖准备好后，才执行 Rust core 的
+`cargo fetch --locked`、离线 `build_core.sh` 与 Host/Mock 测试；早期 Go 构建步骤
+仅检查脚本语法和构建 Go。没有使用修改 CI 名称代替本机运行证明。
+
+
+## Rust 实际接管与旧 Python 大脑退休
+
+主控 `/api/process` 启动成功，已通过 `/proc/<main>/exe` 确认主进程是本仓库
+`rust/broadcaster-core/target/release/deepseek-broadcaster`；其能力子进程仅为
+`python -m capabilities`，状态返回 `brain_backend=rust`、暂停且就绪、模型请求为 0。
+46 条原问答经过显式迁移前备份及双向 `EXCEPT` 对比保持不变。
+
+缓存语音已走 Rust → 原 Audio → 舞台 → OBS：18.03 秒，1920×1080，AAC 48kHz 双声道，
+口型峰值 0.4846、OBS 音频峰值 0.6854，实体扬声器保持静音；没有新增模型或 TTS 请求。
+这些是本地回放结果，不能视为真实观众、长时间游戏经营或公开推流通过。
+
+确认接管后删除 26 份旧核心/provider/平台源码及直连 SDK 的旧验证工具，共 520,117
+字节：`src/main.py`、`utils/my_handle.py`、`secondary_brain.py`、全部旧 `gpt_model/`
+与 `platforms/`，以及 `tools/verify_music_agent.py`。根 `main.py` 的 Rust exec 入口保留。
+新的管理 worker、stdio 能力和媒体入口都没有这些导入，不保留 dummy 旧大脑。
+
+跨媒体代码继续保留：`audio.py`、`audio_handle/`、`common.py`、`message.py`、
+`broadcast_guard.py`、`runtime_control.py`、`song_requests.py`、网易云适配、
+`ProbablyStolenBackend` 与 Gamescope/EIS 链，以及角色配置校验和记忆导出/恢复。
+`RuntimeStore` 仍调用 `utils.db.SQLiteDB`，因此数据库包装器没有随旧 handler 删除。
+protobuf/vendor 和上游许可来源没有在这批扩大删除。
+
+旧 SDK、旧 handler 的实现测试随实现退休；适用于新链的规则由 Rust runtime、
+conversation、memory、guard、thinking、Host/RPC 和 Python capability 测试保留。
+两份真实导出/恢复测试改用 RuntimeStore 合成完整问答，继续检查角色、频道、用户、
+原始七字段、权限、散列和错误回滚。旧 Python 路由 AST 测试已改成隔离 Rust Host 的
+真实 HTTP 测试，覆盖三个公开入口的内容防护、来源拒绝、显示名隐私、TTS 错误脱敏
+和跨暂停/恢复的全局预算；只使用 Mock 与临时私有库，不影响生产画面和数据。
+
+当前不存在额外 `utils/gpt.py`，没有虚构该删除项。清理收据和验证日志位于
+`.local/core-host-migration/retirement/`；最终全量测试数字以本轮最终收据为准。
+
+
+### 最终清理计数与回归
+
+| 清理项 | 数量 | 说明 |
+| --- | ---: | --- |
+| 旧 UI 源码删除 | 50 份，661,224 字节 | 不含保留的用户界面改动，也不把模块搬迁算成删除功能 |
+| 旧业务核心与 SDK 直连工具删除 | 27 份，520,117 字节 | 两类源文件合计 1,181,341 字节 |
+| Git 中被删除的原路径 | 126 条 | 包括退休测试/基线、四个废弃依赖入口，以及模块/测试重命名的旧路径；不是 126 个运行模块 |
+
+最终完整 Python 回归实际结果为 **1052 passed / 1 skipped / 1 个既有 UTC 弃用警告**，
+耗时 34.24 秒。新增真实 Rust HTTP 检查 29 项全部通过，包括耗尽全局请求预算后返回
+429、经过暂停与恢复仍不增加请求或自动重试。首次回归正是这条检查发现预算错误被
+取消提示覆盖；修正后重建宿主，再跑全套得到上述结果，未降低断言。
+
+最终 smoke 校验 16 个管理/能力/媒体模块，不导入退休大脑，0 供应商请求、0 音频播放、
+0 服务启动。受保护三份 UI 文件 SHA-256 逐项保持一致；这些检查在最终整合提交前执行，未卸载本机包或修改模型/声音/录像；
+Git 提交与私有推送结果以本轮最终 Git 记录为准。
+
+
+### 切换后收尾
+
+舞台 Origin 单独授权，只能读取 `/music/status` 和 GET 预检；控制面板与核心 Origin
+保持独立，拒绝端口角色碰撞。真实 HTTP 检查确认舞台不能调用控制、发送回复或读取
+核心/游戏状态；服务端与 CORS 响应头都限制方法。Rust 完整回归增至 244 项。
+主控同时修复 `/proc` 在子进程退出瞬间返回 ESRCH 的竞态，只将已退出进程认定为停止，
+不放宽权限、UID、PID 启动时间或进程组检查；确定性错误注入和 20 轮定向 race 通过。

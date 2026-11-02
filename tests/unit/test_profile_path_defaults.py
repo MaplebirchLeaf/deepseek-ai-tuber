@@ -4,7 +4,7 @@ import sys
 
 import pytest
 
-from tools import memory_transfer, prepare_runtime_storage, verify_music_agent
+from tools import memory_transfer, prepare_runtime_storage
 
 
 @pytest.mark.parametrize('environment,explicit', [(False, False), (True, False), (True, True)])
@@ -47,16 +47,4 @@ def test_memory_export_uses_selected_profile_and_new_backup_directory(
                 if environment else tmp_path / '.config/deepseek-ai-tuber/config.json')
     assert selected[0][0] == expected
     assert selected[0][1].parent == tmp_path / '.local/share/deepseek-ai-tuber/memory-backups'
-    assert not any(tmp_path.iterdir())
-
-
-@pytest.mark.parametrize('environment', [False, True])
-def test_paid_verification_profile_selection_is_pure_and_respects_environment(tmp_path, monkeypatch, environment):
-    monkeypatch.setattr(Path, 'home', classmethod(lambda cls: tmp_path))
-    monkeypatch.delenv('LUNA_CONFIG_PATH', raising=False)
-    expected = tmp_path / '.config/deepseek-ai-tuber/config.json'
-    if environment:
-        expected = tmp_path / 'chosen-profile.json'
-        monkeypatch.setenv('LUNA_CONFIG_PATH', str(expected))
-    assert verify_music_agent.selected_config_path() == expected
     assert not any(tmp_path.iterdir())

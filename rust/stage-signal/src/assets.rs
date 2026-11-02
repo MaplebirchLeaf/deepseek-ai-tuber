@@ -535,8 +535,7 @@ mod tests {
                         break;
                     }
                 }
-                // Read the declared HTTP body rather than waiting for EOF after a rejected
-                // oversized request: its unread input can correctly produce a TCP reset.
+                // A complete HTTP response does not require waiting for socket EOF.
                 let mut chunk = [0u8; 4096];
                 let size = client.read(&mut chunk).unwrap();
                 assert!(size > 0, "Truncated HTTP response");
@@ -808,15 +807,42 @@ mod tests {
 
     #[test]
     fn request_headers_have_a_size_limit_and_an_absolute_deadline() {
-        let fixture = Fixture::new();
-        let mut request = b"GET /Live2D/index.html HTTP/1.1\r\nX-Large: ".to_vec();
-        request.extend(vec![b'a'; MAX_HEADERS]);
-        request.extend(b"\r\n\r\n");
-        assert!(fixture.exchange(&request).starts_with(b"HTTP/1.0 431 "));
+        for extra in [0, 1] {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+            let mut stream = listener.accept().unwrap().0;
+            let mut request = b"GET /Live2D/index.html HTTP/1.1\r\nX-Large: ".to_vec();
+            request.resize(MAX_HEADERS + extra - 4, b'a');
+            request.extend(b"\r\n\r\n");
+            client.write_all(&request).unwrap();
+            let result = read_request(&mut stream, Instant::now() + IO_TIMEOUT);
+            // At the byte limit a complete header is accepted; one byte over is
+            // rejected without requiring the remaining TCP input to be consumed.
+            // Closing with unread input may reset TCP before an HTTP error arrives.
+            if extra == 0 {
+                assert_eq!(result, Ok(("GET".into(), "/Live2D/index.html".into())));
+            } else {
+                assert_eq!(result, Err(431));
+            }
+        }
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let _client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
         let mut stream = listener.accept().unwrap().0;
         assert_eq!(read_request(&mut stream, Instant::now()), Err(408));
+    }
+
+    #[test]
+    fn completely_read_header_count_overflow_returns_an_http_431_response() {
+        let fixture = Fixture::new();
+        let mut request = b"GET /Live2D/index.html HTTP/1.1\r\n".to_vec();
+        for _ in 0..129 {
+            request.extend(b"X: a\r\n");
+        }
+        request.extend(b"\r\n");
+        // This request is read in full, so there is no unread-input TCP reset.
+        let response = fixture.exchange(&request);
+        assert!(response.starts_with(b"HTTP/1.0 431 "));
+        assert!(response.ends_with(br#"{"code":431}"#));
     }
 
     #[test]

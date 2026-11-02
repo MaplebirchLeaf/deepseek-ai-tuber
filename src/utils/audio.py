@@ -115,7 +115,10 @@ class Audio:
     _caption_lock = threading.RLock()
     _caption_generation = 0
 
-    def __init__(self, config_path, type=1):
+    def __init__(self, config_path, type=1, *, capability_mode=False):
+        self.capability_mode = capability_mode
+        self._shutdown = threading.Event()
+        self._threads = []
         self.config_path = config_path  
         self.config = Config(config_path)
         self.broadcast_guard = BroadcastGuard.from_config(self.config)
@@ -140,37 +143,61 @@ class Audio:
             Audio.mixer_copywriting = PlaybackStream(1)
             # channel 2 给 BGM，channel 3 给点歌：歌和人声不共用通道，才能同时响
             Audio.mixer_song = PlaybackStream(3)
-            threading.Thread(target=self._song_loop, daemon=True, name="song-player").start()
+            self._start_media_thread(self._song_loop, 'song-player', daemon=True)
 
             # 空闲 BGM：人声来了只把音量压低，点歌的歌在放时完全让开（暂停）。
             # 人声只看「已经有音频在响或已排上队」，不看待合成队列：等 Fish 合成要 2~4 秒，
             # 那段时间该让 BGM 继续响着，不然就成了另一次冷场。
             # 也要看队列而不只是 get_busy()：一段回复被拆成多句，句与句之间有几十
             # 毫秒空档，只靠 get_busy() 会让 BGM 在句子中间抽插。
-            Audio.bgm = BGMPlayer(
+            Audio.bgm = None if capability_mode else BGMPlayer(
                 self.config,
                 Audio.speech_active,
                 Audio.song_active,
             )
-            Audio.bgm.start()
+            if Audio.bgm is not None:
+                Audio.bgm.start()
 
         # 旧版同步写法
         # threading.Thread(target=self.message_queue_thread).start()
         # 改异步
-        threading.Thread(target=lambda: asyncio.run(self.message_queue_thread())).start()
+        self._start_media_thread(lambda: asyncio.run(self.message_queue_thread()), 'speech-synthesis')
 
         # 音频合成单独一个线程排队播放
-        threading.Thread(target=lambda: asyncio.run(self.only_play_audio())).start()
+        self._start_media_thread(lambda: asyncio.run(self.only_play_audio()), 'speech-playback')
         # self.only_play_audio_thread = threading.Thread(target=self.only_play_audio)
         # self.only_play_audio_thread.start()
 
         # 文案单独一个线程排队播放
-        if self.only_play_copywriting_thread == None:
+        if not capability_mode and self.only_play_copywriting_thread == None:
             # self.only_play_copywriting_thread = threading.Thread(target=lambda: asyncio.run(self.only_play_copywriting()))
             self.only_play_copywriting_thread = threading.Thread(target=self.start_only_play_copywriting)
             self.only_play_copywriting_thread.start()
 
         Audio.audio_player =  AUDIO_PLAYER(self.config.get("audio_player"))
+
+    def _start_media_thread(self, target, name, daemon=False):
+        worker = threading.Thread(target=target, name=name, daemon=daemon or self.capability_mode)
+        self._threads.append(worker)
+        worker.start()
+
+    def _closing(self):
+        stop = getattr(self, '_shutdown', None)
+        return stop is not None and stop.is_set()
+
+    def close(self, timeout=1.0):
+        """Bounded shutdown for the separately owned capability process only."""
+        if not getattr(self, 'capability_mode', False):
+            raise RuntimeError('close requires capability_mode')
+        self._shutdown.set()
+        self.emergency_stop()
+        for condition in (Audio.message_queue_not_empty, Audio.voice_tmp_path_queue_not_empty, Audio.song_queue_cond):
+            with condition:
+                condition.notify_all()
+        end = time.monotonic() + timeout
+        for worker in self._threads:
+            if worker is not threading.current_thread():
+                worker.join(max(0, end-time.monotonic()))
 
 
     # 清空 待合成消息队列|待播放音频队列
@@ -481,12 +508,14 @@ class Audio:
     # 音频合成消息队列线程
     async def message_queue_thread(self):
         logger.info("创建音频合成消息队列线程")
-        while True:  # 无限循环，直到队列为空时退出
+        while not self._closing():
             tracked = False
             try:
                 # 获取线程锁，避免同时操作
                 with Audio.message_queue_lock:
                     while not Audio.message_queue:
+                        if self._closing():
+                            return
                         # 消费者在消费完一个消息后，如果列表为空，则调用wait()方法阻塞自己，直到有新消息到来
                         Audio.message_queue_not_empty.wait()  # 阻塞直到列表非空
                     message = Audio.message_queue.pop(0)
@@ -909,6 +938,10 @@ class Audio:
         if Audio.voice_tmp_path_queue_prebuffer_timer is not None:
             return
 
+        if getattr(self, 'capability_mode', False):
+            Audio.voice_tmp_path_queue_not_empty_flag = True
+            Audio.voice_tmp_path_queue_not_empty.notify()
+            return
         timeout = float(self.config.get("filter", "voice_tmp_path_queue_start_timeout") or 1.0)
 
         def release():
@@ -1605,11 +1638,13 @@ class Audio:
                 logger.error(traceback.format_exc())
                 logger.error("pygame mixer_normal初始化失败，普通音频将无法正常播放，请检查声卡是否正常！")
 
-            while True:
+            while not self._closing():
                 try:
                     # 获取线程锁，避免同时操作
                     with Audio.voice_tmp_path_queue_lock:
                         while not Audio.voice_tmp_path_queue:
+                            if self._closing():
+                                return
                             # 消费者在消费完一个消息后，如果列表为空，则调用wait()方法阻塞自己，直到有新消息到来
                             Audio.voice_tmp_path_queue_not_empty.wait()  # 阻塞直到列表非空
                         data_json = Audio.voice_tmp_path_queue.pop(0)
@@ -2022,10 +2057,12 @@ class Audio:
         return any(item.get("type") == "song" for item in list(Audio.voice_tmp_path_queue))
 
     def _song_loop(self):
-        while True:
+        while not self._closing():
             try:
                 with Audio.song_queue_lock:
                     while not Audio.song_queue:
+                        if self._closing():
+                            return
                         Audio.song_queue_cond.wait()
                     item = Audio.song_queue.pop(0)
                     if not self._claim_song(item):
@@ -2351,6 +2388,8 @@ class Audio:
     """
     # 延时执行恢复文案播放
     def delayed_execution_unpause_copywriting_play(self):
+        if getattr(self, 'capability_mode', False):
+            return
         # 如果已经有计时器在运行，则取消之前的计时器
         if Audio.unpause_copywriting_play_timer is not None and Audio.unpause_copywriting_play_timer.is_alive():
             Audio.unpause_copywriting_play_timer.cancel()

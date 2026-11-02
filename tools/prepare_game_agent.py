@@ -27,7 +27,7 @@ def main():
     with os.fdopen(os.open(destination, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), 'w') as file:
         json.dump(profile, file, ensure_ascii=False, indent=2)
     print(f'已创建原项目 Mock 配置：{destination}')
-    print('LUNA_CONFIG_PATH="$PWD/.local/game-agent/config.json" .venv/bin/python webui.py')
+    print('LUNA_CONFIG_PATH="$PWD/.local/game-agent/config.json" bash start.sh')
 
 
 if __name__ == '__main__':

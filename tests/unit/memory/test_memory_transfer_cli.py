@@ -1,4 +1,4 @@
-"""A restored profile uses the original adapter without contacting any provider."""
+"""Restored role scopes recover original SQLite turns without a model adapter."""
 import json
 
 import pytest
@@ -6,10 +6,9 @@ import pytest
 from utils.runtime_store import RuntimeStore
 
 
-def test_restored_profile_keeps_both_roles_and_recovers_conversations(tmp_path, monkeypatch):
+def test_restored_profile_keeps_both_roles_and_recovers_conversations(tmp_path):
     from tools.memory_transfer import restore_profile
     from utils.memory_transfer import export_memories
-    from utils.gpt_model import chatgpt
 
     source = RuntimeStore(tmp_path / 'source.db', tmp_path)
     source.save_turn('bigfish-01', 'offline:bilibili', 'owner', '搬家前的问题', '搬家前的回答')
@@ -38,14 +37,21 @@ def test_restored_profile_keeps_both_roles_and_recovers_conversations(tmp_path, 
     assert not profile['game_agent']['enable']
     assert not profile['music_agent']['enable']
     assert profile['database']['path'] == str(tmp_path / 'new-computer/events.db')
-    store = RuntimeStore(profile['database']['path'], tmp_path)
-    monkeypatch.setattr(chatgpt, 'get_store', lambda: store)
-    adapter = chatgpt.Chatgpt({}, profile['chatgpt'])
-    assert adapter.get_chat_session('owner')['msg'][-2:] == [
-        {'role': 'user', 'content': '搬家前的问题'},
-        {'role': 'assistant', 'content': '搬家前的回答'}]
-    assert store.conversation_history('littlefish-01', 'qq:bot', 'owner', 12) == [
-        ('只属于小肥鱼', '小肥鱼的回答')]
+    assert (tmp_path / 'new-computer/profile.json').stat().st_mode & 0o777 == 0o600
+    store = RuntimeStore(profile['database']['path'], tmp_path / 'new-computer')
+    for section, character_id, channel, expected in [
+        ('chatgpt', 'bigfish-01', 'offline:bilibili', [('搬家前的问题', '搬家前的回答')]),
+        ('small_character', 'littlefish-01', 'qq:bot', [('只属于小肥鱼', '小肥鱼的回答')]),
+    ]:
+        restored_role = profile[section]
+        assert (restored_role['character_id'], restored_role['channel']) == (character_id, channel)
+        assert store.conversation_history(
+            restored_role['character_id'], restored_role['channel'], 'owner',
+            restored_role['memory']['max_turns']) == expected
+        assert store.conversation_history(character_id, channel, 'another-owner', 12) == []
+    columns = 'id,character_id,channel,session_id,question,answer,created_at'
+    assert store.fetch_all(f'SELECT {columns} FROM conversation_turns ORDER BY id') == \
+        source.fetch_all(f'SELECT {columns} FROM conversation_turns ORDER BY id')
 
 
 def test_cli_failure_leaves_existing_destination_untouched(tmp_path, capsys):

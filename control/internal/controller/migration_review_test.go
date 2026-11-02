@@ -96,6 +96,7 @@ func reviewFixture(t *testing.T, worker string, helper bool) (*Server, *reviewSu
 	_ = listener.Close()
 	root := t.TempDir()
 	programs := []any{}
+	fixtureCoreBinary(t, root)
 	if helper {
 		programs = append(programs, map[string]any{"enable": true, "name": "helper", "executable": "not-executed", "parameters": []string{filepath.Join(root, "helper.py")}})
 	}
@@ -128,7 +129,7 @@ func reviewCore(t *testing.T, address string) error {
 			http.NotFound(w, r)
 			return
 		}
-		_, _ = io.WriteString(w, `{"code":200,"data":{"paused":false}}`)
+		_, _ = io.WriteString(w, `{"code":200,"data":{"mode":"running","brain_backend":"rust"}}`)
 	})}
 	t.Cleanup(func() { _ = server.Close() })
 	go func() { _ = server.Serve(listener) }()

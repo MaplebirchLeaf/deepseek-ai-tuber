@@ -13,7 +13,10 @@ if [[ ! -f "$LUNA_CONFIG_PATH" ]]; then
 fi
 if [[ ! -x .local/bin/dafeiyu-control ]]; then
     echo '尚未构建 Go 主控，请运行：bash tools/build_control.sh' >&2
-    echo '需要回到原 NiceGUI 后台时运行：bash start_legacy.sh' >&2
+    exit 1
+fi
+if [[ ! -x rust/broadcaster-core/target/release/deepseek-broadcaster ]]; then
+    echo '尚未构建 Rust 主播核心，请运行：bash tools/build_core.sh' >&2
     exit 1
 fi
 audio_mode="$(.venv/bin/python tools/stream_audio.py mode)"

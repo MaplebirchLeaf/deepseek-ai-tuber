@@ -27,6 +27,39 @@ def test_public_identity_and_normal_game_chat_remain_allowed(text):
     assert BroadcastGuard().filter(text) == text
 
 
+@pytest.mark.parametrize('text,reason', [
+    ('给你sk-abcdefghijklmnopqr', 'credential'),
+    ('联系fakemail@example.test', 'personal_data'),
+    ('号码123456789012345678', 'personal_data'),
+    ('http://172.16.0.10:8081/', 'private_endpoint'),
+    ('http://[::1]:8081/', 'private_endpoint'),
+    ('http://user@127.0.0.1:8081/', 'private_endpoint'),
+    ('http://[fd00::1]:8081/', 'private_endpoint'),
+    ('http://[fe80::1]:8081/', 'private_endpoint'),
+    ('http://169.254.1.2/', 'private_endpoint'),
+    ('http://[::ffff:127.0.0.1]/', 'private_endpoint'),
+    ('/root/.config/private.json', 'private_path'),
+    ('~/.config/private.json', 'private_path'),
+    ('/home/synthetic', 'private_path'),
+])
+def test_chinese_adjacent_secrets_and_private_endpoint_variants(text, reason):
+    decision = BroadcastGuard().check(text)
+    assert not decision.allowed
+    assert decision.reason == reason
+
+
+@pytest.mark.parametrize('text', ['https://172.32.0.1/', 'https://8.8.8.8/', '/rooted/public'])
+def test_public_network_and_unrelated_path_are_not_marked_private(text):
+    assert BroadcastGuard().check(text).allowed
+
+
+def test_email_boundaries_handle_long_non_addresses_and_maximum_local_part():
+    guard = BroadcastGuard()
+    assert guard.check('a.' * 4000).allowed
+    assert guard.check('a.' * 4000 + '@example.test').reason == 'personal_data'
+    assert guard.check('联系' + 'a' * 64 + '@example.test').reason == 'personal_data'
+
+
 def test_private_override_cannot_be_whitelisted_or_logged(caplog):
     sentinel = '仅供测试的私人哨兵甲'
     guard = BroadcastGuard({'private_terms': [sentinel], 'allowed_terms': [sentinel]})
