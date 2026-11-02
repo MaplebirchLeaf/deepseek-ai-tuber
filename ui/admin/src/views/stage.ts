@@ -59,7 +59,7 @@ export function stagePage(ctx: Context): HTMLElement {
   void api<Catalog>('/api/models/catalog').then(result => {if (controls.isConnected) {catalogs = result; selectActor();}})
     .catch(error => {status.textContent = error instanceof Error ? error.message : '角色清单读取失败';});
   const rights = el('details'); rights.append(el('summary', '', '素材来源与公开使用范围'));
-  rights.append(note('DeepSeek-chan：神宫凉子（原画及拆分）、霓虹猫_NeonNeko（Live2D）。小鲸鱼：上善无形、ZipZipPipe、氵六青；随附 CC BY-NC-SA 4.0。当前双角色场景只用于本地非商业预览，公开或商业使用需分别核实许可。'));
+  rights.append(note('DeepSeek-chan：神宫凉子（原画及拆分）、霓虹猫_NeonNeko（Live2D）。小鲸鱼：上善无形、ZipZipPipe、氵六青。'));
   controls.append(rights);
   root.append(display, controls, speechSettings(ctx)); return root;
 }
