@@ -74,7 +74,7 @@ INSERT 或 COMMIT 失败均事务回滚，不返回成功；不提供任意 SQL 
 
 取消原子性由 `Runtime::commit_with` 持有：只有其检查通过的同步回调调用 save_turn。
 MemoryStore 本身不能辨认模型回包是否过期，不能绕过该入口直接写入生成结果。
-摘要、长期检索、纠错/遗忘、备份/迁移、直播内容审核仍沿用现有能力或后续单独迁移。
+原问答层本身不做提炼或摘要；新增派生节点、检索与遗忘见后文。生产备份、迁移和媒体仍由原链路承担。
 
 ## 文件与验证
 
@@ -194,3 +194,35 @@ Unicode 策略明确固定 16.0.0；未知未分配码点拒绝公开输出。�
 | unicode-normalization | 0.1.24 | MIT/Apache-2.0 |
 | vcpkg | 0.2.15 | MIT/Apache-2.0 |
 | zmij | 1.0.23 | MIT |
+
+## 长期记忆与最新 DeepSeek 思考适配
+
+以下均为独立 Rust 实现和真实临时 SQLite 验证，生产宿主尚未切换。
+
+- `knowledge`：节点与来源、候选/确认/修订/遗忘、同范围关系；同 key 单一有效版本，
+  来源指回原始完整问答。保存候选幂等，重启不重复，模型推测不自动确认。
+- `extraction`：源问答成功提交后自动提炼明确的用户偏好；其他模型草稿通过严格 JSON
+  边界录为 Candidate，不能从模型 JSON 指定 scope/origin/status/source IDs。
+  派生失败只报告 `MemoryUpdate::Failed`，不撤销已经保存的原问答或重试旧回复。
+- `history_search`：显式安装 FTS5 trigram 索引及事务触发器；literal 查询、跨近期窗口
+  查历史，短词全范围有界扫描。排序不读取其他角色/私聊的语料统计。
+- `vector_store`：真实 SQLite f32LE 向量、精确 cosine、model/dimension/scope 隔离，
+  候选扫描上限 10,000；暂未接 embedding 模型，不声称语义检索已启用或使用 ANN。
+- `recall_visibility`：已遗忘/替代来源统一退出短期、全文、向量和节点召回；原问答与
+  审计记录保留。残留知识表或不兼容 schema 失败关闭，不能认作从未启用而恢复召回。
+- 原问答采用追加记录。纠错通过新来源和节点修订，不原地改写旧来源；外部直接编辑
+  同 ID 的问答后，必须使派生记忆/向量失效并重新构建，当前不保证自动重新 embedding。
+- `thinking`：按当前 DeepSeek-V4.1-Flash-1017 协议提供分任务 Off/Low/High/Max，
+  当前工具回合的 `reasoning_content` 和工具前说明仅在有界会话中临时回传。
+  旧问答作为 user 历史档案数据，不伪造丢失的旧助手推理；Final/错误/取消清缓存。
+  原始推理不进入公开回复、TTS、字幕或长期事实。网关支持仍需真实预算内验证。
+
+```sh
+CARGO_BUILD_JOBS=2 cargo test --locked --manifest-path rust/broadcaster-core/Cargo.toml --test memory_system
+CARGO_BUILD_JOBS=2 cargo test --locked --manifest-path rust/broadcaster-core/Cargo.toml --test thinking
+```
+
+整体记忆联测同时安装三种派生 schema，核对完整原问答、隔离、重开和跨层遗忘。
+没有从实际私有库取样或执行 schema 迁移；没有 embedding、模型或 TTS 请求。
+语义 embedder、通用模型自动摘要、操作员 UI、Rust 宿主和真实声画适配仍需下一片。
+最新供应商依据和 DeepInfer 硬件调查见 [接入记录](../../docs/DEEPSEEK_PROVIDER.md)。
