@@ -52,7 +52,7 @@ def main(argv=None):
     actions = parser.add_subparsers(dest='action', required=True)
     export = actions.add_parser('export', help='导出完整数据库和两角色已保存的人设、词库')
     export.add_argument('--config', type=Path,
-        default=Path(os.environ.get('LUNA_CONFIG_PATH') or Path.home() / '.config/dafeiyu/api-test.json'))
+        default=Path(os.environ.get('LUNA_CONFIG_PATH') or Path.home() / '.config/deepseek-ai-tuber/config.json'))
     export.add_argument('--output', type=Path)
     inspect = actions.add_parser('inspect', help='校验便携包，只显示统计，不显示私人对话')
     inspect.add_argument('archive', type=Path)
@@ -62,7 +62,7 @@ def main(argv=None):
     args = parser.parse_args(argv)
     try:
         if args.action == 'export':
-            output = args.output or Path.home() / '.local/share/dafeiyu/memory-backups' / (
+            output = args.output or Path.home() / '.local/share/deepseek-ai-tuber/memory-backups' / (
                 f'memories-{datetime.now(timezone.utc):%Y%m%dT%H%M%SZ}-{uuid4().hex[:8]}.zip')
             result = export_memories(args.config, output)
         elif args.action == 'inspect':

@@ -1,6 +1,6 @@
 {
   "checked_at": "2026-11-02",
-  "purpose": "本项目主播运行时的原创默认人设；公共默认配置已同步，未修改受保护配置或安装人设插件",
+  "purpose": "本项目主播运行时的原创默认人设；公共默认配置与本机活动配置显式同步，不安装人设插件",
   "cards": [
     {
       "file": "dafeiyu.txt",
@@ -8,7 +8,7 @@
       "status": "ORIGINAL_RUNTIME_PRESET",
       "license": "See project root LICENSE",
       "origin": "本项目原创对白与指令；仅借鉴白米饭、善意嘴硬等一般社区趣味，不复制第三方长篇人设或标签组",
-      "sha256": "d3434c6878bdc1a40fdd3b1e7addcda4566dcd4dd32c0c7f771eb8d691f475c2"
+      "sha256": "b1a152ab08a6994719f07140f3431414aa2493c6af65d70c61eab778af65d0ee"
     },
     {
       "file": "xiaofeiyu.txt",
@@ -16,7 +16,7 @@
       "status": "ORIGINAL_RUNTIME_PRESET",
       "license": "See project root LICENSE",
       "origin": "本项目原创对白与指令；仅借鉴白米饭、善意嘴硬等一般社区趣味，不复制第三方长篇人设或标签组",
-      "sha256": "1637c562c0a2dc10d5d3cc9b26988b7d595dd4978869f9e0fdfab73f76fe6f73"
+      "sha256": "9c4b362c25e67af7c4475f37760789d4d6bc9397be8313b6f22a3d4be76f82b3"
     }
   ],
   "sources": [
@@ -78,6 +78,12 @@
         "维护者明确其为非官方社区资源库，不设唯一或标准人设。",
         "网站代码MIT、原创说明与提示词CC BY-SA4.0，外部角色和素材按各自权利；本次未复制图片、长篇提示词或角色正文。"
       ]
+    },
+    {
+      "url": "https://www.bilibili.com/video/BV1XbY66nEWr/",
+      "title": "[AI] 大肥鱼摸鱼歌《Let Me Go》",
+      "use": "只作歌曲版本识别与聊天偏好，不复制歌词、音频或自称原唱；细节见 docs/角色音乐参考.md",
+      "verification": "原投稿公开索引，页面直连412；具体录音与网易云ID尚待试听/核实"
     }
   ]
 }

@@ -18,6 +18,10 @@ from tools.stream_audio import enable, status as audio_route
 from tools.verify_music_local import BASE, control, mouth, state, wait_for
 
 
+def selected_config_path():
+    return Path(os.environ.get('LUNA_CONFIG_PATH') or Path.home() / '.config/deepseek-ai-tuber/config.json')
+
+
 class MeteredCompletion:
     def __init__(self, complete, receipt, save):
         self.complete, self.receipt, self.save = complete, receipt, save
@@ -73,7 +77,7 @@ async def verify(args):
     # A second invocation of the same authorized run cannot consume more calls.
     fd = os.open(destination, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
     os.close(fd)
-    config_path = Path.home() / '.config/dafeiyu/api-test.json'
+    config_path = selected_config_path()
     os.environ['LUNA_CONFIG_PATH'] = str(config_path)
     from utils.gpt_model.chatgpt import Chatgpt
     from utils.music_agent import MusicAgent

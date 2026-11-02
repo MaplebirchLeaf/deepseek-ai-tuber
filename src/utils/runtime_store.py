@@ -66,8 +66,14 @@ class RuntimeStore(SQLiteDB):
         target = Path(target)
         target.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
         os.close(os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600))
-        with self.connection() as source, closing(sqlite3.connect(target)) as destination:
-            source.backup(destination)
+        try:
+            with self.connection() as source, closing(sqlite3.connect(target)) as destination:
+                source.backup(destination)
+                if destination.execute('PRAGMA quick_check').fetchone()[0] != 'ok':
+                    raise ValueError('备份数据库完整性检查未通过，原库保留。')
+        except BaseException:
+            target.unlink(missing_ok=True)  # Only the copy exclusively created above.
+            raise
         return target
 
     def append(self, kind, message='', data=None, created_at=None):

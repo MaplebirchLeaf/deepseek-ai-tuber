@@ -287,3 +287,5 @@ tutorial-video/
 # Local Live2D runtime; obtain under its own EULA, not project GPL.
 /Live2D/js/live2dcubismcore.js
 /Live2D/live2d-model/
+/out/
+/log/

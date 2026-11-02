@@ -11,7 +11,6 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 sys.path.insert(0, str(ROOT))
 from tools.prepare_linux_local import local_profile
-from utils.stage_settings import SMALL_PERSONA
 from utils.character_memory import memory_settings
 
 
@@ -26,9 +25,10 @@ def api_test_profile(original, base_url, model):
     profile['chatgpt'].update(model=model, preset=(ROOT / "configs/personality.txt").read_text().strip(), stream=False, max_tokens=4096,
         request_limit=1, minimal_request=True, retry_unsupported_params=False)
     profile['chatgpt']['memory'] = memory_settings({'persist': True})
-    profile['small_character'] = {'name': '小鲸鱼', 'preset': SMALL_PERSONA,
+    profile['small_character'] = {'name': '小鲸鱼', 'preset': (ROOT / 'configs/characters/xiaofeiyu.txt').read_text().strip(),
                                   'memory': memory_settings({'persist': True})}
     profile['game_agent'] = {'enable': False}
+    profile.setdefault('runtime_control', {})['start_paused'] = True
     profile['webui'].update(compact=True, title='大鲸鱼 · deepseek 本地测试')
     for category, cards in profile['webui']['show_card'].items():
         if isinstance(cards, dict):

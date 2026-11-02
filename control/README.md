@@ -28,7 +28,7 @@ GO_BIN=/path/to/go bash tools/build_control.sh
 LUNA_CONFIG_PATH=/absolute/path/profile.json bash start.sh
 ```
 
-`start.sh` 默认使用 `~/.config/dafeiyu/api-test.json` 和本仓库 `.venv/bin/python`，保留原静音输出路由与 Linux 口型开关。缺少环境、配置或二进制时只报告缺项；不会自动安装。额外参数传入 Go，例如 `bash start.sh --state-dir /absolute/path/state`。命令行完整选项见 `.local/bin/dafeiyu-control --help`。
+`start.sh` 默认使用 `~/.config/deepseek-ai-tuber/config.json` 和本仓库 `.venv/bin/python`，保留原静音输出路由与 Linux 口型开关；`LUNA_CONFIG_PATH` 可显式选择其他配置。准备工具新建的测试配置默认暂停，需由操作者继续聊天。缺少环境、配置或二进制时只报告缺项；不会自动安装。额外参数传入 Go，例如 `bash start.sh --state-dir /absolute/path/state`。命令行完整选项见 `.local/bin/dafeiyu-control --help`。
 
 改动管理页源码后另行生成并校验资源：
 

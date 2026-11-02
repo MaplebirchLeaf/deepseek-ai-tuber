@@ -160,6 +160,8 @@ class Chatgpt:
         :param sessionid: 当前会话 ID
         :return: ChatGPT 返回的回复内容
         """
+        session = pending_question = None
+        committed = []
         try:
             if (self.filter_broadcast_text(msg) is None
                     or self.filter_broadcast_text(str(sessionid)) is None):
@@ -184,17 +186,14 @@ class Chatgpt:
                 message = self.chat_with_gpt(session['msg'])
 
             if message is None:
-                session['msg'].pop()
                 return None
 
             if self.filter_broadcast_text(message) is None:
-                session['msg'][:] = [item for item in session['msg'] if item is not pending_question]
                 return None
 
             # 如果返回的消息包含最大上下文长度限制，则删除超长上下文并重试
             if message.__contains__("This model's maximum context length is 409"):
                 if runtime is not None:
-                    session['msg'][:] = [item for item in session['msg'] if item is not pending_question]
                     logger.warning('模型调用停止：reason=context_overflow retry=false')
                     return None
                 # 只丢对话轮次，留着开头两条 system（预设人设 + 当前时间）。
@@ -207,22 +206,19 @@ class Chatgpt:
                 return self.chat(msg, sessionid)
 
             # Network waits above never hold the runtime cancellation lock.
-            committed = []
             def remember():
                 if not self._runtime_request_is_current() or self._save_turn(sessionid, msg, message) is False:
                     committed.append(False)
                     return
                 session['msg'].append({"role": "assistant", "content": message})
-                self._trim_session(session)
                 committed.append(True)
+                self._trim_session(session)
             if runtime is not None:
                 if not runtime.guard_generation(runtime_epoch, remember):
-                    session['msg'][:] = [item for item in session['msg'] if item is not pending_question]
                     return None
             else:
                 remember()
             if committed == [False]:
-                session['msg'][:] = [item for item in session['msg'] if item is not pending_question]
                 return None
 
             # 输出会话 ID 和 ChatGPT 返回的回复消息
@@ -237,6 +233,9 @@ class Chatgpt:
         except Exception as error:
             logger.error(f'对话处理失败：{type(error).__name__}')
             return None
+        finally:
+            if committed != [True]:
+                self._discard_pending_question(session, pending_question)
 
 
     def get_chat_session(self, sessionid):
@@ -277,6 +276,12 @@ class Chatgpt:
         excess = len(session['msg']) - 2 - self.memory['max_turns'] * 2
         if excess > 0:
             del session['msg'][2:2 + excess]
+
+    @staticmethod
+    def _discard_pending_question(session, pending_question):
+        """Rollback this generation's object, never another turn with equal text."""
+        if session is not None and pending_question is not None:
+            session['msg'][:] = [item for item in session['msg'] if item is not pending_question]
 
     def _save_turn(self, sessionid, question, answer):
         if self.filter_broadcast_text(str(sessionid)) is None or not self._safe_turn(question, answer):
@@ -491,6 +496,8 @@ class Chatgpt:
         :param sessionid: 当前会话 ID
         :return: resp - 响应消息
         """
+        session = pending_question = None
+        handed_off = False
         try:
             if (self.filter_broadcast_text(msg) is None
                     or self.filter_broadcast_text(str(sessionid)) is None):
@@ -567,13 +574,16 @@ class Chatgpt:
                     parts.append(content)
             if (not self._runtime_request_is_current()
                     or self.filter_broadcast_text(''.join(parts)) is None):
-                session['msg'][:] = [item for item in session['msg'] if item is not pending_question]
                 return None
+            handed_off = True  # The original streaming caller commits the final answer.
             return iter(chunks)
 
         except Exception as e:
             logger.error(f'流式对话处理失败：{type(e).__name__}')
             return None
+        finally:
+            if not handed_off:
+                self._discard_pending_question(session, pending_question)
 
 
     # 调用gpt接口，获取返回内容
@@ -600,21 +610,24 @@ class Chatgpt:
     
     # 添加AI返回消息到会话，用于提供上下文记忆
     def add_assistant_msg_to_session(self, username, message):
+        session = pending_question = None
+        committed = False
         try:
             if (self.filter_broadcast_text(str(username)) is None
                     or self.filter_broadcast_text(message) is None):
                 session = self.sessions.get(str(username))
                 if session and len(session['msg']) > 2 and session['msg'][-1].get('role') == 'user':
-                    session['msg'].pop()
+                    pending_question = session['msg'][-1]
                 return {"ret": False}
             # 获取当前用户的会话
             session = self.get_chat_session(str(username))
             if len(session['msg']) >= 3 and session['msg'][-1]['role'] == 'user':
-                if self._save_turn(str(username), session['msg'][-1]['content'], message) is False:
-                    session['msg'].pop()
+                pending_question = session['msg'][-1]
+                if self._save_turn(str(username), pending_question['content'], message) is False:
                     return {"ret": False}
             # 将 ChatGPT 返回的回复消息添加到会话中
             session['msg'].append({"role": "assistant", "content": message})
+            committed = True
             self._trim_session(session)
 
             # logger.warning(str(username))
@@ -624,4 +637,7 @@ class Chatgpt:
         except Exception as e:
             logger.error(f'对话记忆保存失败：{type(e).__name__}')
             return {"ret": False}
+        finally:
+            if not committed:
+                self._discard_pending_question(session, pending_question)
 
