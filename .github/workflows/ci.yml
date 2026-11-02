@@ -53,10 +53,12 @@ jobs:
           node --test tests/js/*.test.cjs
 
       # PyAudio 在 Linux 上没有预编译 wheel，需要 portaudio 开发头文件现编
+      # 游戏截图裁剪使用 FFmpeg；隔离显示边界检查先核验 Xwayland/xauth/xdpyinfo。
       - name: Install system packages
         run: |
           sudo apt-get update
-          sudo apt-get install -y portaudio19-dev
+          sudo apt-get install -y --no-install-recommends portaudio19-dev ffmpeg xwayland xauth x11-utils
+          for tool in ffmpeg ffprobe Xwayland xauth xdpyinfo; do command -v "$tool"; done
 
       - name: Install core dependencies
         run: |

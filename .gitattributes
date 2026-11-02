@@ -1,0 +1,18 @@
+# Describe generated outputs and upstream code accurately. This does not convert
+# their implementation language or claim a runtime performance improvement.
+Live2D/js/bundle.songroom-lipsync.js linguist-generated=true
+Live2D/js/jquery.min.js linguist-vendored=true
+Live2D/font/iconfont.js linguist-generated=true
+Live2D/font/iconfont.css linguist-generated=true
+Live2D/js/stage-performance.js linguist-generated=true
+Live2D/js/stage-client.js linguist-generated=true
+Live2D/js/stage-layout.js linguist-generated=true
+Live2D/js/stage-captions.js linguist-generated=true
+Live2D/js/stage-overlay.js linguist-generated=true
+Live2D/js/songroom-lipsync.js linguist-generated=true
+Live2D/js/render-budget.js linguist-generated=true
+Live2D/js/model-controls.js linguist-generated=true
+ui/admin/assets/admin.js linguist-generated=true
+ui/admin/assets/admin.css linguist-generated=true
+src/protobuf/*_pb2.py linguist-generated=true
+vendor/** linguist-vendored=true

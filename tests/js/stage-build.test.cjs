@@ -23,11 +23,16 @@ test('check rejects a stale artifact without overwriting it', () => {
     for (const dir of ['tools','src/stage','Live2D/js']) fs.mkdirSync(path.join(root, dir), {recursive:true});
     fs.copyFileSync('tools/build_stage.mjs',path.join(root,'tools/build_stage.mjs'));
     fs.cpSync('src/stage',path.join(root,'src/stage'),{recursive:true});
-    const artifact = path.join(root, 'Live2D/js/stage-performance.js');
-    fs.writeFileSync(artifact, '/* stale output */\n');
-    assert.throws(() => execFileSync(bun, [path.join(root, 'tools/build_stage.mjs'),'--check'],
-      {encoding:'utf8',stdio:'pipe'}), error => error.status === 1 && /is stale/.test(error.stderr));
-    assert.equal(fs.readFileSync(artifact, 'utf8'), '/* stale output */\n');
+    execFileSync(bun, [path.join(root, 'tools/build_stage.mjs')], {encoding:'utf8'});
+    for (const name of ['stage-performance','model-controls']) {
+      const artifact = path.join(root, `Live2D/js/${name}.js`);
+      const original = fs.readFileSync(artifact, 'utf8');
+      fs.writeFileSync(artifact, '/* stale output */\n');
+      assert.throws(() => execFileSync(bun, [path.join(root, 'tools/build_stage.mjs'),'--check'],
+        {encoding:'utf8',stdio:'pipe'}), error => error.status === 1 && error.stderr.includes(`${name}.js is stale`));
+      assert.equal(fs.readFileSync(artifact, 'utf8'), '/* stale output */\n');
+      fs.writeFileSync(artifact, original);
+    }
   } finally {
     fs.rmSync(root, {recursive:true,force:true});
   }

@@ -68,6 +68,7 @@ API 地址、模型、Key 和人设在面板配置；Key、会员登录态和推
 
 正式开播所需资料集中在以下入口：
 
+- [Rust 主后端与 TS 前端迁移路线](docs/ARCHITECTURE.md)。
 - [记忆架构与尚未实现的长期检索](docs/MEMORY_ARCHITECTURE.md)。
 - [角色人设与来源](configs/characters/README.md)、[音乐参考](docs/角色音乐参考.md)。
 - [迁移记录与本机验收](docs/MIGRATION.md)：配置、数据库、环境、证据位置和回退。

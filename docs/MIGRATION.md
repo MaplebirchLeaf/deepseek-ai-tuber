@@ -42,7 +42,7 @@
 | 验收项 | 新目录结果 |
 | --- | --- |
 | 源码/声明完整性、未带入凭据或运行产物 | 来源清单、原 README、LICENSE 与第三方声明保留；真实 API/Fish Key 源码扫描无匹配；模型/Core、数据库、截图、录制、虚拟环境不入 Git。既有源文件行尾空白保留，未整库格式重写 |
-| Python 回归、TS/JS 检查、Go 构建及必要 Rust 检查 | `pytest tests/unit -q -ra`：1,658 passed / 1 skipped（可选 protobuf）；Rust offline release build/test：5 passed；Go race/vet/build、两套 TypeScript 6.0.3 strict、Bun `--check` 通过；Node：67 passed |
+| Python 回归、TS/JS 检查、Go 构建及必要 Rust 检查 | `pytest tests/unit -q -ra`：1,658 passed / 1 skipped（可选 protobuf）；Rust offline release build/test：5 passed；Go race/vet/build、两套 TypeScript 6.0.3 strict、Bun `--check` 通过；Node：68 passed |
 | 管理界面、原核心、双角色人设与既有记忆读取 | 新 `deepseek-ai-tuber.service` 管理新目录，旧 panel 服务已停止；`/api/status` 显示新配置。两份人设已同步并重启，启动暂停、游戏手动、模型请求 0 |
 | 回复重放、语音、字幕、口型与角色表现 | 仅重放一次历史公开测试语音，0 新 LLM/TTS；口型峰值 0.4167、字幕精确匹配；主角 23 表情/8 动作，小角色 44/8，OBS 合成两者均可见 |
 | 音乐/聊天分路、暂停、清队列、急停 | 原机制与相关回归保留；本轮真实执行恢复/重放/暂停，结束暂停。未新点歌或做带载急停/清队列、音乐并播实测 |
@@ -92,3 +92,5 @@
 源码已推送至 [MaplebirchLeaf/deepseek-ai-tuber](https://github.com/MaplebirchLeaf/deepseek-ai-tuber)，远端核验为 Private，默认分支 main；本机仍在独立 migration/linux 分支。Key、数据库、本地模型/Core、购买材料和录制没有上传。GitHub CI 在上传后单独运行，本地回归通过不写成远端 CI 已通过。
 
 最终服务已重启加载当前源码与两套人设：聊天暂停、队列为空、游戏手动，模型请求 0。官方伴侣 SDK 的 DEFAULT/RECORD 查询均成功且为空，OBS 本地传输与公开推流均关闭。现有本地接口不能证明账号登录、电脑开播权限、AI 标识、标题分类或收礼状态；旧临时窗口控制会话已经结束，不能沿用它来点击开播。正式开播仍需通过官方界面逐项核验这些真实状态，本轮未对外开播。
+
+本轮继续将模型动作/表情控制器迁为严格 TS，保留原浏览器入口与 Cubism 调用契约；新增缺失模型目录/过期生成物检查，Node 全套 68 passed、strict TS/Bun 检查通过。实际浏览器显示小鲸鱼就绪并应用“脸红”，错误日志为空；不是以模拟测试代替浏览器加载验证，也没有据此宣称 CPU 已下降。

@@ -4,7 +4,7 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const vm = require('node:vm');
 
-async function harness(modelName='DSWhale', actor='pet', shared=false) {
+async function harness(modelName='DSWhale', actor='pet', shared=false, options={}) {
   let now=100000, sequence=0;
   let state={id:0,at:now/1000,effect_at:now/1000,effect_seq:0};
   const timers=[], outputs=[], calls=[], callbacks=[];
@@ -34,7 +34,7 @@ async function harness(modelName='DSWhale', actor='pet', shared=false) {
     document:{createElement:()=>({style:{},dataset:{},textContent:''}),
       body:{appendChild:element=>outputs.push(element)}},
     setTimeout:fn=>{timers.push(fn);return timers.length;},clearTimeout:()=>{},
-    fetch:async url=>{fetches.push(url);return {ok:true,json:async()=>url.startsWith('./')?{LocalControls:catalog}:state};}};
+    fetch:async url=>{fetches.push(url);return {ok:true,json:async()=>url.startsWith('./')?(options.profile ?? {LocalControls:catalog}):state};}};
   vm.runInNewContext(fs.readFileSync('Live2D/js/stage-performance.js','utf8'),scope);
   vm.runInNewContext(fs.readFileSync('Live2D/js/model-controls.js','utf8'),scope);
   await new Promise(resolve=>setImmediate(resolve));
@@ -90,6 +90,15 @@ async function harness(modelName='DSWhale', actor='pet', shared=false) {
     reply:async(text,speaker=actor)=>poll({id:sequence+1,at:now/1000,text,speaker}),
     complete:()=>{const callback=callbacks.shift();assert.ok(callback,'there is an active clip');callback();}};
 }
+
+test('a model manifest without its control catalog reports the error without polling state',async()=>{
+  const h=await harness('DSWhale','pet',false,{profile:{}});
+  assert.equal(h.output.textContent,'请重启画面服务加载控制目录');
+  assert.deepEqual(h.fetches,['./live2d-model/DSWhale/DSWhale.model3.json']);
+  assert.doesNotThrow(()=>h.frame());
+  assert.equal(h.calls.length,0);
+  assert.equal(h.output.dataset.ready,undefined);
+});
 
 test('commands route to their actor, including explicit both and rejecting stale commands',async()=>{
   const h=await harness();
