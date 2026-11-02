@@ -1,11 +1,14 @@
 //! Optional loopback stage signals; the existing Python core still owns LLM/audio.
+mod assets;
+mod events;
+
 use serde_json::{Value, json};
 use std::collections::{HashMap, VecDeque};
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 struct State {
@@ -36,10 +39,19 @@ fn now() -> f64 {
         .unwrap_or_default()
         .as_secs_f64()
 }
+static EVENT_SINK: OnceLock<events::EventSink> = OnceLock::new();
+static EVENT_FAILURE_REPORTED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
 fn emit(event: &Value) {
-    // Parent drains these JSON lines through caption_printer.emit (including SQLite).
+    // Legacy Python parents drain stdout; combined mode persists the same events here.
     let mut stdout = std::io::stdout().lock();
     let _ = writeln!(stdout, "{event}");
+    if let Some(sink) = EVENT_SINK.get() {
+        if sink.persist(event).is_err() && !EVENT_FAILURE_REPORTED.swap(true, Ordering::Relaxed) {
+            eprintln!("stage event storage failed; HTTP state remains available");
+        }
+    }
 }
 fn origin_allowed(origin: &str) -> bool {
     if origin.is_empty() {
@@ -387,9 +399,17 @@ fn handle(
     }
 }
 fn main() {
+    if std::env::args().nth(1).as_deref() == Some("--renderer-capabilities") {
+        println!("{{\"renderer\":1}}");
+        return;
+    }
     let mut port = 5500u16;
     let mut output = PathBuf::from("out/songroom");
     let mut watch_stdin = false;
+    let mut renderer_port = None;
+    let mut root = None;
+    let mut profiles = None;
+    let mut config = None;
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         match arg.as_str() {
@@ -402,12 +422,55 @@ fn main() {
             }
             "--out" => output = PathBuf::from(args.next().expect("missing output directory")),
             "--watch-stdin" => watch_stdin = true,
+            "--renderer-port" => {
+                renderer_port = Some(
+                    args.next()
+                        .expect("missing renderer port")
+                        .parse::<u16>()
+                        .expect("invalid renderer port"),
+                )
+            }
+            "--root" => root = args.next().map(PathBuf::from),
+            "--profiles" => profiles = args.next().map(PathBuf::from),
+            "--config" => config = args.next().map(PathBuf::from),
             _ => {
-                eprintln!("usage: dafeiyu-stage-signal [--port N] [--out PATH] [--watch-stdin]");
+                eprintln!(
+                    "usage: dafeiyu-stage-signal [--port N] [--out PATH] [--watch-stdin] [--renderer-port N --root PATH --profiles PATH --config PATH]"
+                );
                 std::process::exit(2);
             }
         }
     }
+    let renderer = renderer_port.map(|renderer_port| {
+        if renderer_port != 0 && renderer_port == port {
+            eprintln!("renderer and signal ports must differ");
+            std::process::exit(2);
+        }
+        let config = config.as_ref().unwrap_or_else(|| {
+            eprintln!("combined renderer requires an existing profile");
+            std::process::exit(2)
+        });
+        let result = assets::Renderer::new(
+            root.clone().unwrap_or_default(),
+            profiles.clone().unwrap_or_default(),
+            config.clone(),
+            output.join("mouth.json"),
+        );
+        let renderer = result.unwrap_or_else(|_| {
+            eprintln!("renderer configuration or model inventory unavailable");
+            std::process::exit(1)
+        });
+        let sink = events::EventSink::new(config).unwrap_or_else(|_| {
+            eprintln!("existing stage event database unavailable; no empty database created");
+            std::process::exit(1)
+        });
+        let _ = EVENT_SINK.set(sink);
+        let listener = TcpListener::bind(("127.0.0.1", renderer_port)).unwrap_or_else(|_| {
+            eprintln!("renderer port unavailable");
+            std::process::exit(1)
+        });
+        (listener, renderer)
+    });
     if watch_stdin {
         std::thread::spawn(|| {
             let mut input = std::io::stdin().lock();
@@ -424,6 +487,18 @@ fn main() {
         eprintln!("stage bind failed: {error}");
         std::process::exit(1)
     });
+    if let Some((renderer_listener, renderer)) = renderer {
+        let actual_port = renderer_listener.local_addr().unwrap().port();
+        std::thread::Builder::new()
+            .name("stage-assets".into())
+            .spawn(move || {
+                let _ = assets::serve(renderer_listener, renderer);
+                eprintln!("renderer listener stopped");
+                std::process::exit(1);
+            })
+            .expect("cannot start renderer listener");
+        emit(&json!({"event":"RENDERER_READY","port":actual_port}));
+    }
     emit(&json!({"event":"CAPTION_PRINTER_READY","port":listener.local_addr().unwrap().port()}));
     let state = Arc::new(Mutex::new(State::default()));
     let output = Arc::new(output);

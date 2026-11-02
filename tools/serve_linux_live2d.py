@@ -4,8 +4,11 @@ from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path, PurePosixPath
 import json
 import argparse
+import hashlib
 import os
+import subprocess
 import sys
+import tempfile
 from urllib.parse import unquote, urlsplit
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -16,6 +19,50 @@ from utils.live2d_assets import MODEL_URL, model_profile, whale_profile
 from utils.runtime_store import get_store
 from utils.stage_settings import public_settings
 from project_paths import stage_signal_dir
+
+RUST_BINARY = ROOT / 'rust/stage-signal/target/release/dafeiyu-stage-signal'
+
+
+def rust_renderer_command(config, port, signal_port, binary=RUST_BINARY, state_dir=None):
+    """Prepare derived model metadata, then let the supervisor own one Rust PID."""
+    probe = subprocess.run([str(binary), '--renderer-capabilities'],
+        capture_output=True, text=True, timeout=3, check=True)
+    capabilities = json.loads(probe.stdout)
+    if not isinstance(capabilities, dict) or capabilities.get('renderer') != 1:
+        raise ValueError('Rust renderer capability unavailable')
+    profiles = {}
+    for url, load in ((MODEL_URL, model_profile),
+                      ('/Live2D/live2d-model/DSWhale/DSWhale.model3.json', whale_profile)):
+        try:
+            profiles[url] = load()
+        except (OSError, ValueError, KeyError):
+            continue  # A user may install only one of the two replaceable models.
+    folder = Path(state_dir) if state_dir else Path.home() / '.local/state/deepseek-ai-tuber/stage' / (
+        hashlib.sha256(str(ROOT).encode()).hexdigest()[:16])
+    folder.mkdir(parents=True, exist_ok=True, mode=0o700)
+    if folder.is_symlink():
+        raise ValueError('Stage metadata directory cannot be a symlink')
+    folder.chmod(0o700)
+    if folder.stat().st_mode & 0o077:
+        raise ValueError('Stage metadata requires private filesystem permissions')
+    manifest = folder / 'model-profiles.json'
+    if manifest.is_symlink():
+        raise ValueError('Stage metadata cannot be a symlink')
+    temporary = None
+    try:
+        with tempfile.NamedTemporaryFile(mode='w', encoding='utf-8', dir=folder, delete=False) as file:
+            temporary = Path(file.name)
+            json.dump(profiles, file, ensure_ascii=False)
+            file.flush()
+            os.fsync(file.fileno())
+        os.replace(temporary, manifest)
+        manifest.chmod(0o600)
+    finally:
+        if temporary is not None:
+            temporary.unlink(missing_ok=True)
+    return [str(binary), '--port', str(signal_port), '--out', str(stage_signal_dir()),
+            '--renderer-port', str(port), '--root', str(ROOT), '--profiles', str(manifest),
+            '--config', str(Path(config).resolve())]
 
 
 class RendererHandler(SimpleHTTPRequestHandler):
@@ -99,9 +146,20 @@ if __name__ == "__main__":
     parser.add_argument('--signal-port', type=int, default=5500, help='Loopback caption and mouth signal port')
     parser.add_argument('--stage-backend', choices=('python', 'rust'), default='python',
                         help='Optional 5500 signal backend; startup/process failures fall back to Python')
+    parser.add_argument('--renderer-backend', choices=('python', 'rust'), default='python',
+                        help='Rust serves both ports in one supervised process; Python prepares metadata only')
     args = parser.parse_args()
     if not all(1 <= port <= 65535 for port in (args.port, args.signal_port)) or args.port == args.signal_port:
         parser.error('画面和信号端口须为有效且不同的端口')
+    if args.renderer_backend == 'rust':
+        from project_paths import DEFAULT_CONFIG
+        config = Path(os.environ.get('LUNA_CONFIG_PATH') or DEFAULT_CONFIG)
+        try:
+            command = rust_renderer_command(config, args.port, args.signal_port)
+            os.chdir(ROOT)
+            os.execv(command[0], command)
+        except (OSError, ValueError, subprocess.SubprocessError):
+            print('Rust 画面入口尚不可用，保留原 Python 画面链路。', file=sys.stderr, flush=True)
     from tools.stage_signal_backend import StageSignals
     server = ThreadingHTTPServer(("127.0.0.1", args.port), partial(RendererHandler, directory=str(ROOT)))
     try:

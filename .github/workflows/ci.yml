@@ -6,7 +6,7 @@ on:
 
 jobs:
   core:
-    name: Python + Go 主控 + TS 管理界面
+    name: Rust 舞台 + Python 核心 + Go 主控 + TS 界面
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -28,6 +28,11 @@ jobs:
       - uses: oven-sh/setup-bun@v2
         with:
           bun-version: "1.4.4"
+
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8
+        with:
+          toolchain: "1.97.0"
+          components: rustfmt
 
       - name: Go race tests and vet
         working-directory: control
@@ -57,8 +62,16 @@ jobs:
       - name: Install system packages
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends portaudio19-dev ffmpeg xwayland xauth x11-utils
+          sudo apt-get install -y --no-install-recommends portaudio19-dev ffmpeg xwayland xauth x11-utils libsqlite3-dev pkg-config
           for tool in ffmpeg ffprobe Xwayland xauth xdpyinfo; do command -v "$tool"; done
+
+      - name: Build and test Rust stage before integration tests
+        env:
+          CARGO_BUILD_JOBS: "2"
+        run: |
+          cargo fmt --manifest-path rust/stage-signal/Cargo.toml -- --check
+          cargo build --release --locked --manifest-path rust/stage-signal/Cargo.toml
+          cargo test --release --locked --manifest-path rust/stage-signal/Cargo.toml
 
       - name: Install core dependencies
         run: |
