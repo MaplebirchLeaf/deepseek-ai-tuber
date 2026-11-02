@@ -3,6 +3,7 @@
 
 pub mod completion;
 pub mod conversation;
+pub mod extraction;
 pub mod guard;
 pub mod history_search;
 pub mod knowledge;

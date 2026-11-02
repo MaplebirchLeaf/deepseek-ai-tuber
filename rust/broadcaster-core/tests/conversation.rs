@@ -594,3 +594,84 @@ fn real_rust_policy_protects_the_complete_memory_and_speech_boundary() {
         1
     );
 }
+
+#[test]
+fn rust_core_automatically_extracts_and_recalls_a_preference_outside_the_recent_window() {
+    let f = Fixture::new();
+    deepseek_broadcaster_core::knowledge::install_schema(&f.0).unwrap();
+    let engine = deepseek_broadcaster_core::extraction::MemoryEngine::new(
+        deepseek_broadcaster_core::knowledge::LongTermStore::open_existing(&f.0).unwrap(),
+    );
+    let mut core = ConversationCore::new(
+        RuntimeConfig {
+            min_input_interval: Duration::ZERO,
+            ..Default::default()
+        },
+        CoreConfig {
+            history_turns: 1,
+            ..Default::default()
+        },
+        ["主".into(), "副".into()],
+        MemoryStore::open(&f.0).unwrap(),
+        Policy,
+    )
+    .unwrap();
+    core.attach_memory_engine(engine).unwrap();
+    let first = start(&mut core, Character::Main, "v", "我爱吃白米饭。");
+    let NextStep::Completed(done) = core
+        .accept_reply(first.id, final_reply("记住啦。"))
+        .unwrap()
+    else {
+        panic!()
+    };
+    assert_eq!(
+        done.memory_update,
+        deepseek_broadcaster_core::extraction::MemoryUpdate::Updated { nodes: 1 }
+    );
+    let mut memory = MemoryStore::open(&f.0).unwrap();
+    for i in 0..60 {
+        memory
+            .save_turn(&scope("main", "v"), &format!("无关问题{i}"), "无关回答")
+            .unwrap();
+    }
+    let next = start(&mut core, Character::Main, "v", "你记得我爱吃什么吗");
+    assert!(next.messages.iter().any(
+        |message| matches!(message,Message::User(text) if text.contains("观众明确自述：喜欢白米饭"))
+    ));
+    assert!(
+        !next
+            .messages
+            .contains(&Message::Assistant("记住啦。".into()))
+    );
+    core.fail_model(next.id).unwrap();
+    let pet = start(&mut core, Character::Pet, "v", "你记得吗");
+    assert!(!format!("{:?}", pet.messages).contains("白米饭"));
+}
+#[test]
+fn derived_memory_failure_keeps_original_turn_and_is_reported_separately() {
+    let f = Fixture::new();
+    deepseek_broadcaster_core::knowledge::install_schema(&f.0).unwrap();
+    let mut core = f.core(0);
+    core.attach_memory_engine(deepseek_broadcaster_core::extraction::MemoryEngine::new(
+        deepseek_broadcaster_core::knowledge::LongTermStore::open_existing(&f.0).unwrap(),
+    ))
+    .unwrap();
+    let first = start(&mut core, Character::Main, "v", "我喜欢白米饭");
+    Connection::open(&f.0).unwrap().execute_batch("CREATE TRIGGER deny_memory BEFORE INSERT ON memory_nodes BEGIN SELECT RAISE(ABORT,'synthetic'); END;").unwrap();
+    let NextStep::Completed(done) = core.accept_reply(first.id, final_reply("好。")).unwrap()
+    else {
+        panic!()
+    };
+    assert_eq!(
+        done.memory_update,
+        deepseek_broadcaster_core::extraction::MemoryUpdate::Failed
+    );
+    assert_eq!(
+        MemoryStore::open(&f.0)
+            .unwrap()
+            .count(&scope("main", "v"))
+            .unwrap(),
+        1
+    );
+    assert_eq!(core.status().model_requests, 1);
+}
