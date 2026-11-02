@@ -32,7 +32,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8
         with:
           toolchain: "1.97.0"
-          components: rustfmt
+          components: rustfmt,clippy
 
       - name: Go race tests and vet
         working-directory: control
@@ -77,6 +77,15 @@ jobs:
         run: |
           python -m pip install --upgrade pip uv
           uv pip install --system -r requirements/core.lock.txt -r requirements/dev.txt
+
+      - name: Verify Rust business core without paid providers
+        env:
+          CARGO_BUILD_JOBS: "2"
+        run: |
+          cargo fmt --manifest-path rust/broadcaster-core/Cargo.toml --check
+          cargo clippy --locked --manifest-path rust/broadcaster-core/Cargo.toml --all-targets -- -D warnings
+          cargo test --release --locked --manifest-path rust/broadcaster-core/Cargo.toml --all-targets
+          cargo run --release --locked --manifest-path rust/broadcaster-core/Cargo.toml --example mock_conversation
 
       - name: Unit tests
         run: python -m pytest
