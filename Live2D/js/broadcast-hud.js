@@ -31,7 +31,7 @@
     const moments = element("section", "bh-moments"), header = element("div", "bh-moments-header");
     const connection = element("span", "bh-connection", "待接入");
     header.append(element("h2", "bh-title", "互动时刻"), connection);
-    const day = element("p", "bh-day", "按中国日累计");
+    const day = element("p", "bh-day", "每日累计");
     const description = element("p", "bh-description", "礼物、进场与聊天的互动回执");
     const rules = element("ul", "bh-rules"), recent = element("ol", "bh-recent");
     const simulated = element("p", "bh-simulation-note", "本地模拟 · 不计入今日");
@@ -49,7 +49,7 @@
       connection.textContent = connected ? "已连接" : "待接入";
       moments.dataset.connection = connected ? "connected" : "disconnected";
       const date = text(data.date, 10);
-      day.textContent = /^\d{4}-\d{2}-\d{2}$/.test(date) && data.timezone === "Asia/Shanghai" ? `${date.slice(5).replace("-", "/")} · 中国日累计` : "按中国日累计";
+      day.textContent = /^\d{4}-\d{2}-\d{2}$/.test(date) && data.timezone === "Asia/Shanghai" ? `${date.slice(5).replace("-", "/")} · 每日累计` : "每日累计";
       for (const [view, key] of [[food, "fish_food"], [entries, "entries"]]) {
         const actual = count(today[key]), test = count(simulation[key]);
         view.value.textContent = connected && actual !== null ? numberLabel(actual) : "待接入";

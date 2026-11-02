@@ -23,7 +23,7 @@ test('unconnected counters stay pending and simulations/received receipts are ex
   assert.equal(root.querySelectorAll('.bh-event').length,1);
   assert.equal(root.querySelector('.bh-event-state').textContent,'模拟 · 已收到');
   assert.equal(root.querySelector('.bh-simulation-note').hidden,false);
-  assert.equal(root.querySelector('.bh-day').textContent,'11/03 · 中国日累计');h.event('pagehide');
+  assert.equal(root.querySelector('.bh-day').textContent,'11/03 · 每日累计');h.event('pagehide');
 });
 
 test('connected receipts have factual statuses and untrusted text never becomes HTML',async()=>{
