@@ -195,6 +195,14 @@ pub struct RequestId {
     round: usize,
 }
 
+impl RequestId {
+    pub(crate) fn same_turn(&self, other: &Self) -> bool {
+        self.lease == other.lease
+    }
+    pub(crate) fn round(&self) -> usize {
+        self.round
+    }
+}
 
 #[derive(Clone, Debug)]
 pub struct ModelRequest {
