@@ -6,7 +6,7 @@ use serde_json::{Value, json};
 use std::collections::{HashMap, VecDeque};
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -47,10 +47,11 @@ fn emit(event: &Value) {
     // Legacy Python parents drain stdout; combined mode persists the same events here.
     let mut stdout = std::io::stdout().lock();
     let _ = writeln!(stdout, "{event}");
-    if let Some(sink) = EVENT_SINK.get() {
-        if sink.persist(event).is_err() && !EVENT_FAILURE_REPORTED.swap(true, Ordering::Relaxed) {
-            eprintln!("stage event storage failed; HTTP state remains available");
-        }
+    if let Some(sink) = EVENT_SINK.get()
+        && sink.persist(event).is_err()
+        && !EVENT_FAILURE_REPORTED.swap(true, Ordering::Relaxed)
+    {
+        eprintln!("stage event storage failed; HTTP state remains available");
     }
 }
 fn origin_allowed(origin: &str) -> bool {
@@ -124,7 +125,7 @@ fn respond(stream: &mut TcpStream, status: u16, data: Value, origin: &str, head:
         let _ = stream.write_all(&raw);
     }
 }
-fn mouth_snapshot(output: &PathBuf) -> Result<Value, u16> {
+fn mouth_snapshot(output: &Path) -> Result<Value, u16> {
     let path = output.join("mouth.json");
     let metadata = std::fs::symlink_metadata(&path).map_err(|_| 503u16)?;
     if !metadata.is_file() || metadata.len() > 16384 {
