@@ -720,3 +720,36 @@ fn saved_cast_hot_switch_routes_public_defaults_and_keeps_private_preview_availa
         ]
     );
 }
+
+#[test]
+fn actual_stage_origin_reads_music_but_cannot_control_the_host() {
+    let mut host = Host::new();
+    host.migrate();
+    host.start();
+    let stage = "http://127.0.0.1:12345";
+    assert_eq!(
+        host.try_request("GET", "/music/status", Value::Null, Some(stage))
+            .unwrap()
+            .0,
+        200
+    );
+    for (method, path, body) in [
+        ("POST", "/runtime/control", json!({"action":"resume"})),
+        (
+            "POST",
+            "/send",
+            json!({"type":"comment","data":{"content":"不要调用模型","username":"观众"}}),
+        ),
+        ("POST", "/music/control", json!({"action":"stop"})),
+        ("GET", "/runtime/status", Value::Null),
+        ("GET", "/game/status", Value::Null),
+    ] {
+        assert_eq!(
+            host.try_request(method, path, body, Some(stage)).unwrap().0,
+            403,
+            "{method} {path}"
+        );
+    }
+    assert_eq!(host.status()["mode"], "paused");
+    assert_eq!(host.status()["model_requests"], 0);
+}

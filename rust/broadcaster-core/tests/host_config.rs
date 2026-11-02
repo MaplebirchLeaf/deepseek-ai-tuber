@@ -90,11 +90,7 @@ fn preserves_personas_existing_context_and_distinct_roles_without_writes() {
     assert_eq!(fs::read(&f.config).unwrap(), profile);
     assert_eq!(
         c.origins,
-        [
-            "http://127.0.0.1:8081",
-            "http://127.0.0.1:8082",
-            "http://127.0.0.1:12345"
-        ]
+        ["http://127.0.0.1:8081", "http://127.0.0.1:8082"]
     );
 }
 
@@ -378,7 +374,9 @@ fn stage_browser_origin_uses_only_the_saved_local_renderer_port() {
         json!([{"enable":true,"parameters":["tools/serve_linux_live2d.py","--port","23456"]}]);
     f.write(&v);
     let c = f.load().unwrap();
-    assert!(c.origins.contains(&"http://127.0.0.1:23456".into()));
+    assert_eq!(c.stage_origin, "http://127.0.0.1:23456");
+    assert_eq!(c.origins.len(), 2);
+    assert!(!c.origins.contains(&c.stage_origin));
     assert!(!c.origins.contains(&"http://127.0.0.1:12345".into()));
     assert!(!c.origins.iter().any(|v| v.contains("*")));
 }
@@ -493,4 +491,15 @@ fn current_cast_rechecks_private_permissions_nofollow_and_non_regular_files() {
         start.elapsed() < Duration::from_secs(1),
         "cast reader blocked on a FIFO"
     );
+}
+
+#[test]
+fn stage_and_operator_origins_cannot_share_a_port() {
+    let f = Fixture::new();
+    for port in [8081, 8082] {
+        let mut value = f.base();
+        value["coordination_program"] = json!([{"enable":true,"parameters":["tools/serve_linux_live2d.py","--port",port.to_string()]}]);
+        f.write(&value);
+        assert!(matches!(f.load(), Err(ConfigError::InvalidField)));
+    }
 }

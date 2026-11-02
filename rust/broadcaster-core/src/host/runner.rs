@@ -920,10 +920,15 @@ impl App {
 }
 
 fn serve_connection(mut stream: TcpStream, app: Arc<App>) {
-    let response = http::read_request(&mut stream, app.config.port, &app.config.origins);
+    let response = http::read_request(
+        &mut stream,
+        app.config.port,
+        &app.config.origins,
+        &app.config.stage_origin,
+    );
     match response {
         Ok((request, origin)) => {
-            http::write_response(&mut stream, app.route(request), origin.as_deref())
+            http::write_response(&mut stream, app.route(request), origin.as_ref())
         }
         Err(status) => http::write_response(
             &mut stream,

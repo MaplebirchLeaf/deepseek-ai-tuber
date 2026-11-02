@@ -12,6 +12,11 @@ pub struct Request {
     pub path: String,
     pub body: Value,
 }
+#[derive(Debug)]
+pub struct AllowedOrigin {
+    value: String,
+    readonly: bool,
+}
 pub struct Response {
     pub status: u16,
     pub body: Value,
@@ -51,7 +56,8 @@ pub fn read_request(
     stream: &mut TcpStream,
     port: u16,
     origins: &[String],
-) -> Result<(Request, Option<String>), u16> {
+    stage_origin: &str,
+) -> Result<(Request, Option<AllowedOrigin>), u16> {
     if !stream.peer_addr().map_err(|_| 403u16)?.ip().is_loopback() {
         return Err(403);
     }
@@ -82,15 +88,24 @@ pub fn read_request(
     let mut origin = None;
     let mut length = None;
     let mut host = None;
+    let mut preflight_method = None;
     for header in parsed.headers.iter() {
         let value = std::str::from_utf8(header.value)
             .map_err(|_| 400u16)?
             .trim();
         if header.name.eq_ignore_ascii_case("origin") {
-            if origin.is_some() || !origins.iter().any(|allowed| allowed == value) {
+            if origin.is_some() {
                 return Err(403);
             }
             origin = Some(value.to_string());
+        } else if header
+            .name
+            .eq_ignore_ascii_case("access-control-request-method")
+        {
+            if preflight_method.is_some() {
+                return Err(400);
+            }
+            preflight_method = Some(value.to_string());
         } else if header.name.eq_ignore_ascii_case("host") {
             if host.is_some() {
                 return Err(400);
@@ -109,6 +124,25 @@ pub fn read_request(
     if host != format!("127.0.0.1:{port}") && host != format!("localhost:{port}") {
         return Err(403);
     }
+    let origin = match origin {
+        Some(value) if value == stage_origin => {
+            let read = method == "GET"
+                || (method == "OPTIONS" && preflight_method.as_deref() == Some("GET"));
+            if path != "/music/status" || !read {
+                return Err(403);
+            }
+            Some(AllowedOrigin {
+                value,
+                readonly: true,
+            })
+        }
+        Some(value) if origins.iter().any(|allowed| allowed == &value) => Some(AllowedOrigin {
+            value,
+            readonly: false,
+        }),
+        Some(_) => return Err(403),
+        None => None,
+    };
     if !matches!(method.as_str(), "GET" | "POST" | "OPTIONS") {
         return Err(405);
     }
@@ -134,7 +168,7 @@ pub fn read_request(
     Ok((Request { method, path, body }, origin))
 }
 
-pub fn write_response(stream: &mut TcpStream, response: Response, origin: Option<&str>) {
+pub fn write_response(stream: &mut TcpStream, response: Response, origin: Option<&AllowedOrigin>) {
     let raw = serde_json::to_vec(&response.body)
         .unwrap_or_else(|_| br#"{"code":500,"message":"response_failed"}"#.to_vec());
     let reason = match response.status {
@@ -152,7 +186,10 @@ pub fn write_response(stream: &mut TcpStream, response: Response, origin: Option
         503 => "Service Unavailable",
         _ => "Error",
     };
-    let cors=origin.map(|v|format!("Access-Control-Allow-Origin: {v}\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\nAccess-Control-Allow-Headers: Content-Type\r\n")).unwrap_or_default();
+    let cors=origin.map(|v| {
+        let methods = if v.readonly { "GET, OPTIONS" } else { "GET, POST, OPTIONS" };
+        format!("Access-Control-Allow-Origin: {}\r\nAccess-Control-Allow-Methods: {methods}\r\nAccess-Control-Allow-Headers: Content-Type\r\n", v.value)
+    }).unwrap_or_default();
     let headers = format!(
         "HTTP/1.1 {} {reason}\r\nContent-Type: application/json; charset=utf-8\r\nContent-Length: {}\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nConnection: close\r\n{cors}\r\n",
         response.status,
@@ -171,13 +208,18 @@ mod tests {
     use std::net::TcpListener;
     use std::thread;
 
-    fn parse(build: impl FnOnce(u16) -> Vec<u8>) -> Result<(Request, Option<String>), u16> {
+    fn parse(build: impl FnOnce(u16) -> Vec<u8>) -> Result<(Request, Option<AllowedOrigin>), u16> {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
         let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
         let mut stream = listener.accept().unwrap().0;
         client.write_all(&build(port)).unwrap();
-        read_request(&mut stream, port, &["http://127.0.0.1:8081".into()])
+        read_request(
+            &mut stream,
+            port,
+            &["http://127.0.0.1:8081".into()],
+            "http://127.0.0.1:12345",
+        )
     }
     fn post(port: u16, body: &[u8]) -> Vec<u8> {
         let mut bytes = format!(
@@ -187,6 +229,94 @@ mod tests {
         .into_bytes();
         bytes.extend_from_slice(body);
         bytes
+    }
+
+    fn stage_request(
+        method: &str,
+        path: &str,
+        preflight: &str,
+    ) -> Result<(Request, Option<AllowedOrigin>), u16> {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let mut stream = listener.accept().unwrap().0;
+        write!(client, "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nOrigin: http://127.0.0.1:12345\r\n{preflight}\r\n").unwrap();
+        read_request(
+            &mut stream,
+            port,
+            &["http://127.0.0.1:8081".into()],
+            "http://127.0.0.1:12345",
+        )
+    }
+
+    #[test]
+    fn stage_origin_is_limited_to_reading_music_status() {
+        assert!(stage_request("GET", "/music/status", "").is_ok());
+        for (method, path, headers) in [
+            ("POST", "/music/status", ""),
+            ("POST", "/runtime/control", ""),
+            ("GET", "/runtime/status", ""),
+            ("GET", "/game/status", ""),
+            ("OPTIONS", "/music/status", ""),
+            (
+                "OPTIONS",
+                "/music/status",
+                "Access-Control-Request-Method: POST\r\n",
+            ),
+            (
+                "OPTIONS",
+                "/music/status",
+                "Access-Control-Request-Method: get\r\n",
+            ),
+            (
+                "OPTIONS",
+                "/runtime/control",
+                "Access-Control-Request-Method: GET\r\n",
+            ),
+        ] {
+            assert_eq!(
+                stage_request(method, path, headers).err(),
+                Some(403),
+                "{method} {path}"
+            );
+        }
+        assert!(
+            stage_request(
+                "OPTIONS",
+                "/music/status",
+                "Access-Control-Request-Method: GET\r\n"
+            )
+            .is_ok()
+        );
+    }
+
+    #[test]
+    fn stage_response_advertises_readonly_cors_instead_of_operator_methods() {
+        let (_, origin) = stage_request("GET", "/music/status", "").unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let mut stream = listener.accept().unwrap().0;
+        let server = thread::spawn(move || {
+            write_response(&mut stream, Response::ok(json!({})), origin.as_ref())
+        });
+        client
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        let mut raw = String::new();
+        client.read_to_string(&mut raw).unwrap();
+        server.join().unwrap();
+        assert!(raw.contains("Access-Control-Allow-Origin: http://127.0.0.1:12345\r\n"));
+        assert!(raw.contains("Access-Control-Allow-Methods: GET, OPTIONS\r\n"));
+        assert!(!raw.contains("GET, POST"));
+        assert_eq!(
+            stage_request(
+                "OPTIONS",
+                "/music/status",
+                "Access-Control-Request-Method: GET\r\nAccess-Control-Request-Method: POST\r\n"
+            )
+            .err(),
+            Some(400)
+        );
     }
 
     #[test]
@@ -200,7 +330,10 @@ mod tests {
         assert_eq!(request.method, "POST");
         assert_eq!(request.path, "/send");
         assert_eq!(request.body["content"], "白米饭");
-        assert_eq!(origin.as_deref(), Some("http://127.0.0.1:8081"));
+        assert_eq!(
+            origin.as_ref().map(|origin| origin.value.as_str()),
+            Some("http://127.0.0.1:8081")
+        );
         let (request, origin) = parse(|port| {
             format!("GET /runtime/status HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n").into_bytes()
         })
@@ -341,7 +474,10 @@ mod tests {
         let mut stream = listener.accept().unwrap().0;
         client.write_all(format!("POST /send HTTP/1.1\r\nHost: localhost:{port}\r\nContent-Length: 100\r\n\r\n{{}}").as_bytes()).unwrap();
         client.shutdown(Shutdown::Write).unwrap();
-        assert_eq!(read_request(&mut stream, port, &[]).err(), Some(400));
+        assert_eq!(
+            read_request(&mut stream, port, &[], "http://127.0.0.1:12345").err(),
+            Some(400)
+        );
     }
 
     #[test]
@@ -380,7 +516,10 @@ mod tests {
             write_response(
                 &mut stream,
                 Response::ok(json!({"content":"白米饭"})),
-                Some("http://127.0.0.1:8081"),
+                Some(&AllowedOrigin {
+                    value: "http://127.0.0.1:8081".into(),
+                    readonly: false,
+                }),
             )
         });
         client
@@ -395,6 +534,7 @@ mod tests {
         assert!(headers.contains("Cache-Control: no-store\r\n"));
         assert!(headers.contains("X-Content-Type-Options: nosniff\r\n"));
         assert!(headers.contains("Access-Control-Allow-Origin: http://127.0.0.1:8081\r\n"));
+        assert!(headers.contains("Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n"));
         let length: usize = headers
             .lines()
             .find_map(|line| line.strip_prefix("Content-Length: "))

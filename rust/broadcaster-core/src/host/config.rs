@@ -60,6 +60,7 @@ pub struct HostConfig {
     pub python: PathBuf,
     pub port: u16,
     pub origins: Vec<String>,
+    pub stage_origin: String,
     pub callback_port: u16,
     pub database: PathBuf,
     pub runtime_storage_enabled: bool,
@@ -475,6 +476,10 @@ impl HostConfig {
         if !Policy::from_json(&library, Some(&content_safety)).ready() {
             return Err(ConfigError::PolicyUnavailable);
         }
+        let stage_port = stage_port(&value)?;
+        if stage_port == port || stage_port == callback_port {
+            return Err(ConfigError::InvalidField);
+        }
         Ok(Self {
             root,
             config_path,
@@ -483,8 +488,8 @@ impl HostConfig {
             origins: vec![
                 format!("http://127.0.0.1:{callback_port}"),
                 format!("http://127.0.0.1:{port}"),
-                format!("http://127.0.0.1:{}", stage_port(&value)?),
             ],
+            stage_origin: format!("http://127.0.0.1:{stage_port}"),
             callback_port,
             database,
             runtime_storage_enabled,
