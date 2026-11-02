@@ -9,3 +9,4 @@ pub mod knowledge;
 pub mod memory;
 mod recall_visibility;
 pub mod runtime;
+pub mod vector_store;
