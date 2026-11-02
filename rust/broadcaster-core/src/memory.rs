@@ -190,11 +190,13 @@ impl MemoryStore {
         if !(1..=50).contains(&limit) {
             return Err(MemoryError::InvalidLimit);
         }
-        let mut statement = self.connection.prepare(
+        let visible =
+            crate::recall_visibility::visible_clause(&self.connection, "conversation_turns.id")?;
+        let mut statement = self.connection.prepare(&format!(
             "SELECT id,question,answer,created_at FROM conversation_turns
-            WHERE character_id=?1 AND channel=?2 AND session_id=?3
-            ORDER BY id DESC LIMIT ?4",
-        )?;
+            WHERE character_id COLLATE BINARY=?1 AND channel COLLATE BINARY=?2 AND session_id COLLATE BINARY=?3
+            AND {visible} ORDER BY id DESC LIMIT ?4"
+        ))?;
         let mut turns = statement
             .query_map(
                 params![
@@ -265,7 +267,7 @@ impl MemoryStore {
     pub fn count(&self, scope: &MemoryScope) -> Result<u64, MemoryError> {
         let count: i64 = self.connection.query_row(
             "SELECT COUNT(*) FROM conversation_turns
-            WHERE character_id=?1 AND channel=?2 AND session_id=?3",
+            WHERE character_id COLLATE BINARY=?1 AND channel COLLATE BINARY=?2 AND session_id COLLATE BINARY=?3",
             params![scope.character_id, scope.channel, scope.session_id],
             |row| row.get(0),
         )?;

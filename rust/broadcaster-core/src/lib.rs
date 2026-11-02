@@ -4,5 +4,7 @@
 pub mod completion;
 pub mod conversation;
 pub mod guard;
+pub mod knowledge;
 pub mod memory;
+mod recall_visibility;
 pub mod runtime;

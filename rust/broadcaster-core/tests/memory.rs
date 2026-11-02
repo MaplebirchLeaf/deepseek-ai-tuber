@@ -444,3 +444,33 @@ fn runtime_database_callback_failure_is_not_reported_as_completion() {
     assert!(!runtime.status().inflight);
     assert_eq!(store.history(&scope, 50).unwrap(), vec![prior]);
 }
+
+#[test]
+fn scope_identity_stays_exact_even_if_an_existing_table_uses_nocase_collation() {
+    let fixture = Fixture::new();
+    let path = fixture.0.join("nocase.db");
+    Connection::open(&path).unwrap().execute_batch("CREATE TABLE conversation_turns(id INTEGER PRIMARY KEY AUTOINCREMENT,character_id TEXT COLLATE NOCASE NOT NULL,channel TEXT COLLATE NOCASE NOT NULL,session_id TEXT COLLATE NOCASE NOT NULL,question TEXT NOT NULL,answer TEXT NOT NULL,created_at REAL NOT NULL);").unwrap();
+    let mut memory = MemoryStore::open(&path).unwrap();
+    for actor in ["main", "Main"] {
+        for channel in ["live", "Live"] {
+            for viewer in ["v", "V"] {
+                let s = scope(actor, channel, viewer);
+                memory
+                    .save_turn(&s, &format!("{actor}/{channel}/{viewer}"), "合成回答")
+                    .unwrap();
+            }
+        }
+    }
+    for actor in ["main", "Main"] {
+        for channel in ["live", "Live"] {
+            for viewer in ["v", "V"] {
+                let s = scope(actor, channel, viewer);
+                assert_eq!(memory.count(&s).unwrap(), 1);
+                assert_eq!(
+                    memory.history(&s, 50).unwrap()[0].question,
+                    format!("{actor}/{channel}/{viewer}")
+                );
+            }
+        }
+    }
+}
