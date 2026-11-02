@@ -62,7 +62,7 @@ def build_local_model_controls(common, config=None):
                 'DeepSeek-chan（显示名：大鲸鱼）：神宫凉子（原画及拆分）、霓虹猫_NeonNeko（Live2D 建模）；来源：神宫凉子免费配布模型。\n'
                 '小鲸鱼 / DS 鲸鱼娘：上善无形（角色原作「溟月」）、ZipZipPipe（二次设计）、氵六青（Live2D）；'
                 '来源：https://github.com/A8Chann/dsh-pet-live2d/tree/053f0837284c4997634842e77906c083b060f9d1/dsh-live2d-pet/pets/ds-whale-girl ；'
-                '许可：CC BY-NC-SA 4.0 https://creativecommons.org/licenses/by-nc-sa/4.0/ 。'
+                '许可：https://creativecommons.org/licenses/by-nc-sa/4.0/ 。'
                 '模型内容未改动，仅调整显示布局与入口别名。'
             )).props('readonly').classes('w-full')
             credit.is_config_field = False
