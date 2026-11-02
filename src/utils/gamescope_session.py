@@ -258,6 +258,7 @@ class GamescopeSession(IsolatedGameSession):
                              'running': _process_start(child['pid']) == child['start']})
         return {'app_id': APP_ID, 'backend': 'gamescope', 'display': self.display, 'window_title': self.window_title,
                 'width': self.width, 'height': self.height, 'closed': self._stopped.is_set(),
+                'degraded': self._input_revoked.is_set() and not self._stopped.is_set(),
                 'ready': bool(self.ready) and not self._stopped.is_set() and len(children) == 4
                          and all(item['running'] for item in children) and self._display_identity(),
                 'cursor_visibility_verified': False, 'children': children}

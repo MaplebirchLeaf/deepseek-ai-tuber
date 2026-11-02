@@ -85,6 +85,7 @@ class IsolatedGameSession:
         self._buffer = b''
         self._sequence = 0
         self._stopped = threading.Event()
+        self._input_revoked = threading.Event()
         self._lifecycle = threading.RLock()
         self._io = threading.Lock()
 
@@ -242,7 +243,7 @@ class IsolatedGameSession:
         if op not in ('observe', 'move', 'click', 'drag'):
             raise ValueError('仅支持observe/move/click/drag/release。')
         with self._io:
-            if self._stopped.is_set() or not self.ready:
+            if self._stopped.is_set() or self._input_revoked.is_set() or not self.ready:
                 raise RuntimeError('隔离会话未就绪或已经停止。')
             self._sequence += 1
             try:
@@ -256,7 +257,7 @@ class IsolatedGameSession:
                     self._write('driver-error.json', {'operation': op, 'error': type(error).__name__,
                                                      'message': str(error)[:300]})
                 finally:
-                    self.close()
+                    self.revoke_input()
                 raise
 
     def status(self):
@@ -269,13 +270,14 @@ class IsolatedGameSession:
                              'running': bool(start) and code is None and _process_start(child.pid) == start})
         return {'app_id': APP_ID, 'display': self.display, 'window_title': self.window_title,
                 'width': self.width, 'height': self.height, 'closed': self._stopped.is_set(),
+                'degraded': self._input_revoked.is_set() and not self._stopped.is_set(),
                 'ready': bool(self.ready) and not self._stopped.is_set() and len(children) == 3
                          and {child['role'] for child in children} == {'xephyr', 'wm', 'node'}
                          and all(child['running'] for child in children), 'children': children}
 
-    def cancel(self):
-        """Latch input off immediately, leaving the display for graceful game shutdown."""
-        self._stopped.set()
+    def revoke_input(self):
+        """Latch driver input off; capture failure must not close the game's display."""
+        self._input_revoked.set()
         self.ready = None
         child = self._driver
         if child is None or child.poll() is not None:
@@ -290,6 +292,11 @@ class IsolatedGameSession:
             return True
         except OSError:
             return False
+
+    def cancel(self):
+        """Explicit stop latches the session before graceful game/display shutdown."""
+        self._stopped.set()
+        return self.revoke_input()
 
     def close(self):
         self.cancel()  # Never wait for the request lock before interrupting native input.

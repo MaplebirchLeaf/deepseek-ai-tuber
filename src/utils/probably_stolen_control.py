@@ -203,6 +203,7 @@ class GameControl:
         self.game_children, self.excluded_children, self.child_returncodes = {}, {}, {}
         self.children_lock = threading.RLock()
         self.stopped = threading.Event()
+        self.input_revoked = threading.Event()
         self.action_lock, self.close_lock = threading.Lock(), threading.Lock()
 
     def attach(self, process):
@@ -286,15 +287,32 @@ class GameControl:
                 time.sleep(.02)
         raise ControlError('本次游戏后代尚未全部退出，急停未确认。')
 
+    def _session_status(self):
+        try:
+            return self.session.status()
+        except Exception:
+            self.revoke_input()
+            return {'ready': False}
+
     def status(self):
-        session = self.session.status()
-        running = bool(self.game_alive() and not self.stopped.is_set() and session['ready'])
+        session = self._session_status()
+        running = bool(self.game_alive() and not self.stopped.is_set())
+        degraded = running and (self.input_revoked.is_set() or not session['ready'])
         return {'app_id': APP_ID, 'backend': 'isolated_' + session.get('backend', 'xephyr'), 'simulated': False,
-                'running': running, 'mode': 'running' if running else 'stopped',
+                'running': running, 'mode': 'degraded' if degraded else 'running' if running else 'stopped',
+                'degraded': degraded, 'input_enabled': running and not degraded,
                 'game_pid': self.process.pid if self.process is not None else None,
                 'display': self.session.display, 'state_dir': str(self.session.state_dir),
                 'control_dir': str(self.control_dir), 'width': self.session.width, 'height': self.session.height,
-                'window_title': self.session.window_title, 'ready': session['ready'] and running}
+                'window_title': self.session.window_title, 'ready': session['ready'] and running and not degraded}
+
+    def revoke_input(self):
+        """Keep the game alive after a driver fault; only explicit close kills its tree."""
+        self.input_revoked.set()
+        try:
+            return self.session.revoke_input()
+        except Exception:
+            return False  # Controller still rejects every later input; keep game/display intact.
 
     def dispatch(self, request):
         op = request.get('op')
@@ -332,7 +350,7 @@ class GameControl:
         except ControlError:
             raise
         except Exception:
-            self.close('driver_unavailable')
+            self.revoke_input()
             raise ControlError('session_unavailable') from None
         finally:
             self.action_lock.release()
@@ -542,9 +560,8 @@ def run_game(arguments, *, state_dir=None, sdk_root=None, width=1280, height=720
                     quiet += 1
                     if quiet >= 2:
                         break
-                if not session.status()['ready']:
-                    reason = 'driver_unavailable'
-                    return 1
+                if not control._session_status()['ready'] and not control.input_revoked.is_set():
+                    control.revoke_input()
             return process.returncode if process.returncode is not None else 1
         finally:
             before = control.exit_snapshot()
