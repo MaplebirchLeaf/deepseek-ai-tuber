@@ -1,0 +1,430 @@
+"""Song controls exercise the real queues with silent streams and no services."""
+import threading
+from types import SimpleNamespace
+
+import pytest
+
+from fakes import FakeConfig
+from utils.audio import Audio
+from utils.audio_handle.playback_stream import PlaybackStream
+
+
+class SilentStream:
+    def __init__(self):
+        self.loaded = []
+        self.played = []
+        self.fades = []
+        self.stops = 0
+        self.volumes = []
+        self.volume_at_play = None
+        self.busy = False
+        self.on_load = lambda: None
+
+    def load(self, path):
+        self.loaded.append(path)
+        self.on_load()
+
+    def prepare(self):
+        return object()
+
+    def play(self, prepared_sound=None):
+        self.volume_at_play = self.volumes[-1] if self.volumes else None
+        self.played.append(self.loaded[-1])
+
+    def init(self):
+        pass
+
+    def set_volume(self, value):
+        self.volumes.append(value)
+
+    def get_busy(self):
+        return self.busy
+
+    def fadeout(self, ms):
+        self.fades.append(ms)
+        self.busy = False
+
+    def stop(self):
+        self.stops += 1
+        self.busy = False
+
+
+def song(title, **extra):
+    return {"type": "song", "tts_type": "none", "content": f"/songs/{title}.mp3",
+            "voice_path": f"/songs/{title}.mp3", **extra}
+
+
+@pytest.fixture
+def audio(monkeypatch, tmp_path):
+    for name, value in {
+        "message_queue": [], "voice_tmp_path_queue": [], "song_queue": [],
+        "song_current": None, "song_playing": False, "normal_playing_song": False,
+        "song_stop_epoch": 0, "song_resume_epoch": 0, "song_queue_epoch": 0,
+        "last_speech_at": -1e9,
+        "voice_tmp_path_queue_not_empty_flag": True,
+        "mixer_song": SilentStream(), "mixer_normal": SilentStream(),
+    }.items():
+        monkeypatch.setattr(Audio, name, value, raising=False)
+    instance = Audio.__new__(Audio)
+    instance.config = FakeConfig({
+        "play_audio": {"enable": True, "player": "pygame", "out_path": str(tmp_path)},
+        "visual_body": "live2d",
+        "choose_song": {"overlap_speech": True, "show_title": False, "show_lyrics": False},
+        "filter": {"priority_mapping": {"song": 5, "comment": 5},
+                   "message_queue_max_len": 100, "voice_tmp_path_queue_max_len": 100,
+                   "voice_tmp_path_queue_min_start_play": 0},
+    })
+    async def callback():
+        pass
+    instance.send_audio_play_info_to_callback = callback
+    monkeypatch.setattr("utils.runtime_store.get_store", lambda: None)
+    return instance
+
+
+def test_status_covers_all_song_stages_without_exposing_paths(audio):
+    Audio.song_current = song("正在播放")
+    Audio.song_playing = True
+    Audio.song_queue = [song("下一首")]
+    Audio.voice_tmp_path_queue = [{"type": "comment", "voice_path": "/private/chat.wav"}, song("待播放")]
+    Audio.message_queue = [{"type": "comment", "content": "聊天"}, song("待调度")]
+
+    state = audio.song_status()
+    assert state == {"available": True, "mode": "overlap", "playing": True,
+                     "stopping": False, "current_title": "正在播放",
+                     "queued_titles": ["下一首", "待播放", "待调度"], "queued_count": 3,
+                     "queue_limit": 5}
+
+
+@pytest.mark.parametrize("overlap", [True, False])
+def test_song_dispatch_does_not_wait_for_busy_speech_when_overlap_enabled(audio, overlap):
+    audio.config.config["audio_synthesis_type"] = "test_tone"
+    audio.config.config["choose_song"]["overlap_speech"] = overlap
+    Audio.mixer_normal.busy = True  # only_play_audio is occupied by the spoken reply.
+    speech = {"type": "comment", "voice_path": "chat.wav", "speaker": "pet"}
+    pending = {"type": "comment", "content": "下一条回复"}
+    Audio.voice_tmp_path_queue = [speech]
+    Audio.message_queue = [pending]
+
+    result = audio.audio_synthesis(song("现在播放", song_title="歌曲 - 歌手"))
+
+    assert result["code"] == 200
+    assert Audio.mixer_normal.busy is True and Audio.mixer_normal.stops == 0
+    assert Audio.voice_tmp_path_queue == [speech]
+    if overlap:
+        assert [item["song_title"] for item in Audio.song_queue] == ["歌曲 - 歌手"]
+        assert Audio.message_queue == [pending]
+    else:
+        assert Audio.song_queue == []
+        assert Audio.message_queue[0] is pending
+        assert Audio.message_queue[1]["type"] == "song"
+
+
+def test_skip_preserves_next_songs_and_all_speech(audio):
+    current = song("当前")
+    Audio.song_current = current
+    Audio.song_playing = True
+    Audio.song_queue = [song("下一首")]
+    pending = {"type": "comment", "content": "等待合成"}
+    speech = {"type": "comment", "voice_path": "chat.wav", "speaker": "pet"}
+    Audio.message_queue = [pending]
+    Audio.voice_tmp_path_queue = [speech, song("再下一首")]
+
+    state = audio.skip_song(fade_ms=120)
+    assert state["stopping"] is True
+    assert state["queued_titles"] == ["下一首", "再下一首"]
+    assert Audio.message_queue == [pending]
+    assert Audio.voice_tmp_path_queue[0] is speech
+    assert Audio.mixer_normal.fades == [] and Audio.mixer_normal.stops == 0
+    assert Audio.mixer_song.fades == [120]
+
+
+def test_repeated_skip_does_not_touch_the_next_queued_song(audio):
+    Audio.song_current = song("当前")
+    Audio.song_queue = [song("下一首")]
+    audio.skip_song()
+    audio.skip_song()
+    assert Audio.mixer_song.fades == [300]
+    assert audio.song_status()["queued_titles"] == ["下一首"]
+
+
+def test_skip_when_idle_does_not_drop_or_stop_next_song(audio):
+    queued = song("下一首")
+    Audio.song_queue = [queued]
+    state = audio.skip_song(fade_ms=0)
+    assert state["queued_count"] == 1
+    assert Audio.song_queue == [queued]
+    assert Audio.mixer_song.stops == 0
+
+
+def test_stop_still_silences_song_channel_if_bookkeeping_is_empty(audio):
+    # A previous player error must not make the explicit stop button ineffective.
+    Audio.mixer_song.busy = True
+    audio.stop_songs(fade_ms=0)
+    assert Audio.mixer_song.busy is False
+    assert Audio.mixer_song.stops == 1
+    assert Audio.mixer_normal.stops == 0
+
+
+def test_clear_removes_only_songs_and_their_temporary_files(audio, tmp_path):
+    regular = tmp_path / "owned.mp3"
+    regular.write_bytes(b"source")
+    temp = tmp_path / "resume.mp3"
+    temp.write_bytes(b"temporary")
+    chat = {"type": "comment", "content": "等待合成"}
+    speech = {"type": "comment", "voice_path": "pet.wav", "speaker": "pet"}
+    Audio.song_current = song("当前")
+    Audio.song_playing = True
+    Audio.song_queue = [song("队列")]
+    Audio.message_queue = [chat, song("消息")]
+    Audio.voice_tmp_path_queue = [song("原文件", voice_path=str(regular)), speech,
+                                  song("续播", voice_path=str(temp), temp_file=True)]
+
+    state = audio.stop_songs(fade_ms=0)
+    assert state["queued_count"] == 0 and state["stopping"] is True
+    assert Audio.song_queue == [] and Audio.message_queue == [chat]
+    assert Audio.voice_tmp_path_queue == [speech]
+    assert regular.exists() and not temp.exists()
+    assert Audio.mixer_song.stops == 1
+    assert Audio.mixer_normal.stops == 0
+
+
+@pytest.mark.parametrize("operation", ["skip_song", "stop_songs"])
+@pytest.mark.parametrize("mode", ["legacy", "unavailable"])
+def test_unsafe_shared_player_controls_are_rejected(audio, operation, mode):
+    if mode == "legacy":
+        audio.config.config["choose_song"]["overlap_speech"] = False
+    else:
+        Audio.mixer_song = None
+    queued = song("保留")
+    Audio.message_queue = [queued]
+    assert audio.song_status()["mode"] == mode
+    with pytest.raises(RuntimeError, match="独立"):
+        getattr(audio, operation)()
+    assert Audio.message_queue == [queued]
+    assert Audio.mixer_normal.stops == 0
+
+
+@pytest.mark.parametrize("disabled", ["playback", "synthesis"])
+def test_silent_playback_configuration_is_unavailable(audio, disabled):
+    if disabled == "playback":
+        audio.config.config["play_audio"]["enable"] = False
+    else:
+        audio.config.config["audio_synthesis_type"] = "none"
+    state = audio.song_status()
+    assert state["available"] is False and state["mode"] == "unavailable"
+    with pytest.raises(RuntimeError, match="独立"):
+        audio.skip_song()
+
+
+@pytest.mark.parametrize("stage", ["等待合成消息", "待播放音频"])
+def test_clear_rejects_already_popped_song_when_it_reaches_next_stage(audio, stage):
+    old_song = song("已出队")
+    assert audio.data_priority_insert("等待合成消息", old_song)["code"] == 200
+    Audio.message_queue.pop(0)  # A consumer owns this dict while clear runs.
+    audio.stop_songs(fade_ms=0)
+    result = audio.data_priority_insert(stage, old_song)
+    assert result["code"] != 200
+    assert Audio.message_queue == [] and Audio.voice_tmp_path_queue == []
+    assert audio._enqueue_song(old_song)["code"] != 200
+    assert Audio.song_queue == []
+
+
+def test_queue_limit_counts_all_waiting_song_stages_but_not_speech(audio):
+    audio.config.config["choose_song"]["queue_limit"] = 2
+    Audio.message_queue = [{"type": "comment", "content": "人声不计歌曲数"}]
+    first = song("第一首")
+    assert audio.data_priority_insert("等待合成消息", first)["code"] == 200
+    assert audio._enqueue_song(song("第二首"))["code"] == 200
+    assert audio.data_priority_insert("待播放音频", song("太多了"))["code"] != 200
+    Audio.message_queue.remove(first)
+    assert audio.data_priority_insert("待播放音频", first)["code"] == 200
+    assert audio.song_status()["queued_count"] == 2
+
+
+def test_clear_during_decode_prevents_song_from_starting(audio):
+    Audio.mixer_song.on_load = lambda: audio.stop_songs(fade_ms=0)
+    audio._play_song(song("正在解码"))
+    assert Audio.mixer_song.played == []
+    assert Audio.song_current is None and Audio.song_playing is False
+
+
+def test_clear_while_loading_in_another_thread_prevents_play(audio):
+    entered, release = threading.Event(), threading.Event()
+    def loading():
+        entered.set()
+        assert release.wait(2)
+    Audio.mixer_song.on_load = loading
+    player = threading.Thread(target=audio._play_song, args=(song("载入中"),))
+    player.start()
+    try:
+        assert entered.wait(2)
+        audio.stop_songs(fade_ms=0)
+    finally:
+        release.set()
+        player.join(2)
+    assert not player.is_alive()
+    assert Audio.mixer_song.played == []
+    assert audio.song_status()["playing"] is False
+
+
+@pytest.mark.parametrize("operation", ["skip_song", "stop_songs"])
+def test_control_during_real_stream_decode_returns_before_decode_finishes(audio, operation):
+    """Actual decoding is in PlaybackStream.play, not its path-only load method."""
+    entered, release, control_done = threading.Event(), threading.Event(), threading.Event()
+    played, errors = [], []
+    stream = PlaybackStream(3)
+    stream._channel = SimpleNamespace(play=played.append, stop=lambda: None,
+                                      get_busy=lambda: False, set_volume=lambda value: None)
+    stream.init = lambda: None  # No pygame device is opened.
+    def decode():
+        entered.set()
+        assert release.wait(3)
+        return object()
+    stream._load_sound = decode
+    Audio.mixer_song = stream
+    current = song("真正解码中")
+    def play():
+        try:
+            audio._play_song(current)
+        except BaseException as exc:
+            errors.append(exc)
+    def control():
+        try:
+            getattr(audio, operation)(fade_ms=0)
+        except BaseException as exc:
+            errors.append(exc)
+        finally:
+            control_done.set()
+    player = threading.Thread(target=play)
+    controller = threading.Thread(target=control)
+    player.start()
+    try:
+        assert entered.wait(2)
+        controller.start()
+        assert control_done.wait(1), "歌曲解码占住了取消锁"
+        assert current.get("_song_cancelled") is True
+    finally:
+        release.set()
+        player.join(2)
+        if controller.ident is not None:
+            controller.join(2)
+    assert not player.is_alive() and not controller.is_alive()
+    assert errors == []
+    assert played == []
+    assert Audio.mixer_normal.stops == 0
+
+
+@pytest.mark.parametrize("failure", ["unavailable", "decode_error"])
+def test_prepare_failure_releases_song_state_and_temporary_clip(audio, tmp_path, failure):
+    temp = tmp_path / "resume.mp3"
+    temp.write_bytes(b"mock temporary clip")
+    def prepare():
+        if failure == "decode_error":
+            raise OSError("mock decoding failed")
+        return None
+    Audio.mixer_song.prepare = prepare
+    current = song("预加载失败", voice_path=str(temp), temp_file=True)
+    if failure == "decode_error":
+        with pytest.raises(OSError, match="decoding"):
+            audio._play_song(current)
+    else:
+        audio._play_song(current)
+    assert Audio.song_current is None and Audio.song_playing is False
+    assert Audio.mixer_song.played == [] and Audio.mixer_normal.stops == 0
+    assert not temp.exists()
+
+
+def test_skip_after_claim_before_play_preserves_next_song(audio, monkeypatch):
+    first, second = song("跳过"), song("保留")
+    Audio.song_queue = [first, second]
+    original = audio._play_song
+    class EndLoop(BaseException):
+        pass
+    def play(item):
+        audio.skip_song(fade_ms=0)
+        original(item)
+        raise EndLoop
+    monkeypatch.setattr(audio, "_play_song", play)
+    with pytest.raises(EndLoop):
+        audio._song_loop()
+    assert Audio.mixer_song.played == []
+    assert Audio.song_queue == [second]
+    assert Audio.song_current is None
+
+
+@pytest.mark.parametrize("operation", ["skip_song", "stop_songs"])
+def test_cancel_while_song_ends_does_not_schedule_a_resume(audio, monkeypatch, operation):
+    cfg = audio.config.config["choose_song"]
+    cfg.update(max_play_seconds=1, resume_after_cut=True, resume_max_times=2)
+    Audio.mixer_song.busy = True
+    times = iter([0, 2])
+    monkeypatch.setattr("utils.audio.time.monotonic", lambda: next(times, 2))
+    monkeypatch.setattr("utils.audio.time.sleep", lambda value: None)
+    original_fade = Audio.mixer_song.fadeout
+    def fade(ms):
+        original_fade(ms)
+        getattr(audio, operation)(fade_ms=0)
+    Audio.mixer_song.fadeout = fade
+    resumed = []
+    monkeypatch.setattr(audio, "_schedule_song_resume", lambda *args: resumed.append(args))
+    audio._play_song(song("限时退出中"))
+    assert resumed == []
+
+
+def test_clear_cancels_background_resume_after_export(audio, monkeypatch, tmp_path):
+    workers = []
+    monkeypatch.setattr("utils.audio.threading.Thread", lambda **kwargs: SimpleNamespace(
+        start=lambda: workers.append(kwargs["target"])))
+    class Segment:
+        def __getitem__(self, key):
+            return self
+        def __len__(self):
+            return 10000
+        def export(self, path, **kwargs):
+            from pathlib import Path
+            Path(path).write_bytes(b"mock export")
+            audio.stop_songs(fade_ms=0)
+    monkeypatch.setattr("utils.audio.AudioSegment.from_file", lambda path: Segment())
+    audio._schedule_song_resume("source.mp3", 2, song("被取消"))
+    workers[0]()
+    assert Audio.voice_tmp_path_queue == []
+    assert list((tmp_path / "song_resume").glob("*.mp3")) == []
+
+
+def test_song_title_and_volume_do_not_change_speech_settings(audio, monkeypatch):
+    cfg = audio.config.config["choose_song"]
+    cfg.update(volume=0.4, duck_ratio=0.25, show_title=True)
+    busy = iter([True] * 6 + [False])
+    Audio.mixer_song.get_busy = lambda: next(busy)
+    monkeypatch.setattr(Audio, "speech_active", lambda: True)
+    monkeypatch.setattr("utils.audio.time.sleep", lambda value: None)
+    captions = []
+    monkeypatch.setattr(audio, "_send_song_caption", lambda text, *_: captions.append(text))
+    audio._play_song(song("cache_12345", song_title="原曲名 - 歌手"))
+    assert captions == ["♪ 原曲名 - 歌手"]
+    assert Audio.mixer_song.volumes[0] == 0.4
+    assert Audio.mixer_song.volume_at_play == 0.4
+    assert Audio.mixer_song.volumes[-1] == pytest.approx(0.4 * 0.25)
+    assert max(Audio.mixer_song.volumes) == 0.4
+    assert Audio.mixer_normal.volumes == []
+
+
+def test_skipping_another_song_keeps_a_previous_songs_background_resume(audio, monkeypatch):
+    workers = []
+    monkeypatch.setattr("utils.audio.threading.Thread", lambda **kwargs: SimpleNamespace(
+        start=lambda: workers.append(kwargs["target"])))
+    class Segment:
+        def __getitem__(self, key):
+            return self
+        def __len__(self):
+            return 10000
+        def export(self, path, **kwargs):
+            from pathlib import Path
+            Path(path).write_bytes(b"mock export")
+    monkeypatch.setattr("utils.audio.AudioSegment.from_file", lambda path: Segment())
+    previous = song("之前限时切走的歌", song_title="应当保留", _song_queue_epoch=0, _song_stop_epoch=0)
+    audio._schedule_song_resume("source.mp3", 2, previous)
+    Audio.song_current = song("现在要跳过的另一首")
+    audio.skip_song(fade_ms=0)
+    workers[0]()
+    assert audio.song_status()["queued_titles"] == ["应当保留"]

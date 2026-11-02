@@ -1,0 +1,184 @@
+#!/usr/bin/env python3
+# Part of dafeiyu-ai-vtuber; see ../../LICENSE (GPL-3.0).
+"""One allowlisted local companion call. --validate-only never launches Wine."""
+import argparse
+import json
+import ntpath
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+import uuid
+
+HERE = Path(__file__).resolve().parent
+UDP = 'udp://127.0.0.1:17532?localaddr=127.0.0.1&fifo_size=65536&overrun_nonfatal=1'
+CHANNEL = 'MEDIASDK_CALL_FROM_RENDERER_ASYNC'
+ENCODERS = {'x264','ByteVC0','ByteVC1','H264_QSV','HEVC_QSV','H264_QSV_EX','HEVC_QSV_EX',
+            'H264_NVENC','HEVC_NVENC','H264_NVENC_EX','HEVC_NVENC_EX','H264_AMF','HEVC_AMF',
+            'H264_AMF_EX','HEVC_AMF_EX','HEVC_INTEL'}
+
+def require(test, message):
+    if not test:
+        raise ValueError(message)
+
+def source_id(value):
+    require(isinstance(value, str) and re.fullmatch(r'[0-9a-fA-F-]{36}', value), 'Source ID must be a UUID.')
+    uuid.UUID(value)
+
+def validate(value):
+    require(isinstance(value, dict) and set(value) == {'method','args'}, 'Use exactly method and args.')
+    method, args = value['method'], value['args']
+    require(isinstance(method, str) and isinstance(args, list), 'Invalid method/args types.')
+    if method in ('getVideoFormats','stopRecord'):
+        require(args == [], 'This method takes no arguments.')
+    elif method in ('getSourceData','setCurrentActiveSource'):
+        require(len(args) == (1 if method == 'getSourceData' else 2), 'Invalid source arguments.')
+        source_id(args[0])
+        if method == 'setCurrentActiveSource':
+            require(type(args[1]) is int and args[1] == 0, 'Only canvas 0 is allowed.')
+    elif method == 'addSource':
+        require(len(args) == 1 and isinstance(args[0], dict), 'One source object required.')
+        item = args[0]
+        require(set(item) == {'name','type','viewIndex','secondSource','liveScene','payload'}, 'Unexpected source fields.')
+        require(isinstance(item['name'], str) and 0 < len(item['name']) <= 80 and not any(ord(c)<32 for c in item['name']), 'Invalid source name.')
+        require(item['type'] == 'onlineMedia' and type(item['viewIndex']) is int and item['viewIndex'] == 0
+                and item['secondSource'] is False and item['liveScene'] == '', 'Only primary local onlineMedia is allowed.')
+        require(item['payload'] == {'url':UDP,'hardwareDecode':False,'bufferSize':2,'timeout':10,
+                'activeRestartPlay':False,'playEndNoDisplay':False,'linearAlpha':False,'ffmpegOptions':'','colorRange':3},
+                'Source payload must equal the fixed loopback test preset.')
+        require(all(type(item['payload'][k]) is bool for k in ('hardwareDecode','activeRestartPlay','playEndNoDisplay','linearAlpha')),
+                'Source toggles must be booleans.')
+    elif method == 'CANVAS_CALL':
+        require(len(args) == 1 and isinstance(args[0], dict), 'One canvas call required.')
+        call = args[0]
+        require(set(call) == {'type','index','path','argArray'} and call['type'] == 'APPLY'
+                and type(call['index']) is int and call['index'] == 0, 'Only read-only APPLY on canvas 0 is allowed.')
+        path, values = call['path'], call['argArray']
+        require(isinstance(path, list) and len(path) == 1 and isinstance(values, list), 'Invalid canvas path.')
+        allowed = {'getSettings': [[]], 'getVideoEncoders': [[True]],
+                   'getStreamId': [['DEFAULT'], ['RECORD']], 'getStreamInfo': [['RECORD']]}
+        require(isinstance(path[0], str) and path[0] in allowed and values in allowed[path[0]], 'Canvas operation is not allowlisted.')
+        if path[0] == 'getVideoEncoders':
+            require(len(values) == 1 and values[0] is True, 'Encoder argument must be true.')
+    elif method == 'startRecord':
+        require(len(args) == 1 and isinstance(args[0], dict) and set(args[0]) == {'videoEnc','params','vpaasConfig'}, 'Invalid recording arguments.')
+        item = args[0]
+        require(item['params'] == {} and item['vpaasConfig'] == '{}', 'Recording may not carry push parameters.')
+        enc = item['videoEnc']
+        require(isinstance(enc, dict) and enc.get('name') in ENCODERS, 'Use a source-verified encoder name.')
+        require(set(enc) <= {'name','codec','hardware','deviceName','adapterName','adapterLuid','activeLuid','index'}, 'Unexpected encoder fields.')
+        require(all(isinstance(v, (str,int,bool)) and len(str(v)) <= 256 for v in enc.values()), 'Invalid encoder values.')
+        if 'index' in enc:
+            require(type(enc['index']) is int and 0 <= enc['index'] <= 0xffffffff, 'Encoder index must be a nonnegative uint32 integer.')
+    elif method == 'updateSettings':
+        require(len(args) == 1 and isinstance(args[0], dict) and bool(args[0]), 'One nonempty settings object required.')
+        changes = args[0]
+        require(set(changes) <= {'resolution','fps','recordFolder','videoSaveFormat'}, 'Only local video/record settings may change.')
+        if 'resolution' in changes:
+            require(changes['resolution'] in ([1920,1080],[1080,1920]) and all(type(v) is int for v in changes['resolution']), 'Only 1080p canvas dimensions are allowed.')
+        if 'fps' in changes:
+            require(type(changes['fps']) is int and changes['fps'] == 30, 'Only 30 fps is allowed.')
+        if 'videoSaveFormat' in changes:
+            require(changes['videoSaveFormat'] == 'mkv', 'Only local MKV recording is allowed.')
+        if 'recordFolder' in changes:
+            folder = changes['recordFolder']
+            require(isinstance(folder,str) and len(folder) <= 1024 and not any(ord(c)<32 for c in folder), 'Invalid local record folder.')
+            drive, tail = ntpath.splitdrive(folder)
+            require(drive.lower() in ('c:','z:') and tail.startswith(('\\','/')) and not tail.startswith(('\\\\','//'))
+                    and ':' not in tail and not any(part == '..' for part in re.split(r'[\\/]',tail)), 'Recording requires an absolute local C: or Z: folder.')
+    else:
+        raise ValueError('Method is not allowlisted.')
+    return method, args
+
+def app_running(prefix):
+    for proc in Path('/proc').iterdir():
+        if not proc.name.isdigit():
+            continue
+        try:
+            lead = ' '.join(x.decode(errors='replace').lower().replace('\\','/')
+                            for x in (proc/'cmdline').read_bytes().split(b'\0')[:2])
+            if '/webcast_mate/' not in lead or '.exe' not in lead:
+                continue
+            env = dict(x.split(b'=',1) for x in (proc/'environ').read_bytes().split(b'\0') if b'=' in x)
+            if env.get(b'WINEPREFIX', b'').decode() == prefix:
+                return True
+        except OSError:
+            continue
+    return False
+
+def filtered(method, args, data):
+    if method == 'getSourceData' and isinstance(data, str):
+        item = json.loads(data)
+        require(isinstance(item, dict), 'Source reply is not an object.')
+        payload = item.get('payload', {})
+        result = {k:item[k] for k in ('type','name','viewIndex','secondSource','liveScene','transform','clip') if k in item}
+        result['payload'] = {k:payload[k] for k in ('hardwareDecode','bufferSize','timeout','activeRestartPlay','playEndNoDisplay','linearAlpha','colorRange') if k in payload}
+        result['loopback_url_matches'] = payload.get('url') == UDP
+        result['audio_setting'] = payload.get('audio',{}).get('setting',{})
+        return result
+    if method == 'CANVAS_CALL':
+        kind = args[0]['path'][0]
+        if kind == 'getSettings' and isinstance(data, dict):
+            return {k:data[k] for k in ('recordFolder','videoSaveFormat','useFMP4','fps','resolution','bitrate','videoEnc','newVideoEnc','encoderCore','encDeviceName') if k in data}
+        if kind == 'getStreamInfo' and isinstance(data, dict):
+            return {'file':data.get('file'), 'type':data.get('streamInfo',{}).get('type'), 'id':data.get('id')}
+    return data
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--runtime-env', type=Path, help='Use the running companion\'s exact Wine environment JSON.')
+    parser.add_argument('--transport', type=Path, default=HERE/'pipe_client.exe',
+                        help='Existing private Winelib transport executable (default: next to this script).')
+    parser.add_argument('--timeout-ms', type=int, default=15000)
+    parser.add_argument('--validate-only', action='store_true')
+    options = parser.parse_args()
+    require(500 <= options.timeout_ms <= 30000, 'Timeout must be 500–30000 ms.')
+    raw = sys.stdin.buffer.read(16385)
+    require(len(raw) <= 16384, 'Request exceeds 16 KiB.')
+    method, args = validate(json.loads(raw))
+    if options.validate_only:
+        print(json.dumps({'ok':True,'validated':method,'api_calls':0}, ensure_ascii=False))
+        return 0
+    require(options.runtime_env is not None, '--runtime-env is required; validation is available without it.')
+    transport = options.transport.expanduser().resolve()
+    require(transport.is_file(), 'Compile the private transport first, then provide --transport.')
+    settings = json.loads(options.runtime_env.read_text())
+    prefix = settings.get('WINEPREFIX')
+    require(isinstance(prefix, str) and Path(prefix).is_absolute() and app_running(prefix), 'No running companion in the selected prefix; no Wine process started.')
+    require(all(isinstance(settings.get(k),str) and Path(settings[k]).is_absolute() and Path(settings[k]).is_file()
+                for k in ('WINELOADER','WINESERVER')), 'Exact existing WINELOADER/WINESERVER paths required.')
+    env = os.environ.copy()
+    for key in ('WINEPREFIX','WINEARCH','WINELOADER','WINESERVER','WINEDLLPATH','LD_LIBRARY_PATH','WINEDEBUG','DISPLAY','WAYLAND_DISPLAY','XDG_RUNTIME_DIR','PULSE_SINK','PULSE_SOURCE'):
+        if key in settings:
+            require(isinstance(settings[key],str), 'Runtime environment values must be strings.')
+            env[key] = settings[key]
+    env['WINEDEBUG'] = '-all'
+    if method == 'updateSettings' and 'recordFolder' in args[0]:
+        drive, tail = ntpath.splitdrive(args[0]['recordFolder'])
+        parts = [part for part in re.split(r'[\\/]',tail) if part]
+        folder = (Path(prefix)/'drive_c').joinpath(*parts) if drive.lower() == 'c:' else Path('/').joinpath(*parts)
+        require(folder.is_dir(), 'Local recording directory must already exist; client does not create it.')
+    call_id = str(uuid.uuid4())
+    request = {'type':'invoke','channel':CHANNEL,'data':[method,args],'callId':call_id}
+    run = subprocess.run([str(transport), str(options.timeout_ms)],
+                         input=json.dumps(request,ensure_ascii=True,separators=(',',':')).encode(),
+                         stdout=subprocess.PIPE,stderr=subprocess.PIPE,env=env,timeout=options.timeout_ms/1000+5)
+    require(len(run.stdout) <= 262145, 'Reply exceeds output limit.')
+    reply = json.loads(run.stdout)
+    if run.returncode:
+        print(json.dumps({'ok':False,'method':method,'transport':reply,'automatic_retries':0}))
+        return 1
+    require(reply.get('type') == 'invoke-res' and reply.get('callId') == call_id and reply.get('channel') == CHANNEL, 'Response identity mismatch.')
+    print(json.dumps({'ok':True,'method':method,'call_id':call_id,'data':filtered(method,args,reply.get('data')),
+                      'automatic_retries':0},ensure_ascii=False))
+    return 0
+
+if __name__ == '__main__':
+    try:
+        raise SystemExit(main())
+    except (ValueError,TypeError,KeyError,OSError,subprocess.TimeoutExpired) as error:
+        # Do not echo untrusted request bodies, credentials or child stderr.
+        print(json.dumps({'ok':False,'error_type':type(error).__name__,
+                          'message':str(error) if isinstance(error,ValueError) and not isinstance(error,json.JSONDecodeError) else 'Local client failed; no automatic retry.'},ensure_ascii=False))
+        raise SystemExit(1)

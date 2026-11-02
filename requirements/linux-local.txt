@@ -1,0 +1,19 @@
+# Existing NiceGUI WebUI + original handler/playback chain, without recording,
+# platform SDKs or cloud TTS. Keep shared versions pinned by core.txt.
+-c core.txt
+nicegui==3.18.0
+requests==2.34.2
+openai==3.36.1
+numpy==2.2.6
+loguru==0.7.3
+schedule==1.2.2
+pydub==0.25.1
+pygame==2.6.1
+langid==1.1.6
+profanity==1.1
+pyahocorasick==2.3.1
+pypinyin==0.55.0
+jieba==0.42.1
+colorlog==6.12.0
+# pydub still imports audioop, removed from Python 3.13.
+audioop-lts==0.2.2; python_version >= '3.13'

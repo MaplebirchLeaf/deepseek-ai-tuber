@@ -1,0 +1,134 @@
+/* OBS uses fixed stage coordinates; fitStage scales the whole composition. */
+* { box-sizing: border-box; }
+html, body { width: 100%; height: 100%; margin: 0; overflow: hidden; background: #081b35; }
+body { display: grid; place-items: center; }
+#stage {
+  --ink: #173c50; --muted: #557480; --cream: #fff9ed; --aqua: #b6deda; --gold: #dfbe7d;
+  position: absolute; overflow: hidden; isolation: isolate; transform-origin: center;
+  width: var(--stage-width); height: var(--stage-height);
+  color: #f6fbff; font-family: "Noto Sans CJK SC", "Microsoft YaHei", sans-serif;
+  background: #102e51 url('../assets/stream-room-v2.png') center / cover no-repeat;
+}
+#stage::before {
+  content: ""; position: absolute; inset: 0; pointer-events: none;
+  background: linear-gradient(#061b3338, transparent 24%, transparent 65%, #061b3328);
+}
+#stage[data-layout="clean-landscape"] {
+  --stage-width: 1920px; --stage-height: 1080px;
+  --main-left: -80px; --main-bottom: -110px; --main-width: 560px; --main-height: 680px;
+  --pet-width: 260px; --pet-height: 300px;
+}
+#stage[data-layout="clean-portrait"] {
+  --stage-width: 1080px; --stage-height: 1920px;
+  --main-left: -120px; --main-bottom: -120px; --main-width: 600px; --main-height: 760px;
+  --pet-width: 300px; --pet-height: 350px;
+  background-image: url('../assets/stream-room-v2-portrait.png');
+}
+.model-frame { display: block; border: 0; background: transparent; }
+#model-surface { position: absolute; left: var(--main-left); bottom: var(--main-bottom); width: var(--main-width); height: var(--main-height); z-index: 3; }
+#model-surface .model-frame { width: 100%; height: 100%; transform: scale(1.25); transform-origin: center bottom; }
+#corner-pet { position: absolute; right: 20px; bottom: 20px; width: var(--pet-width); height: var(--pet-height); z-index: 5; }
+#stage[data-cast="main"] #corner-pet, #stage[data-cast="main"] .role-label-pet,
+#stage[data-cast="pet"] #model-surface, #stage[data-cast="pet"] .role-label-main { display: none; }
+#stage [hidden] { display: none !important; }
+
+/* The frame edges carry information; the center remains available for content. */
+#announcement {
+  position: absolute; top: 38px; left: 60px; right: 440px; min-height: 66px;
+  padding: 14px 22px; display: flex; align-items: center; gap: 20px;
+  border-radius: 16px; border: 1px solid #b7e4f057; background: #0d293fe8; z-index: 10;
+  box-shadow: 0 6px 24px #04172926;
+}
+#announcement span { font-size: 20px; color: #efd6a3; flex-shrink: 0; letter-spacing: 3px; }
+#announcement p { margin: 0; font-size: 25px; line-height: 1.5; overflow-wrap: anywhere; }
+#announcement p, #recent-comment p, #interaction-toast, #music-title {
+  display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 3; overflow: hidden;
+}
+#announcement p, #music-title { -webkit-line-clamp: 2; }
+#stage-status {
+  position: absolute; top: 46px; right: 60px; max-width: 340px; margin: 0;
+  padding: 13px 20px; border: 1px solid #b7e4f040; border-radius: 40px;
+  color: #e5f1f2; background: #0d293fd9; font-size: 21px; line-height: 1.4; z-index: 10;
+}
+#stage-status::before { content: ""; display: inline-block; width: 9px; height: 9px; margin-right: 12px; border-radius: 50%; background: #9cd7ce; vertical-align: 2px; }
+#stage[data-activity="thinking"] #stage-status::before { background: #efd6a3; animation: stage-pulse 1.8s ease-in-out infinite; }
+#stage[data-activity="offline"] #stage-status::before { background: #daaa9a; }
+.role-label {
+  position: absolute; bottom: 18px; z-index: 7; padding: 7px 17px;
+  background: #0b263cdb; border: 1px solid #adcfc857; border-radius: 30px;
+  color: #edf5ef; font-size: 20px; letter-spacing: 4px; line-height: 1.4; pointer-events: none;
+}
+.role-label-main { left: 56px; }
+.role-label-pet { right: 62px; }
+#music-card {
+  position: absolute; top: 128px; right: 60px; width: 340px; padding: 17px 20px;
+  display: flex; align-items: center; gap: 18px; border: 1px solid #b7e4f057;
+  background: #0d293fe8; border-radius: 18px; box-shadow: 0 6px 24px #04172926; z-index: 10;
+}
+.music-mark { flex: 0 0 46px; height: 46px; display: grid; place-items: center; color: #efd6a3; font: 38px/1 serif; border: 1px solid #dfbe7d70; border-radius: 50%; }
+#music-card div { min-width: 0; }
+#music-card small { color: #b7d5d7; font-size: 17px; letter-spacing: 2px; }
+#music-title { margin: 5px 0 0; font-size: 24px; line-height: 1.4; overflow-wrap: anywhere; }
+#music-subtitle { margin: 5px 0 0; color: #b7d5d7; font-size: 18px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+#music-subtitle:empty { display: none; }
+#recent-comment {
+  position: absolute; bottom: 245px; left: 500px; right: 340px; padding: 17px 23px;
+  border: 1px solid #b7e4f057; border-left: 3px solid #dfbe7d; border-radius: 3px 16px 16px 3px;
+  background: #0d293fe8; z-index: 10; box-shadow: 0 6px 24px #04172926;
+}
+#recent-comment small { color: #dfcba8; font-size: 18px; letter-spacing: 2px; }
+#recent-comment p { margin: 8px 0 0; font-size: 26px; line-height: 1.5; overflow-wrap: anywhere; }
+#interaction-toast {
+  position: absolute; right: 340px; bottom: 420px; max-width: 700px; padding: 20px 28px;
+  border-radius: 20px; background: #fff6e8f5; color: var(--ink); border: 1px solid #e6c990;
+  font-size: 28px; line-height: 1.5; z-index: 12; box-shadow: 0 10px 32px #001a3144;
+  animation: stage-arrive .24s ease-out;
+}
+#stage-caption {
+  position: absolute; z-index: 11; left: 500px; bottom: 58px; width: 1080px; min-height: 70px;
+  padding: 20px 27px 25px; border-radius: 22px; background: #fff9edf7;
+  border: 1px solid #dfbe7d; box-shadow: 0 10px 32px #001a3144; color: var(--ink);
+  font-size: 32px; font-weight: 500; line-height: 1.55; letter-spacing: .5px;
+  white-space: pre-wrap; overflow-wrap: anywhere; pointer-events: none;
+}
+#stage-caption::before {
+  display: block; content: attr(data-speaker); margin-bottom: 10px; color: var(--muted);
+  font-size: 20px; font-weight: 400; line-height: 1.4; letter-spacing: 3px;
+}
+
+/* Thinking stays next to the active host; celebrations never fill the center. */
+.so-layer { position: absolute; inset: 0; pointer-events: none; z-index: 9; overflow: hidden; }
+.so-bubble {
+  position: absolute; opacity: 0; transform: translateY(6px); transition: opacity .2s, transform .2s;
+  max-width: 300px; padding: 13px 17px; border-radius: 20px 20px 20px 5px;
+  background: var(--cream); border: 1px solid var(--gold); box-shadow: 0 8px 22px #001a3133;
+  color: var(--ink); font: 500 24px/1.4 "Noto Sans CJK SC", sans-serif;
+  display: flex; align-items: center; gap: 10px;
+}
+.so-bubble.on { opacity: 1; transform: translateY(0); }
+.so-mind { font-size: 26px; line-height: 1; }
+.so-dots { display: inline-flex; gap: 4px; }
+.so-dots i { width: 5px; height: 5px; border-radius: 50%; background: var(--ink); opacity: .25; animation: stage-pulse 1.2s infinite; }
+.so-dots i:nth-child(2) { animation-delay: .16s; }
+.so-dots i:nth-child(3) { animation-delay: .32s; }
+.so-fx { position: absolute; font-size: 34px; line-height: 1; animation: so-fly 2.6s ease-out forwards; }
+.so-clap { position: absolute; right: 105px; bottom: 300px; font-size: 56px; animation: stage-arrive .3s ease-out, stage-fade 3s forwards; }
+.so-clap[data-actor="main"] { left: 340px; right: auto; bottom: 450px; }
+@keyframes stage-pulse { 0%, 100% { opacity: .3; } 45% { opacity: 1; } }
+@keyframes stage-arrive { from { opacity: 0; transform: translateY(8px); } to { opacity: 1; transform: translateY(0); } }
+@keyframes stage-fade { 0%, 70% { opacity: 1; } 100% { opacity: 0; } }
+@keyframes so-fly { 0% { opacity: 0; transform: translateY(18px) scale(.7); } 18% { opacity: 1; } 100% { opacity: 0; transform: translateY(-160px) rotate(var(--rot)); } }
+
+#stage[data-layout="clean-portrait"] #announcement { top: 50px; left: 52px; right: 52px; }
+#stage[data-layout="clean-portrait"] #stage-status { top: 156px; right: 52px; }
+#stage[data-layout="clean-portrait"] #music-card { top: 156px; left: 52px; right: auto; width: 420px; }
+#stage[data-layout="clean-portrait"] #recent-comment { left: 380px; right: 60px; bottom: 680px; padding: 16px 22px; }
+#stage[data-layout="clean-portrait"] #recent-comment p { font-size: 25px; }
+#stage[data-layout="clean-portrait"] #stage-caption { left: 380px; width: 640px; bottom: 420px; }
+#stage[data-layout="clean-portrait"] #interaction-toast { right: 60px; bottom: 870px; max-width: 640px; font-size: 27px; }
+#stage[data-layout="clean-portrait"] .so-clap { bottom: 345px; }
+#stage[data-layout="clean-portrait"] .so-clap[data-actor="main"] { bottom: 520px; }
+@media (prefers-reduced-motion: reduce) {
+  #stage *, #stage *::before { animation: none !important; transition: none !important; }
+  .so-fx, .so-clap { display: none; }
+}

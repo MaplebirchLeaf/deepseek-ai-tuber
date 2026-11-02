@@ -1,0 +1,83 @@
+{
+  "checked_at": "2026-11-02",
+  "purpose": "本项目主播运行时的原创默认人设；公共默认配置已同步，未修改受保护配置或安装人设插件",
+  "cards": [
+    {
+      "file": "dafeiyu.txt",
+      "role_id": "main",
+      "status": "ORIGINAL_RUNTIME_PRESET",
+      "license": "See project root LICENSE",
+      "origin": "本项目原创对白与指令；仅借鉴白米饭、善意嘴硬等一般社区趣味，不复制第三方长篇人设或标签组",
+      "sha256": "d3434c6878bdc1a40fdd3b1e7addcda4566dcd4dd32c0c7f771eb8d691f475c2"
+    },
+    {
+      "file": "xiaofeiyu.txt",
+      "role_id": "pet",
+      "status": "ORIGINAL_RUNTIME_PRESET",
+      "license": "See project root LICENSE",
+      "origin": "本项目原创对白与指令；仅借鉴白米饭、善意嘴硬等一般社区趣味，不复制第三方长篇人设或标签组",
+      "sha256": "1637c562c0a2dc10d5d3cc9b26988b7d595dd4978869f9e0fdfab73f76fe6f73"
+    }
+  ],
+  "sources": [
+    {
+      "repository": "OMGLogic/dsh-whale-persona",
+      "url": "https://github.com/OMGLogic/dsh-whale-persona",
+      "commit": "ff77e9d17c945ee5a6a2ddcf2383074cd2a81e58",
+      "files_checked": [
+        {
+          "path": "LICENSE",
+          "blob_sha": "75976c841b3297e303ea3c6dd6262c3342340cac"
+        },
+        {
+          "path": "README.md",
+          "blob_sha": "1b334ca643e15857c6898a55509b81ed09c16945"
+        },
+        {
+          "path": "lib/index.mjs",
+          "blob_sha": "93e2b9d27f45ecafc7fd72d37b841eadab9a722c"
+        },
+        {
+          "path": "lib/client.js",
+          "blob_sha": "36a901afba5630e8926bc6eb04cd6fd98ee636ee"
+        }
+      ],
+      "code_license": "MIT; Copyright (c) 2026 OMGLogic",
+      "persona_text_status": "UNVERIFIED",
+      "reason": "README 明确说明内置 PERSONA_LOAD 标签组来自 QQ 群，非插件作者原创；原作者及单独授权未确认。",
+      "use": "复核作者README的人设说明与来源声明；只参考喜爱白米饭、拒绝肥鱼称呼等一般风格，不复制来源未明标签组、不采纳无条件服从，不安装插件。",
+      "rechecked_at": "2026-11-02"
+    },
+    {
+      "repository": "ERUIHNIYHBKBNF/dafeiyu-persona",
+      "url": "https://github.com/ERUIHNIYHBKBNF/dafeiyu-persona",
+      "commit": null,
+      "status": "UNVERIFIED_CURRENT_SOURCE",
+      "observations": [
+        "搜索引擎缓存可读 README 与背景介绍，缓存标注 MIT。",
+        "当前 GitHub 仓库 API、main 树 API 与原始人设正文返回 404，不能将缓存视为当前仓库可访问或已固定版本。",
+        "原始 LICENSE 的网页缓存可读，但不能核验整套人设的当前源文件与版本。"
+      ],
+      "files_referenced": [
+        "README.md",
+        "LICENSE",
+        "dafeiyu/SKILL.md",
+        "dafeiyu/references/lore.md"
+      ],
+      "use": "仅总结爱吃、机灵、嘴硬心软等一般性社区风格；未复制台词、背景考据、SKILL 或人格卡正文。",
+      "rechecked_at": "2026-11-02"
+    },
+    {
+      "url": "https://treapgogo.github.io/deepseek-whale-girl/",
+      "status": "PRIMARY_COMMUNITY_DIRECTORY_REVIEWED",
+      "use": "确认非官方社区创作定位和来源边界；本项目两角色对白自行编写，不宣称DeepSeek官方人格。",
+      "repository": "TreapGoGo/deepseek-whale-girl",
+      "repository_url": "https://github.com/TreapGoGo/deepseek-whale-girl",
+      "checked_at": "2026-11-02",
+      "observations": [
+        "维护者明确其为非官方社区资源库，不设唯一或标准人设。",
+        "网站代码MIT、原创说明与提示词CC BY-SA4.0，外部角色和素材按各自权利；本次未复制图片、长篇提示词或角色正文。"
+      ]
+    }
+  ]
+}

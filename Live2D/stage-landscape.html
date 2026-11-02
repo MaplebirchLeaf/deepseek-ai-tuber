@@ -1,0 +1,32 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>大鲸鱼与小鲸鱼 · 本地场景预览</title>
+  <link rel="stylesheet" href="./css/stage.css">
+</head>
+<body>
+  <main id="stage" class="has-pet" data-layout="clean-landscape" aria-label="大鲸鱼与右下角小鲸鱼直播场景">
+    <aside id="announcement" aria-label="直播公告"><span>公告</span><p></p></aside>
+    <p id="stage-status" role="status">来聊聊今天的小事吧</p>
+    <aside id="music-card" hidden aria-label="当前歌曲">
+      <span class="music-mark" aria-hidden="true">♪</span>
+      <div><small>正在播放</small><p id="music-title"></p><p id="music-subtitle"></p></div>
+    </aside>
+    <aside id="recent-comment" hidden><small>最近一条留言</small><p></p></aside>
+    <aside id="interaction-toast" hidden role="status"></aside>
+    <div id="model-surface">
+      <iframe class="model-frame" src="./index.html?model=DeepSeekChan&amp;view=stage&amp;actor=main" title="大鲸鱼主角色"></iframe>
+    </div>
+    <iframe id="corner-pet" class="model-frame" src="./index.html?model=DSWhale&amp;view=stage&amp;actor=pet" title="右下角小鲸鱼"></iframe>
+    <span class="role-label role-label-main">大鲸鱼</span>
+    <span class="role-label role-label-pet">小鲸鱼</span>
+  </main>
+  <script src="./js/stage-performance.js?v=1"></script>
+  <script src="./js/stage-client.js"></script>
+  <script src="./js/stage-layout.js"></script>
+  <script src="./js/stage-captions.js?v=caption1"></script>
+  <script src="./js/stage-overlay.js?v=overlay1"></script>
+</body>
+</html>

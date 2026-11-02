@@ -1,0 +1,99 @@
+/* Generated from src/stage/stage-performance.ts; run bun tools/build_stage.mjs. */
+(() => {
+  // src/stage/stage-performance.ts
+  (() => {
+    const gestures = {
+      nod: { duration: 1, curves: { angleY: [[0, 0], [0.35, 7], [0.68, -1.5], [1, 0]] } },
+      shake: { duration: 1.2, curves: { angleX: [[0, 0], [0.2, 9], [0.45, -9], [0.7, 6], [1, 0]] } },
+      tilt: { duration: 1.8, curves: { angleZ: [[0, 0], [0.35, 11], [0.85, 9], [1, 0]], eyeX: [[0, 0], [0.35, 0.5], [1, 0]] } },
+      look: { duration: 2.2, curves: { eyeX: [[0, 0], [0.22, 0.7], [0.55, -0.7], [1, 0]], angleX: [[0, 0], [0.22, 4], [0.55, -4], [1, 0]] } },
+      bounce: { duration: 0.9, curves: { bodyZ: [[0, 0], [0.25, -6], [0.5, 3], [0.75, -1.5], [1, 0]], angleY: [[0, 0], [0.25, -3], [1, 0]] } },
+      recoil: { duration: 0.8, curves: { bodyZ: [[0, 0], [0.3, 9], [1, 0]], angleY: [[0, 0], [0.3, -6], [1, 0]], browY: [[0, 0], [0.3, 0.9], [1, 0]] } }
+    };
+    const presets = {
+      DeepSeekChan: {
+        welcome: { expression: "脸红", motion: "默认手切举手", gesture: "nod" },
+        happy: { expression: "＞＜", gesture: "bounce" },
+        confused: { expression: "圈圈眼", gesture: "tilt" },
+        sad: { expression: "流泪", gesture: "recoil" }
+      },
+      DSWhale: {
+        welcome: { expression: "开心兴奋", gesture: "nod" },
+        happy: { expression: "开心兴奋", gesture: "bounce" },
+        confused: { expression: "问号", gesture: "tilt" },
+        sad: { expression: "悲伤", gesture: "recoil" }
+      }
+    };
+    function activity(state, lip, actor) {
+      if (state.thinking && (state.thinking_actor || "main") === actor)
+        return "thinking";
+      if (lip.playing)
+        return lip.speaker === actor ? "speaking" : "listening";
+      if (state.thinking)
+        return "listening";
+      return "idle";
+    }
+    function emotion(text) {
+      if (/难过|失败|遗憾|抱歉|伤心/.test(text))
+        return "sad";
+      if (/不明白|不太明白|疑惑|为什么|怎么回事|[？?]/.test(text))
+        return "confused";
+      if (/欢迎|你好|晚上好|大家好/.test(text))
+        return "welcome";
+      if (/开心|太好了|哈哈|谢谢|感谢|成功/.test(text))
+        return "happy";
+      return "neutral";
+    }
+    function pose(role, actor, t, amplitude) {
+      const phase = actor === "pet" ? 1.7 : 0;
+      const p = {
+        angleZ: 2.3 * Math.sin(t * 0.52 + phase),
+        angleY: 1.2 * Math.sin(t * 0.31 + phase),
+        bodyZ: 1.6 * Math.sin(t * 0.37 + 0.8 + phase),
+        eyeX: 0.16 * Math.sin(t * 0.21 + phase)
+      };
+      if (role === "speaking") {
+        p.angleY += Math.min(1, amplitude) * 2.8 * Math.sin(t * 7);
+        p.bodyZ += Math.min(1, amplitude) * 1.8 * Math.sin(t * 3.7);
+        p.eyeX *= 0.3;
+      } else if (role === "thinking") {
+        p.angleZ += actor === "pet" ? -10 : 10;
+        p.eyeY = 0.65;
+        p.eyeX = actor === "pet" ? -0.3 : 0.3;
+        p.browY = 0.5;
+      } else if (role === "listening") {
+        p.eyeX = actor === "pet" ? -0.65 : 0.65;
+        p.angleX = actor === "pet" ? -5 : 5;
+        p.angleY *= 0.5;
+      }
+      return p;
+    }
+    function gesture(name, seconds) {
+      const entry = gestures[name];
+      if (!entry || seconds < 0 || seconds >= entry.duration)
+        return {};
+      const progress = seconds / entry.duration, offsets = {};
+      for (const [key, points] of Object.entries(entry.curves)) {
+        for (let i = 1;i < points.length; i++) {
+          const [a, av] = points[i - 1], [b, bv] = points[i];
+          if (progress > b)
+            continue;
+          const x = (progress - a) / (b - a), eased = x * x * (3 - 2 * x);
+          offsets[key] = av + (bv - av) * eased;
+          break;
+        }
+      }
+      return offsets;
+    }
+    const port = new URLSearchParams(window.location?.search || "").get("stage_port");
+    const portNumber = Number(port);
+    window.StagePerformance = {
+      activity,
+      emotion,
+      pose,
+      gesture,
+      preset: (model, mood) => presets[model]?.[mood] || null,
+      api: `http://127.0.0.1:${/^\d{1,5}$/.test(port || "") && portNumber > 0 && portNumber <= 65535 ? portNumber : 5500}`
+    };
+  })();
+})();

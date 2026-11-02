@@ -1,0 +1,130 @@
+{
+  "schema_version": 1,
+  "purpose": "Direct Vulkan game-frame transport to the existing Flatpak OBS; no desktop screen sharing or frame-server loop",
+  "platform": "Debian 13 amd64",
+  "verified_date": "2026-11-02",
+  "native_client": {
+    "source_url": "https://github.com/nowrep/obs-vkcapture",
+    "tag": "v1.5.6",
+    "commit": "a9ea91fe1994708067e95d4159852b11b4209a16",
+    "license": "GPL-2.0-or-later",
+    "prefix": "~/.local/lib/dafeiyu-toolchains/obs-vkcapture",
+    "build_flags": [
+      "-DBUILD_PLUGIN=OFF",
+      "-DCMAKE_BUILD_TYPE=Release",
+      "-DCMAKE_INSTALL_PREFIX=${PREFIX}",
+      "-DCMAKE_INSTALL_LIBDIR=lib",
+      "-DVulkan_INCLUDE_DIR=${PREFIX}/build-tools/usr/include",
+      "-DVulkan_LIBRARY=/usr/lib/x86_64-linux-gnu/libvulkan.so.1"
+    ],
+    "implicit_manifest": "share/vulkan/implicit_layer.d/obs_vkcapture_64.json",
+    "layer_name": "VK_LAYER_OBS_vkcapture_64",
+    "library_path": "${PREFIX}/lib/libVkLayer_obs_vkcapture.so",
+    "artifacts": [
+      {
+        "path": "lib/libVkLayer_obs_vkcapture.so",
+        "sha256": "542f4b4960be490b89fbc2ffd4972acb25c711902b21e1683b75a96ba95d4322"
+      },
+      {
+        "path": "share/vulkan/implicit_layer.d/obs_vkcapture_64.json",
+        "sha256": "b921f40a154f03cc04c20502d785d30aaf6cd552fe841178d73b6c1a9381ccc0"
+      },
+      {
+        "path": "lib/obs_glcapture/libobs_glcapture.so",
+        "sha256": "03362d1b821c91e2cf908aade9d2021b87a1d71b9cfcd5edd4ffb6ff369b8510"
+      }
+    ],
+    "artifact_hash_scope": "Audited local build; the generated manifest embeds its absolute prefix, so changing prefix requires regeneration",
+    "copyright_records": "${PREFIX}/share/doc/obs-vkcapture/LICENSE and SOURCE-COPYRIGHT-HEADERS.txt"
+  },
+  "obs_plugin": {
+    "id": "com.obsproject.Studio.Plugin.OBSVkCapture",
+    "ref": "runtime/com.obsproject.Studio.Plugin.OBSVkCapture/x86_64/stable",
+    "scope": "user",
+    "origin": "flathub",
+    "commit": "f1df504bb849a81d8bf2c3f7d79218a44a1581a180338068b7016490217a9778",
+    "upstream_version": "1.5.6",
+    "upstream_commit": "a9ea91fe1994708067e95d4159852b11b4209a16",
+    "license": "GPL-2.0-or-later",
+    "download_size_reported": "51.8 kB",
+    "install_policy": "--user --no-deps --no-related; no unrelated updates",
+    "upstream_manifest": "https://github.com/flathub/com.obsproject.Studio.Plugin.OBSVkCapture/blob/master/com.obsproject.Studio.Plugin.OBSVkCapture.yml"
+  },
+  "build_dependencies": {
+    "installation": "Signed Debian package download, SHA256/size verification, dpkg-deb extraction into user prefix only; no maintainer scripts or system package changes",
+    "download_bytes": 16007608,
+    "packages": [
+      {
+        "package": "cmake",
+        "version": "3.31.6-2",
+        "url": "https://deb.debian.org/debian/pool/main/c/cmake/cmake_3.31.6-2_amd64.deb",
+        "size": 11969144,
+        "sha256": "dee2fc94973325240604ffbca677a3f16b462fb6520946bd81be1ecbac770a02"
+      },
+      {
+        "package": "cmake-data",
+        "version": "3.31.6-2",
+        "url": "https://deb.debian.org/debian/pool/main/c/cmake/cmake-data_3.31.6-2_all.deb",
+        "size": 2268208,
+        "sha256": "d9060145be892f43cd1888024114ceab019c81479d4b0a3383fe14cebe2295cb"
+      },
+      {
+        "package": "libvulkan-dev",
+        "version": "1.4.309.0-1",
+        "url": "https://deb.debian.org/debian/pool/main/v/vulkan-loader/libvulkan-dev_1.4.309.0-1_amd64.deb",
+        "size": 1556388,
+        "sha256": "8d329d465e16168afff58b1bd0dd6db46aac2cc3f56054a481b25a04e90b345a"
+      },
+      {
+        "package": "librhash1",
+        "version": "1.4.5-1",
+        "url": "https://deb.debian.org/debian/pool/main/r/rhash/librhash1_1.4.5-1_amd64.deb",
+        "size": 132184,
+        "sha256": "9bf56d7d8ce3e7680a0dd8e3cfe8acdf50e0aa3b98b0a907cf744a4d1711af72"
+      },
+      {
+        "package": "libjsoncpp26",
+        "version": "1.9.6-3",
+        "url": "https://deb.debian.org/debian/pool/main/libj/libjsoncpp/libjsoncpp26_1.9.6-3_amd64.deb",
+        "size": 81684,
+        "sha256": "fd0b75839fe7b1a08df49e4203b1fb042df4f7d982db8d91c1fd7bdbcd4b1460"
+      }
+    ],
+    "signed_indexes": {
+      "trixie": {
+        "inrelease_sha256": "0584fba32e13e0ab8285fb16c27adea1ec03a73669c18702821094fd6ca86675",
+        "packages_sha256": "4f2c68d67001d595fbd343f6dbad44468953a51c4d9dec3a4803249f6e295940"
+      }
+    },
+    "packages_index_representation": "trixie main/binary-amd64/Packages, uncompressed",
+    "debian_keyring": "/usr/share/keyrings/debian-archive-keyring.gpg",
+    "copyright_records": "${PREFIX}/build-tools/usr/share/doc/<package>/copyright",
+    "existing_tools_reused": [
+      "cc",
+      "make",
+      "pkg-config",
+      "OpenGL/EGL development files",
+      "system libvulkan.so.1"
+    ],
+    "native_libraries_ldd_resolved": true
+  },
+  "verified_runtime_scope": {
+    "obs_version": "33.0.1 Flatpak",
+    "source_kind": "vkcapture-source",
+    "capture_name": "DFY-ProbablyStolen",
+    "hook_processes": "Original Steam/Proton game environment only",
+    "excluded_processes": [
+      "Gamescope compositor",
+      "Cua SDK driver"
+    ],
+    "opt_in_marker": "${PREFIX}/READY.json with enabled=true",
+    "layer_activation": "Per-child environment; existing VK_IMPLICIT_LAYER_PATH is extended if present, otherwise VK_ADD_IMPLICIT_LAYER_PATH is used",
+    "transport": "Vulkan DMA-BUF via abstract Unix socket /com/obsproject/vkcapture",
+    "obs_show_cursor": false,
+    "game_independent_cursor_visibility_verified": false,
+    "desktop_portal_required": false,
+    "global_implicit_layer_registered": false,
+    "compositor_hook_history": "Only Vulkan initialization, no captureable KHR Present observed; capture was moved to the original game environment"
+  },
+  "redistribution": "No vendor binaries, source checkout, runtime credentials or game media are bundled in this repository; retain original component licenses when distributing separately"
+}

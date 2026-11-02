@@ -1,0 +1,10 @@
+{
+  "asset": "stream-room-v2.png",
+  "created": "2026-11-01",
+  "source": "built-in image_gen via imagegen skill",
+  "input_images": [],
+  "sha256": "fa3b9200e8e2cc04bbcdc2ed93e2565d2cd26e262b5c0598494adea10ff3ee5b",
+  "prompt_file": "stream-room-v2.prompt.txt",
+  "status": "AI_GENERATED",
+  "notes": "Original underwater studio illustration. No characters, logos, fonts or third-party input assets; unchanged source image. Model licenses remain independent. Previous v1 retained."
+}

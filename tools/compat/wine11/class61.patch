@@ -1,0 +1,54 @@
+--- a/dlls/ntdll/unix/file.c
++++ b/dlls/ntdll/unix/file.c
+@@ -5240,6 +5240,7 @@
+         break;
+ 
+     case FileCompletionInformation:
++    case FileReplaceCompletionInformation:
+         if (len >= sizeof(FILE_COMPLETION_INFORMATION))
+         {
+             FILE_COMPLETION_INFORMATION *info = ptr;
+@@ -5249,6 +5250,7 @@
+                 req->handle   = wine_server_obj_handle( handle );
+                 req->chandle  = wine_server_obj_handle( info->CompletionPort );
+                 req->ckey     = info->CompletionKey;
++                req->replace  = class == FileReplaceCompletionInformation;
+                 status = wine_server_call( req );
+             }
+             SERVER_END_REQ;
+--- a/server/protocol.def
++++ b/server/protocol.def
+@@ -3919,6 +3919,7 @@
+     obj_handle_t  handle;         /* object handle */
+     apc_param_t   ckey;           /* completion key */
+     obj_handle_t  chandle;        /* port handle */
++    int           replace;        /* replace or remove an existing association */
+ @END
+ 
+ 
+--- a/server/fd.c
++++ b/server/fd.c
+@@ -3222,7 +3222,22 @@
+ 
+     if (fd)
+     {
+-        if (is_fd_overlapped( fd ) && !fd->completion)
++        if (req->replace)
++        {
++            struct completion *completion = NULL, *old_completion;
++
++            if (!is_fd_overlapped( fd )) set_error( STATUS_INVALID_PARAMETER );
++            else if (!req->chandle ||
++                     (completion = get_completion_obj( current->process, req->chandle, IO_COMPLETION_MODIFY_STATE )))
++            {
++                /* Validate the new port before changing the existing association. */
++                old_completion = fd->completion;
++                fd->completion = completion;
++                fd->comp_key = req->ckey;
++                if (old_completion) release_object( old_completion );
++            }
++        }
++        else if (is_fd_overlapped( fd ) && !fd->completion)
+         {
+             fd->completion = get_completion_obj( current->process, req->chandle, IO_COMPLETION_MODIFY_STATE );
+             fd->comp_key = req->ckey;

@@ -1,0 +1,64 @@
+<!DOCTYPE html>
+<html style="width: 100% !important; height: 100% !important;">
+
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=1900">
+  <title>Live2D</title>
+  <link rel="stylesheet" href="./css/live2d.css">
+  <link rel="stylesheet" href="./font/iconfont.css">
+  <!-- Pollyfill script -->
+  <!-- <script src="https://unpkg.com/core-js-bundle@3.6.1/minified.js"></script> -->
+  <script src="./js/model_name.js?v=20261027-mao"></script>
+  <script>
+    // Keep test selection independent of model_name.js, which the WebUI rewrites.
+    const localModel = new URLSearchParams(location.search).get('model');
+    if (['Hiyori', 'DSWhale', 'DeepSeekChan'].includes(localModel)) model_name = localModel;
+    // Embedded stage frames keep a single, readable credit line in the parent.
+    if (new URLSearchParams(location.search).get('view') === 'stage') {
+      document.documentElement.classList.add('stage-frame');
+    }
+  </script>
+  <!-- Live2DCubismCore script -->
+  <script src="./js/live2dcubismcore.js?v=5.1.0"></script>
+  <script src="./js/stage-performance.js?v=1"></script>
+  <script src="./js/render-budget.js"></script>
+  <!-- Build script -->
+  <script src="./js/bundle.songroom-lipsync.js?v=linux-local-1"></script>
+  <style>
+      body {
+          /* background-color: #000; */
+          background-color: #1E1E1E00;
+      }
+      .stage-frame .message, .stage-frame #controller,
+      .stage-frame #lip-status, .stage-frame #model-control-status,
+      .stage-frame #model-credit { display: none !important; }
+  </style>
+</head>
+
+<body style="width: 100% !important; height: 100% !important;">
+  <div id="landlord" style="width: 100% !important; height: 100% !important;">
+    <!-- 320*380px -->
+    <canvas id="live2d" class="live2d" style="width: 100% !important; height: 100% !important;"></canvas>
+  </div>
+  <script type="text/javascript" src="./js/jquery.min.js"></script>
+  <script src="./js/main.js"></script>
+  <script type="text/javascript" src="./js/message.js"></script>
+  <script src="./js/songroom-lipsync.js?v=linux-local-1"></script>
+  <script src="./js/model-controls.js?v=2"></script>
+  <output id="lip-status" style="position:fixed;top:12px;left:12px;font:14px sans-serif">本地口型：等待播放</output>
+  <p id="model-credit" style="position:fixed;bottom:0;color:#555;font:12px sans-serif">This content uses sample data owned and copyrighted by Live2D Inc.
+  The sample data are utilized in accordance with terms and conditions set by Live2D Inc.
+  This content itself is created at the author’s sole discretion.</p>
+  <script>
+    if(model_name === 'DSWhale'){
+      document.getElementById('model-credit').textContent = 'DS 鲸鱼娘 / 大肥鱼：上善无形（角色原作）、ZipZipPipe（二次设计）、氵六青（Live2D）。CC BY-NC-SA 4.0 · https://creativecommons.org/licenses/by-nc-sa/4.0/ · 非商业本机测试；模型内容未修改，仅增加入口文件名别名。';
+    }else if(model_name === 'DeepSeekChan'){
+      document.getElementById('model-credit').textContent = 'DeepSeek-chan（大肥鱼）｜原画及拆分：神宫凉子｜Live2D 建模：霓虹猫_NeonNeko｜来源：神宫凉子免费配布模型。仅本机测试，模型文件未修改。';
+    }else if(model_name !== 'Hiyori'){
+      document.getElementById('model-credit').textContent = '请确认所加载模型的原作者许可与署名要求。';
+    }
+  </script>
+</body>
+
+</html>

@@ -1,0 +1,11 @@
+{
+  "compilerOptions": {
+    "target": "ES2020",
+    "module": "ESNext",
+    "lib": ["ES2020", "DOM"],
+    "strict": true,
+    "noEmit": true,
+    "types": []
+  },
+  "files": ["stage-performance.ts", "stage-types.ts", "stage-client.ts", "stage-layout.ts", "stage-captions.ts", "stage-overlay.ts", "songroom-lipsync.ts", "render-budget.ts"]
+}

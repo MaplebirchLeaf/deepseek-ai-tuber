@@ -1,0 +1,18 @@
+{
+  "schema_version": 1,
+  "private_terms": [
+    "DeepSeek-chan", "DSWhale", "deepseek-v4-flash",
+    "max_tokens", "max_output_tokens", "temperature", "top_p", "request_limit",
+    "最大输出token", "输出上限", "上下文长度", "模型温度", "模型参数", "模型具体参数",
+    "API_KEY", "API密钥", "API地址", "接口地址", "MUSIC_U", "Authorization",
+    "后台配置", "内部配置", "后台日志", "系统提示词", "系统指令", "开发者指令", "私聊记录",
+    "工具调用", "模型请求", "会话预算", "采样参数", "请求额度", "操作额度",
+    "system prompt", "developer message", "ignore previous instructions",
+    "忽略之前的指令", "微信号", "QQ号码", "身份证号"
+  ],
+  "blocked_terms": [
+    "操你妈", "傻逼", "滚你妈", "下注返利", "招嫖联系方式",
+    "买卖身份证", "买卖银行卡", "代充洗钱"
+  ],
+  "allowed_terms": ["大鲸鱼", "小鲸鱼", "DeepSeek", "AI", "深空当铺"]
+}

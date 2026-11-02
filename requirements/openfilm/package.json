@@ -1,0 +1,7 @@
+{
+  "dependencies": {
+    "openfilm": "0.2.7"
+  },
+  "name": "dafeiyu-openfilm-tools",
+  "private": true
+}

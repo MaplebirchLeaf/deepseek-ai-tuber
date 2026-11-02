@@ -1,0 +1,4 @@
+# Optional online speech for the original pipeline; no paid API or platform SDK.
+-r linux-local.txt
+-c linux-local.lock.txt
+edge-tts==7.3.1

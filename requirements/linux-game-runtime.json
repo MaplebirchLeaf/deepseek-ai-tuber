@@ -1,0 +1,76 @@
+{
+  "purpose": "Local isolated GPU game renderer; runtime binaries are not bundled in this repository",
+  "platform": "Debian13 amd64",
+  "installed_at_utc": "2026-11-01T15:55:15.268109+00:00",
+  "installation": "User-prefix dpkg-deb extraction; no maintainer scripts, system upgrades or new daemon",
+  "download_bytes": 1880048,
+  "signed_indexes": {
+    "trixie": {
+      "inrelease_sha256": "0584fba32e13e0ab8285fb16c27adea1ec03a73669c18702821094fd6ca86675",
+      "packages_sha256": "7778d3e3f303b7ddb8ce0fe7c8d57473a076c6bf2e8f241f75421d2396352498"
+    },
+    "trixie-backports": {
+      "inrelease_sha256": "9fd411b9ea3726711f669520c143f67c9cbf0192b9308a53594430e059dbbb81",
+      "packages_sha256": "2312e262760f0bffc599f4e7120b521d096927f9c6020f6b9c4ffc244bd6146e"
+    }
+  },
+  "license_records": "Each package copyright is preserved at usr/share/doc/<package>/copyright in the local runtime prefix",
+  "packages": [
+    {
+      "package": "gamescope",
+      "version": "3.16.22+ds-1~bpo13+1",
+      "url": "https://deb.debian.org/debian/pool/contrib/g/gamescope/gamescope_3.16.22+ds-1~bpo13+1_amd64.deb",
+      "size": 1017480,
+      "sha256": "020d6fb22491f2b1023e334df1ffad6b3f8edb66ee2972d7eaee4f0fe3cbf79a"
+    },
+    {
+      "package": "libliftoff0",
+      "version": "0.5.0-1.1",
+      "url": "https://deb.debian.org/debian/pool/main/libl/libliftoff/libliftoff0_0.5.0-1.1_amd64.deb",
+      "size": 15668,
+      "sha256": "e8c3eb02b3e521c2d44f8cc75ebce534f5f12cef424952b11d587df826a311d4"
+    },
+    {
+      "package": "libluajit-5.1-2",
+      "version": "2.1.0+openresty20250117-2",
+      "url": "https://deb.debian.org/debian/pool/main/l/luajit/libluajit-5.1-2_2.1.0+openresty20250117-2_amd64.deb",
+      "size": 265040,
+      "sha256": "bff40b395d3036deb69e55d25ccf780e01b4e874c7738bea3e1a824be01c3f09"
+    },
+    {
+      "package": "libwlroots-0.18",
+      "version": "0.18.2-3",
+      "url": "https://deb.debian.org/debian/pool/main/w/wlroots/libwlroots-0.18_0.18.2-3_amd64.deb",
+      "size": 378400,
+      "sha256": "b271f6b007a0945284d36e5d5e4c84542e930c5bd6a46464ec333e5fddd88b7a"
+    },
+    {
+      "package": "libluajit-5.1-common",
+      "version": "2.1.0+openresty20250117-2",
+      "url": "https://deb.debian.org/debian/pool/main/l/luajit/libluajit-5.1-common_2.1.0+openresty20250117-2_all.deb",
+      "size": 53312,
+      "sha256": "4e3434e50f7a5b54454217e18bd7ce0c03296d21bcb4f2e0ad8d44dbcc7b3f4f"
+    },
+    {
+      "package": "libseat1",
+      "version": "0.9.1-1",
+      "url": "https://deb.debian.org/debian/pool/main/s/seatd/libseat1_0.9.1-1_amd64.deb",
+      "size": 28036,
+      "sha256": "20c08d9460b87f98f36ffe200ef9ac074c3ca23961cb5fd47399f20946f5b185"
+    },
+    {
+      "package": "libxcb-composite0",
+      "version": "1.17.0-2+b1",
+      "url": "https://deb.debian.org/debian/pool/main/libx/libxcb/libxcb-composite0_1.17.0-2+b1_amd64.deb",
+      "size": 104820,
+      "sha256": "5e9eb63ce6ae1fb282059510078f2df88c3780bfea37ac2dac5c374250cb4789"
+    },
+    {
+      "package": "libxcb-errors0",
+      "version": "1.0.1-4",
+      "url": "https://deb.debian.org/debian/pool/main/x/xcb-util-errors/libxcb-errors0_1.0.1-4_amd64.deb",
+      "size": 17292,
+      "sha256": "615988141767a0794767ee9287bcd65e0f9b6823826cfb2b5c87248591fec086"
+    }
+  ]
+}

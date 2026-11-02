@@ -1,0 +1,117 @@
+{
+  "schema": 1,
+  "transport": "new HTTP connection per request",
+  "results": [
+    {
+      "route": "state",
+      "backend": "python",
+      "mode": "fixed_rate",
+      "rps": 20,
+      "requests": 120,
+      "wall_s": 5.9508,
+      "cpu_s": 0.06,
+      "rss_kib": 24500,
+      "response_bytes": 2725,
+      "p50_ms": 0.8453,
+      "p95_ms": 1.0054
+    },
+    {
+      "route": "state",
+      "backend": "rust",
+      "mode": "fixed_rate",
+      "rps": 20,
+      "requests": 120,
+      "wall_s": 5.9508,
+      "cpu_s": 0.02,
+      "rss_kib": 2580,
+      "response_bytes": 2700,
+      "p50_ms": 0.6013,
+      "p95_ms": 0.8044
+    },
+    {
+      "route": "state",
+      "backend": "python",
+      "mode": "burst",
+      "rps": 0,
+      "requests": 1000,
+      "wall_s": 0.4611,
+      "cpu_s": 0.33,
+      "rss_kib": 24500,
+      "response_bytes": 2725,
+      "p50_ms": 0.456,
+      "p95_ms": 0.551
+    },
+    {
+      "route": "state",
+      "backend": "rust",
+      "mode": "burst",
+      "rps": 0,
+      "requests": 1000,
+      "wall_s": 0.2437,
+      "cpu_s": 0.1,
+      "rss_kib": 2580,
+      "response_bytes": 2700,
+      "p50_ms": 0.2341,
+      "p95_ms": 0.3106
+    },
+    {
+      "route": "mouth",
+      "backend": "python",
+      "mode": "fixed_rate",
+      "rps": 60,
+      "requests": 120,
+      "wall_s": 1.9847,
+      "cpu_s": 0.09,
+      "rss_kib": 24676,
+      "response_bytes": 131,
+      "p50_ms": 1.0444,
+      "p95_ms": 1.2326
+    },
+    {
+      "route": "mouth",
+      "backend": "rust",
+      "mode": "fixed_rate",
+      "rps": 60,
+      "requests": 120,
+      "wall_s": 1.9843,
+      "cpu_s": 0.03,
+      "rss_kib": 2436,
+      "response_bytes": 120,
+      "p50_ms": 0.6207,
+      "p95_ms": 0.7562
+    },
+    {
+      "route": "mouth",
+      "backend": "python",
+      "mode": "burst",
+      "rps": 0,
+      "requests": 1000,
+      "wall_s": 0.6311,
+      "cpu_s": 0.51,
+      "rss_kib": 24680,
+      "response_bytes": 131,
+      "p50_ms": 0.6227,
+      "p95_ms": 0.724
+    },
+    {
+      "route": "mouth",
+      "backend": "rust",
+      "mode": "burst",
+      "rps": 0,
+      "requests": 1000,
+      "wall_s": 0.2602,
+      "cpu_s": 0.12,
+      "rss_kib": 2436,
+      "response_bytes": 120,
+      "p50_ms": 0.2447,
+      "p95_ms": 0.3513
+    }
+  ],
+  "measured_at": "2026-10-31T19:09:21.179218+00:00",
+  "environment": {
+    "python": "3.13.5",
+    "cargo": "cargo 1.97.0 (c980f4866 2026-06-30)",
+    "cpu_clock_resolution_ms": 10
+  },
+  "scope": "Isolated HTTP backend comparison; no browser polling/fps changes; RSS excludes retained Python renderer in Rust mode."
+}
