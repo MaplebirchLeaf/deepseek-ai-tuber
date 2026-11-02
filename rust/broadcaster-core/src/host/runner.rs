@@ -5,6 +5,7 @@ use super::{
     load_game_guidance, new_boot_id,
 };
 use crate::{
+    broadcast::{BroadcastStore, InteractionKind, ManualEvent, clock_seconds},
     completion,
     conversation::{
         CompletedTurn, ConversationCore, CoreError, ModelReply, ModelRequest, MusicAction,
@@ -66,6 +67,7 @@ struct App {
     last_error: Mutex<&'static str>,
     connections: AtomicUsize,
     recent: Mutex<[VecDeque<(String, String)>; 2]>,
+    broadcast: Mutex<BroadcastStore>,
 }
 fn actor_name(actor: Character) -> &'static str {
     if actor == Character::Pet {
@@ -121,6 +123,64 @@ fn stamp() -> String {
         .unwrap_or_default()
 }
 impl App {
+    fn record_manual_interaction(
+        &self,
+        data: &Value,
+        kind: InteractionKind,
+        username: &str,
+        text: &str,
+    ) -> Result<(bool, bool), Response> {
+        // This is an operator-only local ingress, never an authoritative platform event.
+        if ["source", "simulated", "points", "date", "occurred_at"]
+            .iter()
+            .any(|key| data.get(key).is_some())
+        {
+            return Err(Response::error(422, "reserved_interaction_field"));
+        }
+        let quantity = match data.get("quantity") {
+            None => 1,
+            Some(value) => match value.as_u64().filter(|n| (1..=10000).contains(n)) {
+                Some(value) => value as u32,
+                None => return Err(Response::error(422, "invalid_interaction_quantity")),
+            },
+        };
+        if !matches!(kind, InteractionKind::Gift) && quantity != 1 {
+            return Err(Response::error(422, "invalid_interaction_quantity"));
+        }
+        let event_id = match data.get("event_id") {
+            None => new_boot_id()
+                .map_err(|_| Response::error(503, "interaction_identity_unavailable"))?,
+            Some(value) => value
+                .as_str()
+                .filter(|id| {
+                    !id.trim().is_empty()
+                        && id.chars().count() <= 128
+                        && !id.chars().any(char::is_control)
+                })
+                .ok_or_else(|| Response::error(422, "invalid_interaction_identity"))?
+                .to_owned(),
+        };
+        let seconds =
+            clock_seconds().map_err(|_| Response::error(503, "interaction_clock_unavailable"))?;
+        let username: String = username.chars().take(24).collect();
+        let text: String = text.chars().take(160).collect();
+        match self.broadcast.lock().unwrap().record_manual(
+            ManualEvent {
+                event_id: &event_id,
+                kind,
+                username: &username,
+                text: &text,
+                quantity,
+            },
+            seconds,
+        ) {
+            Ok(inserted) => Ok((inserted, !inserted)),
+            Err(_) => {
+                eprintln!("broadcast event storage unavailable; conversation remains available");
+                Ok((false, false))
+            }
+        }
+    }
     fn status(&self) -> Value {
         let state = self.core.lock().unwrap().status();
         json!({"brain_backend":"rust","memory_degraded":self.memory_degraded.load(Ordering::SeqCst),"ready":self.rpc.is_healthy(),"mode":match state.mode{Mode::Running=>"running",Mode::Paused=>"paused",Mode::Estopped=>"estopped"},"epoch":state.epoch,"playback_epoch":state.playback_epoch,"sound_epoch":state.sound_epoch,"pending":state.pending,"inflight":state.inflight,"cancelling":state.cancelling,"max_pending":self.config.runtime.max_pending,"min_interval_seconds":self.config.runtime.min_input_interval.as_secs_f64(),"audio_muted":state.audio_muted,"supported_player":self.config.runtime.supported_player,"rejected_count":state.rejected_count,"last_rejection":state.last_rejection.map(|_|"runtime_rejected").unwrap_or(""),"model_requests":state.model_requests,"request_limit":state.request_limit,"provider_mode":if self.config.mock_provider{"mock"}else{"configured"},"media_backend":if self.config.mock_provider||self.config.no_audio{"mock"}else{"python-capability"},"last_error":*self.last_error.lock().unwrap(),"uptime_seconds":self.started.elapsed().as_secs()})
@@ -493,8 +553,8 @@ impl App {
                 };
                 let plan = match game::GamePlan::parse(&text, frame) {
                     Ok(plan) => plan,
-                    Err(_) => {
-                        self.fail_turn(request.id, pending, "game_plan_rejected");
+                    Err(error) => {
+                        self.fail_turn(request.id, pending, error.code());
                         return;
                     }
                 };
@@ -618,6 +678,12 @@ impl App {
                 "/music/status" => match self.query("music.status", Character::Main) {
                     Ok(value) => Response::ok(value),
                     Err(code) => Response::error(503, code),
+                },
+                "/broadcast/status" => match clock_seconds()
+                    .and_then(|seconds| self.broadcast.lock().unwrap().status(seconds))
+                {
+                    Ok(value) => Response::ok(value),
+                    Err(_) => Response::error(503, "broadcast_status_unavailable"),
                 },
                 "/game/status" => match self.query("game.status", Character::Main) {
                     Ok(mut value) => {
@@ -779,6 +845,28 @@ impl App {
                 if session.starts_with("__") {
                     return Response::error(422, "reserved_session");
                 }
+                let mut interaction_recorded = false;
+                if !sync {
+                    let interaction_kind = match event {
+                        EventKind::Gift => Some(InteractionKind::Gift),
+                        EventKind::Entrance => Some(InteractionKind::Entrance),
+                        EventKind::Comment => Some(InteractionKind::Comment),
+                        _ => None,
+                    };
+                    if let Some(kind) = interaction_kind {
+                        let (recorded, duplicate) =
+                            match self.record_manual_interaction(data, kind, &username, &text) {
+                                Ok(result) => result,
+                                Err(response) => return response,
+                            };
+                        if duplicate {
+                            return Response::ok(
+                                json!({"accepted":false,"duplicate":true,"simulated":true,"brain_backend":"rust"}),
+                            );
+                        }
+                        interaction_recorded = recorded;
+                    }
+                }
                 let session = if sync {
                     format!("__private_preview__/{session}")
                 } else {
@@ -802,7 +890,7 @@ impl App {
                 ) {
                     Err(response) => response,
                     Ok(ticket) if !sync => Response::ok(
-                        json!({"accepted":true,"ticket":ticket,"brain_backend":"rust"}),
+                        json!({"accepted":true,"ticket":ticket,"brain_backend":"rust","interaction_recorded":interaction_recorded,"simulated":true}),
                     ),
                     Ok(_) => match receiver.recv_timeout(Duration::from_secs(75)) {
                         Ok(Ok(content)) => Response::ok(json!({"content":content})),
@@ -1079,6 +1167,7 @@ pub fn run(mut config: HostConfig) -> Result<(), Box<dyn std::error::Error>> {
     let memory = MemoryEngine::new(LongTermStore::open_existing(&config.database)?)
         .with_history_search(HistorySearch::open_existing(&config.database)?);
     core.attach_memory_engine(memory)?;
+    let broadcast = BroadcastStore::open_existing(&config.database)?;
     let mut command = Command::new(&config.python);
     command
         .current_dir(&config.root)
@@ -1139,6 +1228,7 @@ pub fn run(mut config: HostConfig) -> Result<(), Box<dyn std::error::Error>> {
         last_error: Mutex::new(""),
         connections: AtomicUsize::new(0),
         recent: Mutex::new([VecDeque::new(), VecDeque::new()]),
+        broadcast: Mutex::new(broadcast),
     });
     let engine = {
         let app = app.clone();

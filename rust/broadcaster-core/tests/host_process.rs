@@ -231,6 +231,109 @@ fn python() -> PathBuf {
 }
 
 #[test]
+fn broadcast_status_is_stage_readonly_and_manual_events_never_become_real() {
+    let mut host = Host::new();
+    host.migrate();
+    host.start();
+    let stage = "http://127.0.0.1:12345";
+    let (code, initial) = host
+        .try_request("GET", "/broadcast/status", Value::Null, Some(stage))
+        .unwrap();
+    assert_eq!(code, 200, "{initial}");
+    assert_eq!(initial["data"]["connection"], "disconnected");
+    assert_eq!(initial["data"]["today"], json!({"fish_food":0,"entries":0}));
+    assert_eq!(
+        host.try_request("POST", "/broadcast/status", json!({}), Some(stage))
+            .unwrap()
+            .0,
+        403
+    );
+    assert_eq!(
+        host.try_request("GET", "/runtime/status", Value::Null, Some(stage))
+            .unwrap()
+            .0,
+        403
+    );
+    assert_eq!(host.control("resume").0, 200);
+    for (kind, quantity) in [("gift", 3), ("entrance", 1), ("comment", 1)] {
+        let body = json!({"type":kind,"data":{"event_id":format!("manual-{kind}"),"username":"模拟观众","content":"本地模拟互动","quantity":quantity}});
+        assert_eq!(host.request("POST", "/send", body.clone()).0, 200);
+        assert_eq!(host.request("POST", "/send", body).0, 200);
+    }
+    let (_, result) = host
+        .try_request("GET", "/broadcast/status", Value::Null, Some(stage))
+        .unwrap();
+    assert_eq!(result["data"]["today"], json!({"fish_food":0,"entries":0}));
+    assert_eq!(
+        result["data"]["simulation"],
+        json!({"fish_food":3,"entries":1})
+    );
+    let recent = result["data"]["recent"].as_array().unwrap();
+    assert_eq!(recent.len(), 3);
+    assert!(
+        recent
+            .iter()
+            .all(|item| item["simulated"] == true && item["status"] == "received")
+    );
+    assert!(result.to_string().contains("非金额"));
+    for fields in [
+        json!({"quantity":0}),
+        json!({"quantity":10001}),
+        json!({"quantity":true}),
+        json!({"simulated":false}),
+        json!({"source":"official"}),
+        json!({"points":999}),
+    ] {
+        let mut data =
+            json!({"event_id":"rejected","username":"模拟观众","content":"本地模拟互动"});
+        for (key, value) in fields.as_object().unwrap() {
+            data[key] = value.clone();
+        }
+        assert_eq!(
+            host.request("POST", "/send", json!({"type":"gift","data":data}))
+                .0,
+            422
+        );
+    }
+    let db = Connection::open(&host.database).unwrap();
+    assert_eq!(
+        db.query_row(
+            "SELECT COUNT(*) FROM broadcast_events WHERE simulated=0",
+            [],
+            |r| r.get::<_, i64>(0)
+        )
+        .unwrap(),
+        0
+    );
+    assert_eq!(
+        db.query_row(
+            "SELECT COUNT(*) FROM conversation_turns WHERE channel='qq'",
+            [],
+            |r| r.get::<_, i64>(0)
+        )
+        .unwrap(),
+        1
+    );
+    // A broken optional ledger must not stop normal conversation or alter old memory.
+    db.execute_batch("DROP INDEX broadcast_events_day").unwrap();
+    let (code, accepted) = host.request("POST", "/send", json!({"type":"comment","data":{"event_id":"ledger-down","username":"模拟观众","content":"你好"}}));
+    assert_eq!(code, 200);
+    assert_eq!(accepted["data"]["interaction_recorded"], false);
+    assert_eq!(host.request("GET", "/broadcast/status", Value::Null).0, 503);
+    assert_eq!(host.llm("main", "你好", "模拟观众").0, 200);
+    assert_eq!(host.status()["mode"], "running");
+    assert_eq!(
+        db.query_row(
+            "SELECT answer FROM conversation_turns WHERE id=3",
+            [],
+            |r| r.get::<_, String>(0)
+        )
+        .unwrap(),
+        "私聊回答标记"
+    );
+}
+
+#[test]
 fn actual_mock_host_preserves_legacy_memory_and_handles_operator_lifecycle() {
     let mut host = Host::new();
     let profile = fs::read(&host.profile).unwrap();
