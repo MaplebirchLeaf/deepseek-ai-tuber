@@ -58,9 +58,16 @@ func validBoot(value string) bool {
 
 // readStart uses the same /proc identity as the original Python launcher.
 func readStart(pid int) (string, bool, error) {
+	return readStartWith(pid, os.Stat, os.ReadFile)
+}
+
+// Per-call I/O keeps the stat/read disappearance boundary deterministic in tests
+// without package-global hooks or timing changes to real child processes.
+func readStartWith(pid int, stat func(string) (os.FileInfo, error), readFile func(string) ([]byte, error)) (string, bool, error) {
 	path := filepath.Join("/proc", strconv.Itoa(pid))
-	info, err := os.Stat(path)
-	if errors.Is(err, os.ErrNotExist) {
+	info, err := stat(path)
+	// Linux /proc may report ENOENT or ESRCH as a task exits between lookups.
+	if errors.Is(err, os.ErrNotExist) || errors.Is(err, syscall.ESRCH) {
 		return "", false, nil
 	}
 	if err != nil {
@@ -69,8 +76,8 @@ func readStart(pid int) (string, bool, error) {
 	if info.Sys().(*syscall.Stat_t).Uid != uint32(os.Getuid()) {
 		return "", false, errors.New("recorded process belongs to a different user")
 	}
-	data, err := os.ReadFile(filepath.Join(path, "stat"))
-	if errors.Is(err, os.ErrNotExist) {
+	data, err := readFile(filepath.Join(path, "stat"))
+	if errors.Is(err, os.ErrNotExist) || errors.Is(err, syscall.ESRCH) {
 		return "", false, nil
 	}
 	if err != nil {
