@@ -92,7 +92,7 @@ func makePlan(root, config, python, publicAddress string, environment []string) 
 		return plan{}, err
 	}
 	if len(p.Login.Enable) != 0 && string(p.Login.Enable) != "false" {
-		return plan{}, errors.New("当前主控仅支持本机模式；login.enable须为false，启用旧UMS登录请使用旧后台")
+		return plan{}, errors.New("当前主控仅支持本机模式；login.enable须为false")
 	}
 	if strings.TrimSpace(p.Database.Path) == "" {
 		return plan{}, errors.New("数据库路径无效，未启动能力链")
@@ -121,6 +121,11 @@ func makePlan(root, config, python, publicAddress string, environment []string) 
 	}
 	if strconv.Itoa(p.APIPort) == publicPort {
 		return plan{}, errors.New("核心和管理后台不能共用端口")
+	}
+	core := filepath.Join(root, "rust", "broadcaster-core", "target", "release", "deepseek-broadcaster")
+	coreInfo, err := os.Stat(core)
+	if err != nil || !coreInfo.Mode().IsRegular() || coreInfo.Mode().Perm()&0111 == 0 {
+		return plan{}, errors.New("缺少可执行的 Rust 主播核心，请先运行：bash tools/build_core.sh；不会退回旧 Python 大脑")
 	}
 	result := plan{CoreURL: (&url.URL{Scheme: "http", Host: net.JoinHostPort(host, strconv.Itoa(p.APIPort))}).String(), StagePort: 12345, SignalPort: 5500, Revision: revision}
 	names := map[string]bool{"main": true}
@@ -154,7 +159,8 @@ func makePlan(root, config, python, publicAddress string, environment []string) 
 			}
 		}
 	}
-	result.Programs = append(result.Programs, supervisor.Program{Name: "main", Executable: python, Args: []string{filepath.Join(root, "main.py")}, Dir: root, Env: environment})
+	result.Programs = append(result.Programs, supervisor.Program{Name: "main", Executable: core,
+		Args: []string{"--root", root, "--config", config, "--python", python, "--port", strconv.Itoa(p.APIPort)}, Dir: root, Env: environment})
 	return result, nil
 }
 

@@ -60,24 +60,6 @@ def test_live_context_is_public_content_including_stopped_music_state(controls):
     assert 'stopping' not in public
 
 
-def test_actual_adapter_accepts_live_context_before_any_native_request(controls, monkeypatch):
-    from utils.gpt_model import chatgpt as module
-    sent = []
-    class Client:
-        def __init__(self, **kwargs):self.chat=SimpleNamespace(completions=self)
-        def create(self, **kwargs):
-            sent.append(kwargs)
-            return SimpleNamespace(usage=None, choices=[SimpleNamespace(finish_reason='stop',
-                message=SimpleNamespace(model_dump=lambda **_: {'role':'assistant','content':'我们继续看看店里。'}))])
-        def close(self):pass
-    monkeypatch.setattr(module.openai, 'OpenAI', Client)
-    adapter=module.Chatgpt({'api':'https://mock.invalid/v1','api_key':['FAKE_TEST_KEY']},
-        {'preset':'公开人设','model':'mock','max_tokens':8192})
-    agent=GameAgent({'enable':True,'provider':'chatgpt','allow_network_llm':True}, adapter.get_tool_completion)
-    agent.live_tools=controls[0];agent.control('resume')
-    assert agent.respond('自主游戏','自己观察并继续经营。').text=='我们继续看看店里。'
-    assert len(sent)==1 and sent[0]['tools']
-    assert not any(e['event']=='turn_failed' for e in agent.status()['events'])
 
 
 def test_original_game_turn_can_use_live_tools_without_a_second_model(controls):

@@ -14,8 +14,7 @@ readme = "README.md"
 [tool.poetry.dependencies]
 python = "^3.10"
 
-# --- core：WebUI 与本地对话/播报主链路（requirements/core.txt） ---
-nicegui = "==3.18.0"
+# --- core：管理服务与本地媒体主链路（requirements/core.txt） ---
 fastapi = "==0.159.1"
 starlette = "==1.7.0"
 uvicorn = "==0.54.0"
@@ -45,23 +44,9 @@ keyboard = "==0.13.5"
 SpeechRecognition = "==3.17.0"
 baidu-aip = "==4.16.13"
 chardet = "==7.7.0"
-# aiohttp/nicegui 的传递依赖，父约束只有下限，显式抬到最新
+# aiohttp/管理服务的传递依赖，父约束只有下限，显式抬到最新
 multidict = "==7.1.0"
 async-timeout = "==5.0.1"
-docutils = "==0.23"
-
-# --- llm：云端/本地大模型 provider（requirements/llm.txt） ---
-[tool.poetry.group.llm]
-optional = true
-
-[tool.poetry.group.llm.dependencies]
-dashscope = "==1.14.1"
-google-generativeai = "==0.7.2"
-PyJWT = "==2.8.0"
-revTongYi = "==0.0.1.0"
-volcengine-python-sdk = { version = "==1.0.99", extras = ["ark"] }
-zhipuai = "==2.1.4.20230731"
-wenxinworkshop = { git = "https://gitee.com/ikaros-521/WenxinWorkshop-Python-SDK", rev = "12b863fca7ec1cdf969d73a04b50f66d2d24a878" }
 
 # --- tts：额外 TTS（requirements/tts.txt） ---
 [tool.poetry.group.tts]
@@ -79,27 +64,6 @@ optional = true
 [tool.poetry.group.asr.dependencies]
 funasr = "==1.1.3"
 faster-whisper = "==1.0.2"
-
-# --- platform：直播平台弹幕与逆向协议（requirements/platform.txt） ---
-# bilibili-api-python 17.4.2 起不再钉死 requests/httpx/aiohttp/brotli 上限，可与 core 合并解析，
-# lock 见 requirements/core+platform.lock.txt。登录 API 已换成异步的 login_v2。
-[tool.poetry.group.platform]
-optional = true
-
-[tool.poetry.group.platform.dependencies]
-bilibili-api-python = "==17.4.2"
-# blivedm 已改为内置源码（vendor/blivedm/），不再作为 pip 依赖：
-# 上游 1.1.2 钉死 aiohttp~=3.9.0 / yarl~=1.9.3，与 nicegui 3 互斥
-brotli = ">=1.1.0"
-TikTokLive = "==7.0.1"
-betterproto = "==2.0.0b1"
-playwright = "==1.64.0"
-pytchat = "==0.5.5"
-PySocks = "==1.7.1"
-emoji = "==2.16.0"
-websocket-client = "==1.8.0"
-protobuf = "==7.36.2"
-protobuf-inspector = "==0.2"
 
 # --- visual：数字人/绘图/桌面自动化（requirements/visual.txt） ---
 # opencv 5.x 要求 numpy>=2，与 core 的 numpy 1.26 互斥，故停在 4.x 末版

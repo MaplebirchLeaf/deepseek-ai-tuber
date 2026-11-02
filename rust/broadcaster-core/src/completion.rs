@@ -66,7 +66,7 @@ fn tools(actions: &[MusicTool]) -> Vec<Value> {
         tool_schema(
             "music_play",
             "按歌名或公开歌曲编号点歌，不访问本地文件或执行命令。",
-            json!({"query":{"type":"string","minLength":1,"maxLength":256}}),
+            json!({"query":{"type":"string","minLength":1,"maxLength":120}}),
             json!(["query"]),
         ),
         tool_schema(

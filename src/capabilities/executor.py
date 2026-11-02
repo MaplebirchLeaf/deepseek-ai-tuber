@@ -56,6 +56,21 @@ class CommandResult:
 
 
 @dataclass(frozen=True)
+class ExecutionLease:
+    _current: Callable = field(repr=False)
+    runtime_epoch: int
+    runtime_playback_epoch: int
+    runtime_sound_epoch: int
+
+    def is_current(self):
+        return self._current()
+
+    def markers(self):
+        return {'runtime_epoch': self.runtime_epoch, 'runtime_playback_epoch': self.runtime_playback_epoch,
+                'runtime_sound_epoch': self.runtime_sound_epoch}
+
+
+@dataclass(frozen=True)
 class SpeechRequest:
     actor: str
     text: str = field(repr=False)
@@ -63,6 +78,7 @@ class SpeechRequest:
     runtime_playback_epoch: int
     runtime_sound_epoch: int
     _publish: Callable = field(repr=False, compare=False)
+    priority: str = 'normal'
 
     def markers(self):
         return {'runtime_epoch': self.runtime_epoch, 'runtime_playback_epoch': self.runtime_playback_epoch,
@@ -85,13 +101,16 @@ class CapabilityExecutor:
     MAX_TEXT = 4000
     _ACTIONS = {'pause': 'pause', 'resume': 'resume', 'clear': 'clear_chat', 'estop': 'estop', 'reset': 'reset'}
 
-    def __init__(self, runtime: RuntimePort, enqueue_speech: Callable[[SpeechRequest], object]):
+    def __init__(self, runtime: RuntimePort, enqueue_speech: Callable[[SpeechRequest], object], *, command_mode='opaque'):
+        if command_mode not in ('opaque', 'monotonic'):
+            raise CapabilityRejected('invalid_command_mode')
         self._runtime, self._enqueue = runtime, enqueue_speech
         self._lock = threading.RLock()
         self._boot, self._epoch, self._binding = None, 0, None
         self._boots, self._seen = set(), set()
         self._last_control = None
         self._inflight = False
+        self._command_mode, self._highwater, self._command_count = command_mode, None, 0
 
     def _runtime_state(self):
         state = self._runtime.status()
@@ -129,6 +148,7 @@ class CapabilityExecutor:
             self._boot, self._epoch, self._binding = boot_id, epoch, binding
             self._boots.add(boot_id)
             self._seen.clear()
+            self._highwater, self._command_count = None, 0
             self._last_control = None
             return self.status()
 
@@ -166,10 +186,19 @@ class CapabilityExecutor:
         if type(envelope) is not CommandEnvelope:
             raise CapabilityRejected('invalid_envelope')
         self._current(envelope.boot_id, envelope.epoch)
-        if envelope.command_id in self._seen:
-            raise CapabilityRejected('duplicate_command')
-        if len(self._seen) >= self.MAX_COMMANDS:
-            raise CapabilityRejected('command_capacity')
+        sequence = None
+        if self._command_mode == 'monotonic':
+            matched = re.fullmatch(r'cmd-(0|[1-9][0-9]{0,19})', envelope.command_id)
+            if not matched or int(matched[1]) >= 2**64:
+                raise CapabilityRejected('invalid_command_id')
+            sequence = int(matched[1])
+            if self._highwater is not None and sequence <= self._highwater:
+                raise CapabilityRejected('duplicate_command')
+        else:
+            if envelope.command_id in self._seen:
+                raise CapabilityRejected('duplicate_command')
+            if len(self._seen) >= self.MAX_COMMANDS:
+                raise CapabilityRejected('command_capacity')
         mode, binding = self._runtime_state()
         if speech and mode != 'running':
             raise CapabilityRejected('not_running')
@@ -177,17 +206,35 @@ class CapabilityExecutor:
             raise CapabilityRejected('runtime_changed')
         if speech and self._inflight:
             raise CapabilityRejected('media_busy')
-        self._seen.add(envelope.command_id)
+        if sequence is None:
+            self._seen.add(envelope.command_id)
+        else:
+            self._highwater = sequence
+        self._command_count += 1
         return binding
 
-    def enqueue_speech(self, envelope: CommandEnvelope, text: str):
-        if type(text) is not str or not text.strip() or len(text) > self.MAX_TEXT:
-            raise CapabilityRejected('invalid_text')
-        try:
-            if len(text.encode('utf-8')) > 16_000:
-                raise CapabilityRejected('invalid_text')
-        except UnicodeError:
-            raise CapabilityRejected('invalid_text') from None
+    def check_owner(self, boot_id, epoch, actor):
+        CommandEnvelope(boot_id, epoch, 'query', actor)
+        with self._lock:
+            self._current(boot_id, epoch)
+
+    def claim(self, envelope, *, require_running=True):
+        """Typed worker operations use this lease; no caller-supplied code executes."""
+        with self._lock:
+            binding = self._admit(envelope)
+            mode = self._runtime_state()[0]
+            if require_running and mode != 'running':
+                raise CapabilityRejected('not_running')
+        def current():
+            with self._lock:
+                return (self._boot == envelope.boot_id and self._epoch == envelope.epoch
+                    and self._binding == binding and self._runtime_state() == (mode, binding))
+        return ExecutionLease(current, *binding)
+
+    def enqueue_speech(self, envelope: CommandEnvelope, text: str, *, priority='normal'):
+        if type(priority) is not str or priority not in ('normal', 'high'):
+            raise CapabilityRejected('invalid_priority')
+        self.validate_text(text)
         with self._lock:
             binding = self._admit(envelope, speech=True)
             self._inflight = True
@@ -203,7 +250,7 @@ class CapabilityExecutor:
                     return False
                 published = self._runtime.guard_generation(binding[0], action)
                 return published
-        request = SpeechRequest(envelope.actor, text, *binding, publish)
+        request = SpeechRequest(envelope.actor, text, *binding, publish, priority)
         try:
             self._enqueue(request)
             return CommandResult(published, 'dispatched' if published else 'cancelled')
@@ -213,6 +260,16 @@ class CapabilityExecutor:
             with self._lock:
                 finished = True
                 self._inflight = False
+
+    @classmethod
+    def validate_text(cls, text):
+        if type(text) is not str or not text.strip() or len(text) > cls.MAX_TEXT:
+            raise CapabilityRejected('invalid_text')
+        try:
+            if len(text.encode('utf-8')) > 16_000:
+                raise CapabilityRejected('invalid_text')
+        except UnicodeError:
+            raise CapabilityRejected('invalid_text') from None
 
     def cancel_speech(self, envelope: CommandEnvelope):
         """Clear the shared speech lane; this does not stop the independent music lane."""
@@ -230,5 +287,7 @@ class CapabilityExecutor:
         with self._lock:
             mode, _ = self._runtime_state()
             return {'registered': self._boot is not None, 'mode': mode if self._boot else 'unregistered',
-                    'epoch': self._epoch, 'commands_seen': len(self._seen), 'command_capacity': self.MAX_COMMANDS,
+                    'epoch': self._epoch, 'commands_seen': self._command_count,
+                    'command_capacity': self.MAX_COMMANDS if self._command_mode == 'opaque' else None,
+                    'command_mode': self._command_mode,
                     'media_busy': self._inflight}

@@ -144,7 +144,7 @@ fn tools_have_fixed_names_bounded_schemas_and_no_extra_properties() {
     }
     assert_eq!(
         tools[0]["function"]["parameters"]["properties"]["query"]["maxLength"],
-        256
+        120
     );
     assert_eq!(
         tools[4]["function"]["parameters"]["properties"]["percent"],
@@ -353,7 +353,7 @@ fn rejects_refusal_filter_incomplete_and_invalid_message_schemas_without_echo() 
 
 #[test]
 fn rejects_invalid_call_objects_and_oversized_or_control_character_queries() {
-    for query in ["x".repeat(257), "a\0b".into()] {
+    for query in ["x".repeat(121), "a\0b".into()] {
         assert!(
             parse_completion(&tool("music_play", &json!({"query":query}).to_string())).is_err()
         );

@@ -16,7 +16,8 @@ logger.debug("配置文件路径=" + str(config_path))
 config = Config(config_path)
 
 log_dir = project_dir / "log"
-log_dir.mkdir(parents=True, exist_ok=True)
+if os.environ.get('LUNA_CAPABILITY_WORKER') != '1':
+    log_dir.mkdir(parents=True, exist_ok=True)
 now = datetime.now()
 file_path = str(log_dir / f"log-{now.year}-{now.month}-{now.day}.txt")
 
@@ -31,6 +32,9 @@ def configure_logger(file_path, log_level, max_file_size):
     # 配置控制台输出
     # logger.add(sys.stderr, format="{time:YYYY-MM-DD HH:mm:ss.SSS} | <lvl>{level:8}</>| <lvl>{message}</>", colorize=True, level=level)
     logger.add(sys.stderr, colorize=True, level=level)
+
+    if os.environ.get('LUNA_CAPABILITY_WORKER') == '1':
+        return  # No legacy files, SQLite log sink or provider bodies in capability mode.
 
 
     # 配置文件输出

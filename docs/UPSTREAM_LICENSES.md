@@ -1,6 +1,6 @@
 # 上游代码与第三方许可
 
-记录日期：2026-11-02。`deepseek-ai-tuber` 是现有 Linux 适配代码的本机整理，不是从零重写；目前未上传新仓库。本文件记录来源和分发边界，不替上游作者、素材作者或服务商授予权利。模型、音色、音乐及游戏见 [ASSET_LICENSES.md](ASSET_LICENSES.md)。
+记录日期：2026-11-02。`deepseek-ai-tuber` 是现有 Linux 适配代码的本机整理，不是从零重写；已保存至 GitHub 私有仓库。本文件记录来源和分发边界，不替上游作者、素材作者或服务商授予权利。模型、音色、音乐及游戏见 [ASSET_LICENSES.md](ASSET_LICENSES.md)。
 
 ## 代码来源基线
 
@@ -40,4 +40,14 @@ GPL 的程序分发义务与直播输出是两件事：观众只接收渲染画�
 - **Cubism Core**：本机文件 SHA-256 `25ae938cb4fe282ce189b357bcc97e603d1e1f7ec78bf04150d401c23cdc792f`，与直接上游 `fa93c083…` 的同名文件一致，文件头 © 2019 Live2D Inc.。按 [Core EULA](https://www.live2d.com/eula/live2d-proprietary-software-license-agreement_en.html)的专有 Redistributable Code 条件使用；未修改 Core，不以 GPL 再许可。SDK/Framework 束中的各自许可头仍须保留，不能因外置 Core 就宣称其余 bundle 已完成全部发布审查。
 - **账号和运行数据**：API Key、Cookie、QQ 私聊、记忆库、用户音频、录屏、游戏截图及商店订单不作为公开源码内容。外部依赖的 `LICENSE`/NOTICE 与不含凭据的来源记录应保留。
 
-目前只在本机整理；日后上传或打包时检查实际文件清单，保留上述版权和来源声明，按 GPL 提供所分发程序的对应源码，并另行核对 Live2D 软件发布分类。不得把未随 Git 的模型或 Core 打进 Release 后仍宣称“仓库不分发”。
+目前在本机和 GitHub 私有仓库保存；日后公开或打包时检查实际文件清单，保留上述版权和来源声明，按 GPL 提供所分发程序的对应源码，并另行核对 Live2D 软件发布分类。不得把未随 Git 的模型或 Core 打进 Release 后仍宣称“仓库不分发”。
+
+
+## Rust 核心宿主依赖
+
+2026-11-02 用 `cargo metadata --offline --locked` 核对：本轮宿主新增
+`httparse 1.10.1`（`MIT OR Apache-2.0`）；既有 `rusqlite 0.41.1` 为 `MIT`，
+本轮仅启用其 `backup` 功能以生成一致性迁移备份。固定版本和 registry 来源保存在
+[rust/broadcaster-core/Cargo.lock](../rust/broadcaster-core/Cargo.lock)，各包原始许可
+保留在本机 Cargo registry 下载内容中，未删除/改写第三方声明。核心使用系统 SQLite，
+没有新增随仓库分发的数据库、模型或外部服务二进制。

@@ -326,7 +326,7 @@ func TestMissingFieldsAndOversizedRecordsAreRejected(t *testing.T) {
 	}
 }
 
-func TestPythonLauncherCanReadAndRewriteGoChildRecords(t *testing.T) {
+func TestPythonManifestCanReadAndRewriteGoChildRecords(t *testing.T) {
 	m := manager(t)
 	program, ready := helper(t, "小肥鱼", "sleep")
 	if err := m.Start([]Program{program}); err != nil {
@@ -341,7 +341,7 @@ func TestPythonLauncherCanReadAndRewriteGoChildRecords(t *testing.T) {
 	root := filepath.Clean(filepath.Join(packageDir, "..", "..", ".."))
 	code := `import json,sys
 from pathlib import Path
-from webui_app import process_records as records
+from utils import process_records as records
 records.RECORD=Path(sys.argv[1])/'children.json'
 with records.locked():
     children=records.recover()
@@ -352,7 +352,7 @@ with records.locked():
 	command.Env = append(os.Environ(), "PYTHONPATH="+filepath.Join(root, "src"))
 	output, err := command.CombinedOutput()
 	if err != nil {
-		t.Fatalf("original Python launcher rejected the Go record: %s / %v", output, err)
+		t.Fatalf("Python manifest rejected the Go record: %s / %v", output, err)
 	}
 	var recovered map[string]int
 	if err := json.Unmarshal(output, &recovered); err != nil || recovered[program.Name] != before[program.Name].PID {

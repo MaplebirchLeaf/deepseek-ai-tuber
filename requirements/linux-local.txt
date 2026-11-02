@@ -1,7 +1,12 @@
-# Existing NiceGUI WebUI + original handler/playback chain, without recording,
-# platform SDKs or cloud TTS. Keep shared versions pinned by core.txt.
+# Management worker and media chain, without recording/platform SDKs/cloud TTS.
+# Explicit web dependencies replace the retired NiceGUI transitive dependency.
 -c core.txt
-nicegui==3.18.0
+fastapi==0.159.1
+starlette==1.7.0
+uvicorn==0.54.0
+httpx==0.28.1
+aiohttp==3.14.5
+pydantic>=2.11,<3
 requests==2.34.2
 openai==3.36.1
 numpy==2.2.6

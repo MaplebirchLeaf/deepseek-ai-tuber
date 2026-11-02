@@ -69,7 +69,7 @@ def main():
     DEST.chmod(0o600)
     status = '已启用本机 SQLite 记录' if args.storage else ('已启用在线 Edge TTS，合成文本会发送给微软服务' if args.speech else '已生成离线配置')
     print(f'{status}：{DEST}')
-    print('LUNA_CONFIG_PATH="$PWD/.local/config.json" .venv/bin/python webui.py')
+    print('LUNA_CONFIG_PATH="$PWD/.local/config.json" bash start.sh')
 
 
 if __name__ == '__main__':

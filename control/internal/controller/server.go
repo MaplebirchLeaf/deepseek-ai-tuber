@@ -425,8 +425,17 @@ func (s *Server) waitCore(ctx context.Context, target string) bool {
 	for {
 		request, _ := http.NewRequestWithContext(ctx, "GET", target+"/runtime/status", nil)
 		if response, err := s.client.Do(request); err == nil {
+			var payload struct {
+				Code int `json:"code"`
+				Data struct {
+					BrainBackend string `json:"brain_backend"`
+				} `json:"data"`
+			}
+			decoder := json.NewDecoder(io.LimitReader(response.Body, 65536))
+			decodeErr := decoder.Decode(&payload)
+			complete := decodeErr == nil && decoder.Decode(new(any)) == io.EOF
 			_ = response.Body.Close()
-			if response.StatusCode == 200 {
+			if response.StatusCode == 200 && complete && payload.Code == 200 && payload.Data.BrainBackend == "rust" {
 				return true
 			}
 		}

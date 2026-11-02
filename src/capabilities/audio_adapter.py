@@ -8,6 +8,27 @@ provider dictionary. The executor adds its own actor and local epoch markers.
 from .executor import CapabilityExecutor, CapabilityRejected
 
 
+def require_media_dispatch(receipt):
+    """Negative legacy receipts reject dispatch; None never proves playback."""
+    if receipt is False or (isinstance(receipt, dict) and 'code' in receipt and receipt['code'] != 200):
+        raise CapabilityRejected('media_rejected')
+
+
+def build_speech_message(builder, actor, text, markers, *, priority='normal'):
+    """Only the trusted owner selects one of the two established queue types."""
+    if type(priority) is not str or priority not in ('normal', 'high'):
+        raise CapabilityRejected('invalid_priority')
+    built = builder(actor, text)
+    allowed = {'type', 'tts_type', 'data', 'config', 'username', 'content', 'speaker',
+               'runtime_epoch', 'runtime_playback_epoch', 'runtime_sound_epoch'}
+    if type(built) is not dict or built.keys() - allowed:
+        raise CapabilityRejected('invalid_speech_message')
+    message = dict(built)
+    message.update(type='reread_top_priority' if priority == 'high' else 'reread',
+                   speaker=actor, content=text, **markers)
+    return message
+
+
 class AudioRuntimeHooks:
     """Only media cleanup; no Python input queue, model, timer or game agent."""
     def __init__(self, audio):
@@ -24,7 +45,7 @@ class AudioRuntimeHooks:
         self._audio.emergency_stop()
 
 
-def create_audio_executor(runtime, audio, build_speech):
+def create_audio_executor(runtime, audio, build_speech, *, command_mode='opaque'):
     """Opt-in factory for fresh injected objects; does not instantiate either one.
 
 `audio` implements the established Audio methods audio_synthesis,
@@ -40,17 +61,10 @@ RuntimeControl with no handler. Existing production bindings are never replaced.
         raise CapabilityRejected('invalid_media_adapter')
 
     def enqueue(request):
-        built = build_speech(request.actor, request.text)
-        allowed = {'type', 'tts_type', 'data', 'config', 'username', 'content', 'speaker',
-                   'runtime_epoch', 'runtime_playback_epoch', 'runtime_sound_epoch'}
-        if type(built) is not dict or built.keys() - allowed:
-            raise CapabilityRejected('invalid_speech_message')
-        message = dict(built)
-        message.update(type='reread', speaker=request.actor, content=request.text, **request.markers())
+        message = build_speech_message(build_speech, request.actor, request.text, request.markers(),
+                                       priority=request.priority)
         def submit():
-            receipt = audio.audio_synthesis(message)
-            if receipt is False or (isinstance(receipt, dict) and 'code' in receipt and receipt['code'] != 200):
-                raise CapabilityRejected('media_rejected')
+            require_media_dispatch(audio.audio_synthesis(message))
             # Legacy None acknowledges only dispatch, never synthesis or playback.
         request.publish(submit)
 
@@ -61,4 +75,4 @@ RuntimeControl with no handler. Existing production bindings are never replaced.
     except Exception:
         runtime.handle = None
         raise CapabilityRejected('media_binding_failed') from None
-    return CapabilityExecutor(runtime, enqueue)
+    return CapabilityExecutor(runtime, enqueue, command_mode=command_mode)

@@ -35,6 +35,7 @@ func (m *fakeSupervisor) Stop() error {
 func fixture(t *testing.T, worker, core string, running bool) (*Server, *fakeSupervisor) {
 	t.Helper()
 	root := t.TempDir()
+	fixtureCoreBinary(t, root)
 	path := filepath.Join(root, "profile.json")
 	port := 18082
 	if core != "" {
