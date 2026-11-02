@@ -16,6 +16,8 @@
 
 分别启动、查看、停止本机声画传输；不会点击伴侣的开播按钮，也不开始伴侣文件录制。状态中的 `local_picture_output=true` 表示OBS正在本机发送，`public_stream_active=false` 表示没有OBS公开推流。仍需用伴侣实际预览或录制验证接收结果。
 
+冷启动时先让 OBS 开始发送，再用 `updateSource` 对已有 UUID 素材重载同一固定环回预设；该原生更新会请求重新播放，不必重复添加素材。
+
 桥接借用OBS自定义FFmpeg录制输出，所以该配置下OBS「开始录制」按钮实际负责本机传输。输出是 `udp://127.0.0.1:17532?pkt_size=1316&bitrate=12000000&burst_bits=673792`，只发环回地址。12Mbps是发送节奏上限，编码目标仍为4500kbps；64包突发窗口用于避免关键帧冲击接收缓冲，同时给发送线程留出调度余量。曾用的一包突发窗口会使发送FIFO积压，不能恢复该参数。当前参数已通过超过120秒连续输出、0新增接收丢包及停止/重启对照。
 
 脚本要求当前配置和输出地址完全匹配、OBS未开播，启动前实体输出已静音；不改变其他录制配置。不要在另一个任务同时修改同一OBS输出。
@@ -62,6 +64,7 @@ printf '%s' '{"method":"getVideoFormats","args":[]}' | \
 | `getVideoFormats` | SDK 实际就绪后返回格式列表；超时即停止验收 |
 | `CANVAS_CALL` | 画布 0 的 `getSettings`、`getVideoEncoders(true)`、`getStreamId(DEFAULT/RECORD)`、`getStreamInfo(RECORD)` |
 | `addSource` | 仅下方固定 OBS 环回 UDP 预设 |
+| `updateSource` | 仅 `onlineMedia`、已有素材 UUID 和同一固定环回 payload；无其他 URL 或额外字段 |
 | `getSourceData`、`setCurrentActiveSource` | UUID 对应素材；只允许主画布 0，查询结果过滤敏感字段 |
 | `updateSettings` | 仅 1080p 横/竖画布、30 fps、MKV、已存在的本地 C:/Z: 录制目录 |
 | `startRecord`、`stopRecord` | 本地文件录制；编码器须用实际枚举结果，`params:{}`、`vpaasConfig:"{}"` |
@@ -77,3 +80,5 @@ printf '%s' '{"method":"getVideoFormats","args":[]}' | \
 ## 来源锚点
 
 官方安装包 `resources/app/app.content/main.js` 的字符偏移（非行号）：`801294/803419` 为管道服务与名字，`903808/904465` 为 SDK 就绪门禁及异步调用，`856891/2146743` 为素材创建，`853056` 为素材查询，`853406/2108035` 为差量设置，`846523/847011/741833` 为本地录制及文件输出。默认在线视频参数见包内 `resource/js/15755.a8bb3a5c.js`。本机 MainIPC JSON 管道与 SDK 底层原生 IPC 属于不同层。
+
+固定源重载见 `main.js` 字符偏移 `879598/2228415`：`updateSource('onlineMedia', id, payload)` 转到 `setOnlineMediaProps`，含 URL 的更新调用 `fav.UpdateSetting` 并设 `replay:true`。客户端不开放底层任意 SDK 调用。

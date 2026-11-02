@@ -26,6 +26,15 @@ def source_id(value):
     require(isinstance(value, str) and re.fullmatch(r'[0-9a-fA-F-]{36}', value), 'Source ID must be a UUID.')
     uuid.UUID(value)
 
+def loopback_payload(value):
+    expected = {'url':UDP,'hardwareDecode':False,'bufferSize':2,'timeout':10,
+                'activeRestartPlay':False,'playEndNoDisplay':False,'linearAlpha':False,
+                'ffmpegOptions':'','colorRange':3}
+    require(isinstance(value, dict) and set(value) == set(expected)
+            and all(type(value[key]) is type(wanted) and value[key] == wanted
+                    for key, wanted in expected.items()),
+            'Source payload must equal the fixed loopback test preset.')
+
 def validate(value):
     require(isinstance(value, dict) and set(value) == {'method','args'}, 'Use exactly method and args.')
     method, args = value['method'], value['args']
@@ -37,6 +46,10 @@ def validate(value):
         source_id(args[0])
         if method == 'setCurrentActiveSource':
             require(type(args[1]) is int and args[1] == 0, 'Only canvas 0 is allowed.')
+    elif method == 'updateSource':
+        require(len(args) == 3 and args[0] == 'onlineMedia', 'Only onlineMedia reload is allowed.')
+        source_id(args[1])
+        loopback_payload(args[2])
     elif method == 'addSource':
         require(len(args) == 1 and isinstance(args[0], dict), 'One source object required.')
         item = args[0]
@@ -44,11 +57,7 @@ def validate(value):
         require(isinstance(item['name'], str) and 0 < len(item['name']) <= 80 and not any(ord(c)<32 for c in item['name']), 'Invalid source name.')
         require(item['type'] == 'onlineMedia' and type(item['viewIndex']) is int and item['viewIndex'] == 0
                 and item['secondSource'] is False and item['liveScene'] == '', 'Only primary local onlineMedia is allowed.')
-        require(item['payload'] == {'url':UDP,'hardwareDecode':False,'bufferSize':2,'timeout':10,
-                'activeRestartPlay':False,'playEndNoDisplay':False,'linearAlpha':False,'ffmpegOptions':'','colorRange':3},
-                'Source payload must equal the fixed loopback test preset.')
-        require(all(type(item['payload'][k]) is bool for k in ('hardwareDecode','activeRestartPlay','playEndNoDisplay','linearAlpha')),
-                'Source toggles must be booleans.')
+        loopback_payload(item['payload'])
     elif method == 'CANVAS_CALL':
         require(len(args) == 1 and isinstance(args[0], dict), 'One canvas call required.')
         call = args[0]
