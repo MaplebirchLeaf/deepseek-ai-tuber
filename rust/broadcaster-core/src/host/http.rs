@@ -128,7 +128,7 @@ pub fn read_request(
         Some(value) if value == stage_origin => {
             let read = method == "GET"
                 || (method == "OPTIONS" && preflight_method.as_deref() == Some("GET"));
-            if path != "/music/status" || !read {
+            if !matches!(path.as_str(), "/music/status" | "/broadcast/status") || !read {
                 return Err(403);
             }
             Some(AllowedOrigin {
@@ -250,9 +250,25 @@ mod tests {
     }
 
     #[test]
-    fn stage_origin_is_limited_to_reading_music_status() {
+    fn stage_origin_is_limited_to_reading_public_music_and_broadcast_status() {
         assert!(stage_request("GET", "/music/status", "").is_ok());
+        assert!(stage_request("GET", "/broadcast/status", "").is_ok());
+        assert!(
+            stage_request(
+                "OPTIONS",
+                "/broadcast/status",
+                "Access-Control-Request-Method: GET\r\n"
+            )
+            .is_ok()
+        );
         for (method, path, headers) in [
+            ("POST", "/broadcast/status", ""),
+            ("GET", "/broadcast/events", ""),
+            (
+                "OPTIONS",
+                "/broadcast/status",
+                "Access-Control-Request-Method: POST\r\n",
+            ),
             ("POST", "/music/status", ""),
             ("POST", "/runtime/control", ""),
             ("GET", "/runtime/status", ""),

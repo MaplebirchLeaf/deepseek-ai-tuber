@@ -22,9 +22,9 @@ pub enum GamePlanError {
     UnsupportedAction,
     UnverifiedClaim,
 }
-impl std::fmt::Display for GamePlanError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(match self {
+impl GamePlanError {
+    pub(crate) fn code(&self) -> &'static str {
+        match self {
             Self::InvalidFrame => "game_invalid_frame",
             Self::SimulatedFrame => "game_simulated_frame",
             Self::ImageTooLarge => "game_image_too_large",
@@ -34,7 +34,12 @@ impl std::fmt::Display for GamePlanError {
             Self::InvalidCoordinates => "game_invalid_coordinates",
             Self::UnsupportedAction => "game_unsupported_action",
             Self::UnverifiedClaim => "game_unverified_claim",
-        })
+        }
+    }
+}
+impl std::fmt::Display for GamePlanError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.code())
     }
 }
 impl std::error::Error for GamePlanError {}
@@ -240,6 +245,7 @@ pub fn augment_request(
         request.remove(key);
     }
     request.insert("messages".into(), Value::Array(augmented));
+    request.insert("response_format".into(), json!({"type":"json_object"}));
     Ok(())
 }
 
@@ -467,4 +473,37 @@ fn reject_duplicate_fields(raw: &str) -> Result<(), GamePlanError> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod error_tests {
+    use super::{GameFrame, GamePlan};
+
+    #[test]
+    fn rejected_plans_report_distinct_fixed_codes_without_raw_output() {
+        let frame = GameFrame {
+            width: 1280,
+            height: 720,
+            image: String::new(),
+            simulated: false,
+        };
+        for (raw, expected) in [
+            ("PRIVATE_PROVIDER_OUTPUT", "game_invalid_plan"),
+            (
+                r#"{"commentary":"我先试试这里。","action":{"kind":"click","x":1280,"y":0}}"#,
+                "game_invalid_coordinates",
+            ),
+            (
+                r#"{"commentary":"已经成功了。","action":{"kind":"none"}}"#,
+                "game_unverified_claim",
+            ),
+        ] {
+            let error = match GamePlan::parse(raw, &frame) {
+                Ok(_) => panic!("invalid plan was accepted"),
+                Err(error) => error,
+            };
+            assert_eq!(error.code(), expected);
+            assert_eq!(error.to_string(), expected);
+        }
+    }
 }

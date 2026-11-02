@@ -144,6 +144,7 @@ fn augmentation_preserves_leading_persona_and_context_but_removes_music_tools() 
         assert!(body.get(key).is_none(), "{key}");
     }
     assert_eq!(body["max_tokens"], 8192);
+    assert_eq!(body["response_format"], json!({"type":"json_object"}));
     let messages = body["messages"].as_array().unwrap();
     assert_eq!(messages[0], original);
     assert_eq!(messages[1]["role"], "system");
@@ -160,6 +161,32 @@ fn augmentation_preserves_leading_persona_and_context_but_removes_music_tools() 
         messages[4]["content"][1],
         json!({"type":"image_url","image_url":{"url":PNG,"detail":"original"}})
     );
+}
+
+#[test]
+fn game_planning_enforces_json_object_without_accepting_prose_or_custom_schema() {
+    for previous in [
+        Value::Null,
+        json!({"type":"text"}),
+        json!({"type":"json_schema","json_schema":{"name":"custom"}}),
+    ] {
+        let mut body = json!({"messages":[{"role":"system","content":"角色人设"},{"role":"user","content":"游戏目标"}],"max_tokens":8192,"response_format":previous});
+        augment_request(&mut body, &frame(), "").unwrap();
+        assert_eq!(body["response_format"], json!({"type":"json_object"}));
+        assert!(
+            body["messages"][1]["content"]
+                .as_str()
+                .unwrap()
+                .contains("JSON")
+        );
+        let valid = plan(json!({"kind":"observe"}));
+        assert!(GamePlan::parse(&valid, &frame()).is_ok());
+        assert!(matches!(
+            GamePlan::parse(&format!("先看一下当前情况。\n\n{valid}"), &frame()),
+            Err(GamePlanError::InvalidPlan)
+        ));
+        assert!(GamePlan::parse("   ", &frame()).is_err());
+    }
 }
 
 #[test]

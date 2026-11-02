@@ -10,10 +10,12 @@ class RawProvider:
 
     async def complete(self, body, actor):
         allowed = {'messages', 'max_tokens', 'stream', 'n', 'tools', 'tool_choice', 'parallel_tool_calls',
-                   'thinking', 'reasoning_effort', 'temperature', 'top_p', 'presence_penalty', 'frequency_penalty'}
+                   'thinking', 'reasoning_effort', 'temperature', 'top_p', 'presence_penalty', 'frequency_penalty', 'response_format'}
         if (type(body) is not dict or body.keys()-allowed or not isinstance(body.get('messages'), list)
                 or body.get('stream', False) is not False or type(body.get('n', 1)) is not int or body.get('n', 1) != 1
-                or type(body.get('max_tokens')) is not int or not 1 <= body['max_tokens'] <= 65536):
+                or type(body.get('max_tokens')) is not int or not 1 <= body['max_tokens'] <= 65536
+                or ('response_format' in body and (type(body['response_format']) is not dict
+                    or body['response_format'] != {'type': 'json_object'}))):
             raise CapabilityRejected('invalid_provider_request')
         cfg = self._config
         key = os.environ.get('DEEPSEEK_API_KEY') or os.environ.get('OPENAI_API_KEY') or cfg.get('openai', 'api_key')

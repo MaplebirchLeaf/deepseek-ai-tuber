@@ -1,6 +1,7 @@
 //! Incremental Rust business core. Production still uses the existing Python chain.
 #![forbid(unsafe_code)]
 
+pub mod broadcast;
 pub mod completion;
 pub mod conversation;
 pub mod extraction;

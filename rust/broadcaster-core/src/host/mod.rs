@@ -3,7 +3,7 @@ pub mod config;
 pub mod game;
 mod http;
 mod runner;
-use crate::{history_search, knowledge, vector_store};
+use crate::{broadcast, history_search, knowledge, vector_store};
 use config::HostConfig;
 use rusqlite::{Connection, OpenFlags};
 use std::{
@@ -62,6 +62,7 @@ pub fn migrate_memory(config: &HostConfig) -> Result<PathBuf, Box<dyn std::error
     knowledge::install_schema(&config.database)?;
     history_search::install_schema(&config.database)?;
     vector_store::install_schema(&config.database)?;
+    broadcast::install_schema(&config.database)?;
     let proof = Connection::open_with_flags(
         &config.database,
         OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW,
