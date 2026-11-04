@@ -901,3 +901,54 @@ fn actual_stage_origin_reads_music_but_cannot_control_the_host() {
     assert_eq!(host.status()["mode"], "paused");
     assert_eq!(host.status()["model_requests"], 0);
 }
+
+#[test]
+fn typed_gift_runs_through_real_rust_worker_and_archives_only_the_spoken_reply() {
+    let mut host = Host::new();
+    host.migrate();
+    host.start();
+    assert_eq!(host.control("resume").0, 200);
+    let (status, accepted) = host.request(
+        "POST",
+        "/send",
+        json!({"type":"gift","data":{
+        "username":"星河", "content":"奶茶", "quantity":2,
+        "session_id":"gift-preview-viewer", "event_id":"gift-reaction-preview"}}),
+    );
+    assert_eq!(status, 200, "{accepted}");
+    assert_eq!(accepted["data"]["simulated"], true);
+    let deadline = Instant::now() + Duration::from_secs(8);
+    loop {
+        let state = host.status();
+        if state["model_requests"] == 1 && state["inflight"] == false && state["pending"] == 0 {
+            assert_eq!(state["last_error"], "");
+            assert_eq!(state["mode"], "running");
+            break;
+        }
+        assert!(Instant::now() < deadline, "gift did not complete: {state}");
+        thread::sleep(Duration::from_millis(25));
+    }
+    let db = Connection::open(&host.database).unwrap();
+    let (question, answer): (String, String) = db
+        .query_row(
+            "SELECT question,answer FROM conversation_turns WHERE session_id='gift-preview-viewer'",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap();
+    let notice: Value = serde_json::from_str(&question).unwrap();
+    assert_eq!(notice["quantity"], 2);
+    assert_eq!(notice["gift_name"], "奶茶");
+    assert!(answer.contains("星河") && answer.contains("奶茶") && answer.contains("休息"));
+    assert!(!answer.contains("本地协议测试完成"));
+    assert_eq!(
+        db.query_row(
+            "SELECT COUNT(*) FROM conversation_turns WHERE id BETWEEN 1 AND 3",
+            [],
+            |row| row.get::<_, i64>(0)
+        )
+        .unwrap(),
+        3
+    );
+    assert_eq!(db.query_row("SELECT COUNT(*) FROM broadcast_events WHERE event_id='gift-reaction-preview' AND simulated=1",[],|row|row.get::<_,i64>(0)).unwrap(),1);
+}

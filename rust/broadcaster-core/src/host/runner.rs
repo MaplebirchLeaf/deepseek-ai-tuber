@@ -5,6 +5,7 @@ use super::{
     load_game_guidance, new_boot_id,
 };
 mod events;
+mod gift_queue;
 use crate::{
     broadcast::{BroadcastStore, FeedConnection, InteractionKind, ManualEvent, clock_seconds},
     completion,
@@ -13,13 +14,14 @@ use crate::{
         NextStep, RequestId, TurnStart,
     },
     extraction::MemoryEngine,
+    gift_reaction::GiftNotice,
     guard::Policy,
     history_search::HistorySearch,
     knowledge::LongTermStore,
     memory::{MemoryScope, MemoryStore},
     rpc::{RpcClient, WorkerRpc},
     runtime::{Character, ControlAction, EventKind, Mode, RuntimeError},
-    thinking::{TaskKind, ThinkingSession},
+    thinking::{TaskKind, ThinkingLevel, ThinkingSession},
 };
 use serde_json::{Value, json};
 use std::{
@@ -453,11 +455,15 @@ impl App {
             }
         }
         self.callback(&pending, &pending.question, false);
-        let level = self.config.thinking.level(if pending.game {
-            TaskKind::GamePlanning
+        let level = if self.core.lock().unwrap().is_gift_turn(request.id) {
+            ThinkingLevel::Off // A short thank-you must not spend its 256 tokens on reasoning.
         } else {
-            TaskKind::Chat
-        });
+            self.config.thinking.level(if pending.game {
+                TaskKind::GamePlanning
+            } else {
+                TaskKind::Chat
+            })
+        };
         let mut thinking = if self.config.model.to_ascii_lowercase().contains("deepseek") {
             match ThinkingSession::new(&request, level) {
                 Ok(value) => Some(value),
@@ -885,6 +891,15 @@ impl App {
                     format!("__private_preview__/{session}")
                 } else {
                     session
+                };
+                let text = if event == EventKind::Gift {
+                    let quantity = data.get("quantity").and_then(Value::as_u64).unwrap_or(1);
+                    if !(1..=10000).contains(&quantity) {
+                        return Response::error(422, "invalid_interaction_quantity");
+                    }
+                    GiftNotice::new(&username, &text, quantity as u32).encode()
+                } else {
+                    text
                 };
                 let (sender, receiver) = mpsc::channel();
                 match self.admit(

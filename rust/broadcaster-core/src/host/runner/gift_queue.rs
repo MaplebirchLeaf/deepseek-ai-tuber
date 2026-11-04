@@ -1,0 +1,180 @@
+//! Bounded speech batching; the original durable gift rows are never changed.
+use crate::broadcast::{AcceptedInteraction, InteractionKind};
+use std::{collections::VecDeque, time::Duration};
+
+struct Batch {
+    event: AcceptedInteraction,
+    epoch: u64,
+    first_seen: Duration,
+}
+
+#[derive(Default)]
+pub(super) struct GiftQueue {
+    pending: VecDeque<Batch>,
+    last_success: Option<Duration>,
+}
+impl GiftQueue {
+    fn prune(&mut self, epoch: u64, now: Duration) {
+        self.pending.retain(|batch| {
+            batch.epoch == epoch
+                && now >= batch.first_seen
+                && now - batch.first_seen < Duration::from_secs(45)
+        });
+    }
+    pub(super) fn push(
+        &mut self,
+        mut event: AcceptedInteraction,
+        epoch: u64,
+        now: Duration,
+    ) -> bool {
+        if event.kind != InteractionKind::Gift || event.quantity == 0 {
+            return false;
+        }
+        self.prune(epoch, now);
+        event.quantity = event.quantity.min(320_000);
+        if event.session.starts_with("companion:")
+            && let Some(batch) = self.pending.iter_mut().find(|batch| {
+                batch.event.session == event.session
+                    && batch.event.username == event.username
+                    && batch.event.text == event.text
+            })
+        {
+            batch.event.quantity = batch
+                .event
+                .quantity
+                .saturating_add(event.quantity)
+                .min(320_000);
+            return true;
+        }
+        if self.pending.len() >= 32 {
+            return false;
+        }
+        self.pending.push_back(Batch {
+            event,
+            epoch,
+            first_seen: now,
+        });
+        true
+    }
+    /// Inspection does not remove a batch or renew its dwell/expiry on a rejected admission.
+    pub(super) fn ready(&mut self, epoch: u64, now: Duration) -> Option<&AcceptedInteraction> {
+        self.prune(epoch, now);
+        if self
+            .last_success
+            .is_some_and(|last| now < last || now - last < Duration::from_secs(8))
+        {
+            return None;
+        }
+        self.pending
+            .front()
+            .filter(|batch| now - batch.first_seen >= Duration::from_secs(2))
+            .map(|batch| &batch.event)
+    }
+    pub(super) fn pop(&mut self) -> Option<AcceptedInteraction> {
+        self.pending.pop_front().map(|batch| batch.event)
+    }
+    pub(super) fn delivered(&mut self, now: Duration) {
+        self.last_success = Some(now);
+    }
+    pub(super) fn clear(&mut self) {
+        self.pending.clear();
+        self.last_success = None;
+    }
+    #[cfg(test)]
+    pub(super) fn len(&self) -> usize {
+        self.pending.len()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn event(session: &str, text: &str, quantity: u32) -> AcceptedInteraction {
+        AcceptedInteraction {
+            kind: InteractionKind::Gift,
+            username: "朋友".into(),
+            text: text.into(),
+            quantity,
+            session: session.into(),
+        }
+    }
+    fn at(seconds: u64) -> Duration {
+        Duration::from_secs(seconds)
+    }
+    #[test]
+    fn rate_limit_retry_retains_the_same_batch_until_success() {
+        let mut queue = GiftQueue::default();
+        assert!(queue.push(event("companion:room:a", "小心心", 1), 1, at(0)));
+        assert!(queue.ready(1, at(1)).is_none());
+        assert_eq!(queue.ready(1, at(2)).unwrap().quantity, 1);
+        assert_eq!(queue.ready(1, at(3)).unwrap().quantity, 1);
+        assert_eq!(queue.len(), 1);
+        assert!(queue.pop().is_some());
+        queue.delivered(at(3));
+        queue.push(event("companion:room:b", "鲜花", 1), 1, at(3));
+        assert!(queue.ready(1, at(10)).is_none());
+        assert!(queue.ready(1, at(11)).is_some());
+    }
+    #[test]
+    fn cumulative_delta_gifts_merge_without_extending_initial_dwell() {
+        let mut queue = GiftQueue::default();
+        queue.push(event("companion:r:a", "心心", 2), 1, at(0));
+        queue.push(event("companion:r:a", "心心", 3), 1, at(1));
+        assert_eq!(queue.len(), 1);
+        assert_eq!(queue.ready(1, at(2)).unwrap().quantity, 5);
+        queue.push(event("companion:r:a", "心心", u32::MAX), 1, at(2));
+        assert_eq!(queue.ready(1, at(2)).unwrap().quantity, 320_000);
+    }
+    #[test]
+    fn identity_name_and_gift_must_all_match_to_merge() {
+        let mut queue = GiftQueue::default();
+        queue.push(event("companion:r:a", "花", 1), 1, at(0));
+        queue.push(event("companion:r:b", "花", 1), 1, at(0));
+        queue.push(event("companion:r:a", "星", 1), 1, at(0));
+        let mut renamed = event("companion:r:a", "花", 1);
+        renamed.username = "另一个名字".into();
+        queue.push(renamed, 1, at(0));
+        queue.push(event("companion_event:r:event", "花", 1), 1, at(0));
+        queue.push(event("companion_event:r:event", "花", 1), 1, at(0));
+        assert_eq!(queue.len(), 6);
+    }
+    #[test]
+    fn old_epochs_and_expired_batches_are_removed_not_revived() {
+        let mut queue = GiftQueue::default();
+        queue.push(event("companion:r:a", "花", 1), 1, at(0));
+        assert!(queue.ready(2, at(2)).is_none());
+        assert_eq!(queue.len(), 0);
+        queue.push(event("companion:r:a", "花", 1), 2, at(2));
+        assert!(queue.ready(2, at(46)).is_some());
+        assert!(queue.ready(2, at(47)).is_none());
+    }
+    #[test]
+    fn floods_do_not_keep_a_batch_alive_forever_or_grow_storage() {
+        let mut queue = GiftQueue::default();
+        for second in 0..45 {
+            queue.push(event("companion:r:a", "花", 1), 1, at(second));
+        }
+        assert_eq!(queue.ready(1, at(44)).unwrap().quantity, 45);
+        assert!(queue.ready(1, at(45)).is_none());
+        for index in 0..32 {
+            assert!(queue.push(event(&format!("companion:r:{index}"), "花", 1), 1, at(45)));
+        }
+        assert!(!queue.push(event("companion:r:overflow", "花", 1), 1, at(45)));
+        assert_eq!(queue.len(), 32);
+        assert!(queue.push(event("companion:r:0", "花", 1), 1, at(45)));
+        assert_eq!(queue.ready(1, at(47)).unwrap().quantity, 2);
+    }
+    #[test]
+    fn clear_removes_pending_and_cooldown_and_non_gifts_are_rejected() {
+        let mut queue = GiftQueue::default();
+        let mut comment = event("companion:r:a", "花", 1);
+        comment.kind = InteractionKind::Comment;
+        assert!(!queue.push(comment, 1, at(0)));
+        queue.push(event("companion:r:a", "花", 1), 1, at(0));
+        queue.delivered(at(1));
+        queue.clear();
+        assert_eq!(queue.len(), 0);
+        queue.push(event("companion:r:a", "花", 1), 2, at(2));
+        assert!(queue.ready(2, at(4)).is_some());
+    }
+}

@@ -3,6 +3,7 @@
 //! Methods never perform provider or media I/O. A host executes returned requests
 //! outside this single-owner state machine, allowing controls while I/O is pending.
 use crate::extraction::{MemoryEngine, MemoryUpdate};
+use crate::gift_reaction::{self, GiftNotice};
 use crate::memory::{MemoryError, MemoryScope, MemoryStore};
 use crate::runtime::{
     Character, CommitError, ControlAction, Event, EventKind, Lease, Runtime, RuntimeConfig,
@@ -263,6 +264,8 @@ pub struct ToolRequest {
 pub struct SpeechCommand {
     pub envelope: CommandEnvelope,
     pub text: String,
+    /// Chosen only from a trusted gift event, never by a model or comment payload.
+    pub gift_gesture: Option<&'static str>,
 }
 #[derive(Clone, Debug)]
 pub struct CompletedTurn {
@@ -359,6 +362,13 @@ impl<P: ContentPolicy> ConversationCore<P> {
 
     pub fn status(&self) -> RuntimeStatus {
         self.runtime.status()
+    }
+
+    /// Host policy must use the scheduler's event kind, not JSON in audience text.
+    pub fn is_gift_turn(&self, id: RequestId) -> bool {
+        self.active.as_ref().is_some_and(|active| {
+            active.lease == id.lease && active.round == id.round && active.kind == EventKind::Gift
+        })
     }
 
     pub fn configure_character_memory(
@@ -501,7 +511,7 @@ impl<P: ContentPolicy> ConversationCore<P> {
 
     fn start_model(&mut self) -> Result<ModelRequest, CoreError> {
         let active = self.active.as_ref().ok_or(CoreError::UnexpectedReply)?;
-        let prepared = self.build_messages(active.actor, &active.input);
+        let prepared = self.build_messages(active.actor, &active.input, active.kind);
         match prepared {
             Ok(messages) => {
                 self.active
@@ -517,7 +527,12 @@ impl<P: ContentPolicy> ConversationCore<P> {
         self.prepare_request()
     }
 
-    fn build_messages(&self, actor: Character, input: &Input) -> Result<Vec<Message>, CoreError> {
+    fn build_messages(
+        &self,
+        actor: Character,
+        input: &Input,
+        kind: EventKind,
+    ) -> Result<Vec<Message>, CoreError> {
         let index = actor_index(actor);
         let settings = &self.character_settings[index];
         let persona = self.personas[index].clone();
@@ -550,7 +565,10 @@ impl<P: ContentPolicy> ConversationCore<P> {
                 }
             }
         }
-        let mut fixed = persona.chars().count() + input.text.chars().count();
+        let guidance = (kind == EventKind::Gift).then_some(gift_reaction::INSTRUCTIONS);
+        let mut fixed = persona.chars().count()
+            + input.text.chars().count()
+            + guidance.map_or(0, |text| text.chars().count());
         if fixed > self.config.max_context_chars {
             return Err(CoreError::ContextTooLarge);
         }
@@ -601,6 +619,9 @@ impl<P: ContentPolicy> ConversationCore<P> {
             skip += 1;
         }
         let mut messages = vec![Message::System(persona)];
+        if let Some(guidance) = guidance {
+            messages.push(Message::System(guidance.into()));
+        }
         messages.extend(recalled);
         messages.extend(pairs.into_iter().skip(skip).flatten());
         messages.push(Message::User(input.text.clone()));
@@ -729,8 +750,14 @@ impl<P: ContentPolicy> ConversationCore<P> {
                 round: active.round,
             },
             messages: active.messages.clone(),
-            max_output_tokens: self.config.max_output_tokens,
-            music_tools: self.config.music_tools && active.round < self.config.max_tool_rounds,
+            max_output_tokens: if active.kind == EventKind::Gift {
+                self.config.max_output_tokens.min(256)
+            } else {
+                self.config.max_output_tokens
+            },
+            music_tools: active.kind != EventKind::Gift
+                && self.config.music_tools
+                && active.round < self.config.max_tool_rounds,
             music_actions: self.config.music_actions.clone(),
         })
     }
@@ -777,7 +804,10 @@ impl<P: ContentPolicy> ConversationCore<P> {
 
     fn tool(&mut self, call: ToolCall) -> Result<NextStep, CoreError> {
         let active = self.active.as_mut().ok_or(CoreError::UnexpectedReply)?;
-        if !self.config.music_tools || active.round >= self.config.max_tool_rounds {
+        if active.kind == EventKind::Gift
+            || !self.config.music_tools
+            || active.round >= self.config.max_tool_rounds
+        {
             return Err(CoreError::ToolLimit);
         }
         if !self.config.music_actions.contains(&call.action.tool()) {
@@ -844,12 +874,31 @@ impl<P: ContentPolicy> ConversationCore<P> {
         self.prepare_request()
     }
 
-    fn complete(&mut self, answer: String) -> Result<NextStep, CoreError> {
+    fn complete(&mut self, mut answer: String) -> Result<NextStep, CoreError> {
         if !bounded_text(&answer, 4000) {
             return Err(CoreError::InvalidInput);
         }
         if !self.policy.permits(&answer) {
             return Err(CoreError::ContentRejected);
+        }
+        let active = self.active.as_ref().ok_or(CoreError::UnexpectedReply)?;
+        let notice = (active.kind == EventKind::Gift)
+            .then(|| GiftNotice::decode(&active.input.text))
+            .flatten();
+        if active.kind == EventKind::Gift
+            && (!gift_reaction::acceptable_reply(&answer)
+                || notice
+                    .as_ref()
+                    .is_some_and(|gift| !gift.matches_reply(&answer)))
+        {
+            // No second model request, and only the actual spoken fallback is archived.
+            answer = notice.ok_or(CoreError::ContentRejected)?.fallback();
+            if !gift_reaction::acceptable_reply(&answer) {
+                answer = "谢谢这份心意，收到啦，坐下来一起聊聊。".into();
+            }
+            if !self.policy.permits(&answer) {
+                return Err(CoreError::ContentRejected);
+            }
         }
         let active = self.active.take().ok_or(CoreError::UnexpectedReply)?;
         let index = actor_index(active.actor);
@@ -897,6 +946,9 @@ impl<P: ContentPolicy> ConversationCore<P> {
             speech: SpeechCommand {
                 envelope: envelope(&self.config.boot_id, &active, "speech"),
                 text: answer,
+                gift_gesture: (active.kind == EventKind::Gift)
+                    .then(|| GiftNotice::decode(&active.input.text).map(|gift| gift.gesture()))
+                    .flatten(),
             },
         }))
     }
