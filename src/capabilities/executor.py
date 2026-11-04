@@ -22,6 +22,12 @@ class CapabilityRejected(ValueError):
         super().__init__(code)
 
 
+def gift_gesture(value):
+    if type(value) is not str or value not in ('nod', 'look', 'tilt', 'bounce'):
+        raise CapabilityRejected('invalid_gift_gesture')
+    return value
+
+
 def _identifier(value):
     if not isinstance(value, str) or not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9._:-]{0,95}', value):
         raise CapabilityRejected('invalid_identifier')
@@ -79,6 +85,7 @@ class SpeechRequest:
     runtime_sound_epoch: int
     _publish: Callable = field(repr=False, compare=False)
     priority: str = 'normal'
+    gesture: str | None = None
 
     def markers(self):
         return {'runtime_epoch': self.runtime_epoch, 'runtime_playback_epoch': self.runtime_playback_epoch,
@@ -231,10 +238,12 @@ class CapabilityExecutor:
                     and self._binding == binding and self._runtime_state() == (mode, binding))
         return ExecutionLease(current, *binding)
 
-    def enqueue_speech(self, envelope: CommandEnvelope, text: str, *, priority='normal'):
+    def enqueue_speech(self, envelope: CommandEnvelope, text: str, *, priority='normal', gesture=None):
         if type(priority) is not str or priority not in ('normal', 'high'):
             raise CapabilityRejected('invalid_priority')
         self.validate_text(text)
+        if gesture is not None:
+            gift_gesture(gesture)
         with self._lock:
             binding = self._admit(envelope, speech=True)
             self._inflight = True
@@ -250,7 +259,7 @@ class CapabilityExecutor:
                     return False
                 published = self._runtime.guard_generation(binding[0], action)
                 return published
-        request = SpeechRequest(envelope.actor, text, *binding, publish, priority)
+        request = SpeechRequest(envelope.actor, text, *binding, publish, priority, gesture)
         try:
             self._enqueue(request)
             return CommandResult(published, 'dispatched' if published else 'cancelled')

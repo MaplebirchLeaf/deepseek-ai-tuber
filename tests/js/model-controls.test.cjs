@@ -263,3 +263,14 @@ test('embedded automatic feedback obeys the parent off switch and does not repla
   h.window.parent.__stageReactionsEnabled=true;
   await h.poll({});h.frame();assert.deepEqual(h.expressions(),[]);
 });
+
+test('gift overlay gesture yields to operator takeover and resumes after reset',async()=>{
+  const h=await harness();
+  await h.command('live2d:expression:脸红');h.frame();
+  h.window.__songroomGesture={name:'bounce',at:Date.now(),automatic:true};
+  h.frame();assert.equal(h.window.__songroomGesture,null);
+  assert.deepEqual(h.expressions(),['脸红']);
+  await h.command('live2d:reset');h.frame();
+  h.window.__songroomGesture={name:'bounce',at:Date.now(),automatic:true};
+  h.frame();assert.equal(h.window.__songroomGesture.name,'bounce');
+});

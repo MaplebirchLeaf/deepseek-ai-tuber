@@ -6,7 +6,7 @@ from pathlib import Path
 import re
 import secrets
 import threading
-from .executor import CapabilityRejected, CommandEnvelope
+from .executor import CapabilityRejected, CommandEnvelope, gift_gesture
 
 MAX_FRAME = 2*1024*1024
 BASE = {'protocol', 'rpc_id', 'op'}
@@ -16,6 +16,7 @@ GAME_GENERATION = {'game_generation'}
 PARAMETERS = {
     'hello': set(), 'owner.register': {'boot_id', 'epoch'}, 'control': {'boot_id', 'epoch', 'action'},
     'provider.complete': ENVELOPE | {'body'}, 'speech.enqueue': ENVELOPE | {'text'},
+    'speech.gift': ENVELOPE | {'text', 'gesture'},
     'speech.priority': ENVELOPE | {'text'}, 'speech.synthesize': ENVELOPE | {'text'},
     'speech.cancel': ENVELOPE, 'speech.register_asset': ENVELOPE | {'file_path'},
     'speech.replay': ENVELOPE | {'asset_id', 'content'},
@@ -177,9 +178,10 @@ class Worker:
                     raise CapabilityRejected('invalid_broadcast_batch')
                 self.broadcast_task=asyncio.create_task(self.broadcast_query(rpc,data))
                 return
-            elif op in ('speech.enqueue', 'speech.priority'):
+            elif op in ('speech.enqueue', 'speech.priority', 'speech.gift'):
                 result = asdict(executor.enqueue_speech(self.envelope(data), data['text'],
-                    priority='high' if op == 'speech.priority' else 'normal'))
+                    priority='high' if op == 'speech.priority' else 'normal',
+                    gesture=gift_gesture(data['gesture']) if op == 'speech.gift' else None))
             elif op == 'speech.cancel':
                 result = asdict(executor.cancel_speech(self.envelope(data))); self.revoke_background()
             else:

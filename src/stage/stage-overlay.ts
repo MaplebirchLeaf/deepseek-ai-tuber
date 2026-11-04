@@ -42,13 +42,18 @@
     layer.appendChild(node);
     effects.set(node,window.setTimeout(()=>{effects.delete(node); node.remove();},ms));
   }
-  function gesture(name:string, actor:Actor):void {
-    try {const view=frame(actor)?.contentWindow; if (view) view.__songroomGesture={name,at:Date.now()};} catch { /* Renderer reload. */ }
+  function gesture(name:string, actor:Actor, automatic=false):void {
+    try {const view=frame(actor)?.contentWindow; if (view) view.__songroomGesture={name,at:Date.now(),...(automatic?{automatic:true}:{})};} catch { /* Renderer reload. */ }
   }
   function playEffect(effect:StageEffect):void {
     if (window.matchMedia?.('(prefers-reduced-motion: reduce)').matches) return;
     const actors:Actor[]=(effect.actor==='both' ? ['main','pet'] as Actor[] : [effect.actor]).filter(visible);
     if (!actors.length) return;
+    const gift=/^gift:gesture:(nod|look|tilt|bounce)$/.exec(effect.name);
+    if (gift) {
+      if (window.__stageReactionsEnabled===true) for (const actor of actors) gesture(gift[1],actor,true);
+      return;
+    }
     if (effect.name.startsWith('gesture:')) {for (const actor of actors) gesture(effect.name.slice(8),actor); return;}
     if (effect.name!=='clap') return;
     for (const actor of actors) gesture('bounce',actor);

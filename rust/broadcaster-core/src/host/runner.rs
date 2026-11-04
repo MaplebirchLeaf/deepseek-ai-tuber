@@ -392,11 +392,15 @@ impl App {
         }
         // The worker checks the epoch again at dispatch. Waiting for a media
         // receipt must not hold the owner lock needed by emergency controls.
+        let (operation, fields) = match turn.speech.gift_gesture {
+            Some(gesture) => ("speech.gift", json!({"text":text,"gesture":gesture})),
+            None => ("speech.enqueue", json!({"text":text})),
+        };
         if let Err(code) = self.capability(
-            "speech.enqueue",
+            operation,
             turn.speech.envelope.epoch,
             pending.actor,
-            json!({"text":text}),
+            fields,
             CAP_TIMEOUT,
         ) {
             self.pause_failure_epoch(code, turn.speech.envelope.epoch);

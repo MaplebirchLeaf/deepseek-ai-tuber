@@ -383,6 +383,8 @@
         const pose = enabled() ? performance.pose(role, actor, Date.now() / 1000, window.__songroomLipSync || 0) : {};
         if (window.__songroomGesture && Date.now() - window.__songroomGesture.at > 2500)
           window.__songroomGesture = null;
+        if (window.__songroomGesture?.automatic && (!enabled() || Date.now() < manualUntil || motion))
+          window.__songroomGesture = null;
         const manualGesture = window.__songroomGesture || gesture;
         if (enabled() && manualGesture) {
           const offset = performance.gesture(manualGesture.name, (Date.now() - manualGesture.at) / 1000);

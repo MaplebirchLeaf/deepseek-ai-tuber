@@ -73,6 +73,9 @@ def build_playback(message, voice_path):
     if 'song_title' in message:
         data_json['song_title'] = message['song_title']
 
+    if 'stage_gesture' in message:
+        data_json['stage_gesture'] = message['stage_gesture']
+
     if 'speaker' in message:
         if message['speaker'] not in ('main', 'pet'):
             raise ValueError('Unknown playback speaker')

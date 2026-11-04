@@ -5,7 +5,7 @@ The trusted builder(actor, text) selects the local configured voice and applies
 the existing broadcast policy. It must never be built from a caller-supplied
 provider dictionary. The executor adds its own actor and local epoch markers.
 """
-from .executor import CapabilityExecutor, CapabilityRejected
+from .executor import CapabilityExecutor, CapabilityRejected, gift_gesture
 
 
 def require_media_dispatch(receipt):
@@ -14,7 +14,7 @@ def require_media_dispatch(receipt):
         raise CapabilityRejected('media_rejected')
 
 
-def build_speech_message(builder, actor, text, markers, *, priority='normal'):
+def build_speech_message(builder, actor, text, markers, *, priority='normal', gesture=None):
     """Only the trusted owner selects one of the two established queue types."""
     if type(priority) is not str or priority not in ('normal', 'high'):
         raise CapabilityRejected('invalid_priority')
@@ -26,6 +26,8 @@ def build_speech_message(builder, actor, text, markers, *, priority='normal'):
     message = dict(built)
     message.update(type='reread_top_priority' if priority == 'high' else 'reread',
                    speaker=actor, content=text, **markers)
+    if gesture is not None:
+        message['stage_gesture'] = gift_gesture(gesture)
     return message
 
 
@@ -62,7 +64,7 @@ RuntimeControl with no handler. Existing production bindings are never replaced.
 
     def enqueue(request):
         message = build_speech_message(build_speech, request.actor, request.text, request.markers(),
-                                       priority=request.priority)
+                                       priority=request.priority, gesture=request.gesture)
         def submit():
             require_media_dispatch(audio.audio_synthesis(message))
             # Legacy None acknowledges only dispatch, never synthesis or playback.

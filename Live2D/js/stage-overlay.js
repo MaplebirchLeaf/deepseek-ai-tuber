@@ -68,11 +68,11 @@
         node.remove();
       }, ms));
     }
-    function gesture(name, actor) {
+    function gesture(name, actor, automatic = false) {
       try {
         const view = frame(actor)?.contentWindow;
         if (view)
-          view.__songroomGesture = { name, at: Date.now() };
+          view.__songroomGesture = { name, at: Date.now(), ...automatic ? { automatic: true } : {} };
       } catch {}
     }
     function playEffect(effect) {
@@ -81,6 +81,13 @@
       const actors = (effect.actor === "both" ? ["main", "pet"] : [effect.actor]).filter(visible);
       if (!actors.length)
         return;
+      const gift = /^gift:gesture:(nod|look|tilt|bounce)$/.exec(effect.name);
+      if (gift) {
+        if (window.__stageReactionsEnabled === true)
+          for (const actor of actors)
+            gesture(gift[1], actor, true);
+        return;
+      }
       if (effect.name.startsWith("gesture:")) {
         for (const actor of actors)
           gesture(effect.name.slice(8), actor);

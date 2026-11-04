@@ -26,7 +26,7 @@ interface Window {
   __songroomLipSync?:number;
   __songroomMouthApplied?:{actual?:number;requested?:number};
   __songroomLipStatus?:LipState & {ready?:boolean;sourcePid?:number;sessionCount?:number;raw?:number;source?:'shared'|'local'};
-  __songroomGesture?:{name:string;at:number}|null;
+  __songroomGesture?:{name:string;at:number;automatic?:boolean}|null;
   __stageCaption?:{state:'idle'|'typing'|'holding';id?:string;text?:string};
 }
 

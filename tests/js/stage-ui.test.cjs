@@ -114,3 +114,19 @@ test('settings completion from before pagehide cannot overwrite resumed settings
   release({cast:'pet',reactions:false});await flush();assert.equal(h.nodes.get('stage').dataset.cast,'main');
   await h.clock.advance(1500);assert.equal(count,3);h.event('pagehide');
 });
+
+test('gift gestures are typed automatic reactions for both actors and obey settings',()=>{
+  const h=harness({dom:true});h.scope.__stageReactionsEnabled=true;h.run('stage-overlay');
+  h.emit({},[],{name:'gift:gesture:tilt',seq:1,at:h.clock.now/1000,actor:'both'});
+  for(const name of ['main-frame','corner-pet']) {
+    const view=h.nodes.get(name)?.contentWindow;
+    assert.ok(view);assert.equal(view.__songroomGesture.name,'tilt');assert.equal(view.__songroomGesture.automatic,true);
+  }
+  const pet=h.nodes.get('corner-pet').contentWindow;
+  pet.__songroomGesture=null;
+  h.emit({},[],{name:'gift:gesture:unsupported',seq:2,at:h.clock.now/1000,actor:'both'});
+  assert.equal(pet.__songroomGesture,null);
+  h.scope.__stageReactionsEnabled=false;
+  h.emit({},[],{name:'gift:gesture:bounce',seq:3,at:h.clock.now/1000,actor:'both'});
+  assert.equal(pet.__songroomGesture,null);h.event('pagehide');
+});

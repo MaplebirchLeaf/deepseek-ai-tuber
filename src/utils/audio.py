@@ -293,6 +293,19 @@ class Audio:
                     success = False
             if not success:
                 logger.warning('broadcast_caption reason=publication_failed length={}', len(text))
+            elif text and message is not None and 'stage_gesture' in message:
+                # One gift utterance, one automatic gesture, only on publication.
+                gesture = message.pop('stage_gesture')
+                runtime = getattr(self, 'runtime_control', None)
+                if (gesture in ('nod', 'look', 'tilt', 'bounce')
+                        and (config.get('stage') or {}).get('reactions', True)
+                        and config.get('web_captions_printer', 'enable')
+                        and (runtime is None or runtime.accepts(message.get('runtime_epoch')))):
+                    try:
+                        self.common.notify_stage(config.get('web_captions_printer', 'api_ip_port'),
+                            '/effect', {'name': f'gift:gesture:{gesture}', 'actor': 'both'})
+                    except Exception:
+                        logger.debug('Gift gesture unavailable; speech continues.')
             return success
 
     def runtime_message_is_current(self, message, playback=False):
@@ -1044,7 +1057,7 @@ class Audio:
                 return
 
             # 是否语句切分
-            if self.config.get("play_audio", "text_split_enable"):
+            if self.config.get("play_audio", "text_split_enable") and 'stage_gesture' not in message:
                 sentences = self.common.split_sentences(message['content'])
                 for s in sentences:
                     message_copy = deepcopy(message)  # 创建 message 的副本
@@ -1522,6 +1535,9 @@ class Audio:
 
             if 'speaker' in message:
                 data_json['speaker'] = message['speaker']
+
+            if 'stage_gesture' in message:
+                data_json['stage_gesture'] = message['stage_gesture']
 
             # 区分消息类型是否是 回复xxx 并且 关闭了变声
             if message["type"] == "reply":
