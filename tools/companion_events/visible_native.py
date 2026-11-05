@@ -71,7 +71,10 @@ def file_hash(path, *, image=False):
         # read/hash checked here, never executed. Our own helpers forbid 022.
         if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or (not image and info.st_mode & 0o022):
             raise ReaderRejected('file_identity_rejected')
-        return hashlib.file_digest(stream, 'sha256').hexdigest()
+        digest = hashlib.sha256()
+        for chunk in iter(lambda: stream.read(128 * 1024), b''):
+            digest.update(chunk)
+        return digest.hexdigest()
 
 
 def process_identity(prefix, image, *, proc_root=Path('/proc')):

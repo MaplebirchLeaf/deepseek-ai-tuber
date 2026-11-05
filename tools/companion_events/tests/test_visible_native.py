@@ -10,6 +10,20 @@ import pytest
 from tools.companion_events import visible_native as native
 
 
+def test_hashing_keeps_python310_compatible_and_exact(monkeypatch, tmp_path):
+    import hashlib
+    from tools import show_local_evidence
+    payload = b'bounded source hash fixture' * 20000
+    path = tmp_path/'source.wav'
+    path.write_bytes(payload)
+    path.chmod(0o600)
+    monkeypatch.delattr(hashlib, 'file_digest', raising=False)
+    expected = hashlib.sha256(payload).hexdigest()
+    assert native.file_hash(path) == expected
+    monkeypatch.setattr(show_local_evidence.subprocess, 'check_output', lambda *_a, **_kw: '{}')
+    assert show_local_evidence.media(path)['sha256'] == expected
+
+
 def encoded(*extra, truncated=0):
     frames = [{'identity': {'hwnd': '0x100ac', 'windows_pid': 32}},
               {'panel': 'comments', 'bounds_valid': True, 'bounds': [1, 2, 300, 400]},

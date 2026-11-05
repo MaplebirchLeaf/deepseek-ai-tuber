@@ -32,9 +32,11 @@ Rust新增有限的经历原话提炼与最多两条近期经历召回，保留�
 波动内，已撤回该C优化且生产清单未改。**Live高负载4–8秒瓶颈尚未解决**。
 
 全量本地回归：1528项Python单元、382项Rust核心、32项Rust舞台、5项只读游戏进程、
-125项界面JS、24项入口JS、189项入口Python通过，另有Go race/vet、Clippy、TS及构建
+125项界面JS、24项入口JS、190项入口Python通过，另有Go race/vet、Clippy、TS及构建
 检查通过。1个可选protobuf测试因未安装platform依赖跳过。修正CI工具测试为pytest，
 避免原unittest命令漏跑fixture测试并导入失败；未安装额外依赖。
+文件校验改为有界分块SHA-256，保持项目承诺的Python3.10兼容；真实文件与证据工具的
+哈希一致性已在缺少新版本便捷API的回归环境中验证，未放宽原文件身份检查。
 
 证据：本机`~/.local/state/deepseek-ai-tuber/enhancement-20261105-235119/`与
 `ingress-read-perf-20261105/`。运行数据、备份、录音、模型与凭据不进入Git。

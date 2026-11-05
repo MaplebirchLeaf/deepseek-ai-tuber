@@ -12,7 +12,10 @@ def media(path):
     value = json.loads(subprocess.check_output(['ffprobe', '-v', 'error', '-show_entries',
         'format=duration:stream=codec_type,width,height,sample_rate,channels', '-of', 'json', str(path)], text=True))
     with path.open('rb') as source:
-        digest = hashlib.file_digest(source, 'sha256').hexdigest()
+        hasher = hashlib.sha256()
+        for chunk in iter(lambda: source.read(128 * 1024), b''):
+            hasher.update(chunk)
+        digest = hasher.hexdigest()
     return {'path': str(path), 'bytes': path.stat().st_size, 'sha256': digest, **value}
 
 
