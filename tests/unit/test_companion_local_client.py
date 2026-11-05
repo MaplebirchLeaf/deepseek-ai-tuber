@@ -1,10 +1,130 @@
 """Offline validation only: never starts Wine or calls the companion."""
 from copy import deepcopy
+import io
 import json
+from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
 from tools.companion_local import client
+
+
+def fake_main(proc_root, pid=10, *, prefix='/fixture/prefix', image=None,
+              display=':7', wayland='wayland-fixture', start=100):
+    process = proc_root / str(pid)
+    process.mkdir()
+    image = image or '/fixture/webcast_mate/13.2.4.542841385/直播伴侣.exe'
+    (process / 'cmdline').write_bytes(('z:' + image + '\0--disable-gpu\0').encode())
+    environment = {'WINEPREFIX': prefix, 'DISPLAY': display,
+                   'XAUTHORITY': '/fixture/auth.current-boot',
+                   'WAYLAND_DISPLAY': wayland, 'XDG_RUNTIME_DIR': '/run/user/1000',
+                   'OPENAI_API_KEY': 'PROCESS_SECRET_CANARY'}
+    (process / 'environ').write_bytes(b'\0'.join(
+        key.encode() + b'=' + value.encode() for key, value in environment.items()))
+    (process / 'stat').write_text(f'{pid} (fixture) ' + ' '.join(['S'] + ['0'] * 18 + [str(start)]))
+    return process
+
+
+def test_sdk_uses_current_main_display_and_does_not_inherit_secrets(tmp_path, monkeypatch):
+    transport = tmp_path / 'pipe_client.exe'
+    transport.write_text('not executed')
+    runtime = tmp_path / 'runtime.json'
+    runtime.write_text(json.dumps({'WINEPREFIX': '/fixture/prefix',
+        'WINELOADER': str(transport), 'WINESERVER': str(transport),
+        'DISPLAY': '', 'XAUTHORITY': '/stale/auth', 'WAYLAND_DISPLAY': 'stale-wayland',
+        'PULSE_SINK': 'dafeiyu_stream'}))
+    current = {'DISPLAY': ':7', 'XAUTHORITY': '/fixture/auth.current-boot',
+               'WAYLAND_DISPLAY': 'wayland-fixture', 'XDG_RUNTIME_DIR': '/run/user/1000'}
+    monkeypatch.setattr(client, 'app_running', lambda _: True)
+    monkeypatch.setattr(client, 'display_environment', lambda _: current, raising=False)
+    monkeypatch.setenv('OPENAI_API_KEY', 'ENV_SECRET_CANARY')
+    monkeypatch.setenv('HTTPS_PROXY', 'PROXY_SECRET_CANARY')
+    monkeypatch.setenv('LD_PRELOAD', 'PRELOAD_CANARY')
+    monkeypatch.setattr('sys.argv', ['client.py', '--transport', str(transport), '--runtime-env', str(runtime)])
+    monkeypatch.setattr('sys.stdin', SimpleNamespace(buffer=io.BytesIO(b'{"method":"getVideoFormats","args":[]}')))
+    seen = []
+    def transport_call(*_, **kwargs):
+        seen.append(kwargs['env'])
+        request = json.loads(kwargs['input'])
+        return SimpleNamespace(returncode=0, stdout=json.dumps({
+            'type': 'invoke-res', 'channel': request['channel'],
+            'callId': request['callId'], 'data': []}).encode())
+    monkeypatch.setattr(client.subprocess, 'run', transport_call)
+    assert client.main() == 0
+    assert {key: seen[0].get(key) for key in current} == current
+    assert seen[0]['PULSE_SINK'] == 'dafeiyu_stream'
+    assert all(secret not in repr(seen[0]) for secret in
+               ('ENV_SECRET_CANARY', 'PROXY_SECRET_CANARY', 'PRELOAD_CANARY'))
+
+
+def test_display_environment_uses_one_exact_owned_main_only(tmp_path):
+    fake_main(tmp_path)
+    unrelated = tmp_path / '11'
+    unrelated.mkdir()
+    (unrelated / 'cmdline').write_bytes(b'')  # Unrelated zombies have no command line.
+    (unrelated / 'stat').write_text('unrelated zombie; not a candidate')
+    value = client.display_environment('/fixture/prefix', proc_root=tmp_path)
+    assert value == {'DISPLAY': ':7', 'XAUTHORITY': '/fixture/auth.current-boot',
+                     'WAYLAND_DISPLAY': 'wayland-fixture', 'XDG_RUNTIME_DIR': '/run/user/1000'}
+    assert 'PROCESS_SECRET_CANARY' not in repr(value)
+
+
+def test_sdk_rejects_missing_display_before_starting_wine(tmp_path, monkeypatch):
+    transport = tmp_path / 'pipe_client.exe'
+    transport.write_text('not executed')
+    runtime = tmp_path / 'runtime.json'
+    runtime.write_text(json.dumps({'WINEPREFIX': '/fixture/prefix',
+        'WINELOADER': str(transport), 'WINESERVER': str(transport)}))
+    monkeypatch.setattr(client, 'app_running', lambda _: True)
+    def unavailable(_):
+        raise ValueError('no unique current display')
+    monkeypatch.setattr(client, 'display_environment', unavailable)
+    monkeypatch.setattr('sys.argv', ['client.py', '--transport', str(transport), '--runtime-env', str(runtime)])
+    monkeypatch.setattr('sys.stdin', SimpleNamespace(buffer=io.BytesIO(b'{"method":"getVideoFormats","args":[]}')))
+    def forbidden(*_, **__):
+        raise AssertionError('Wine must not start')
+    monkeypatch.setattr(client.subprocess, 'run', forbidden)
+    with pytest.raises(ValueError, match='no unique current display'):
+        client.main()
+
+
+@pytest.mark.parametrize('case', ['zero', 'multiple', 'wrong_prefix', 'wrong_image',
+                                  'child_process', 'bad_display', 'bad_auth', 'no_display'])
+def test_display_environment_rejects_missing_ambiguous_or_invalid_main(tmp_path, case):
+    if case != 'zero':
+        process = fake_main(tmp_path, prefix='/other' if case == 'wrong_prefix' else '/fixture/prefix',
+                            image='/fixture/webcast_mate/13.2.4/other.exe' if case == 'wrong_image' else None,
+                            display='remote.example:0' if case == 'bad_display' else ':7')
+        if case == 'multiple':
+            fake_main(tmp_path, pid=11)
+        elif case == 'child_process':
+            with (process / 'cmdline').open('ab') as stream:
+                stream.write(b'--type=renderer\0')
+        elif case in ('bad_auth', 'no_display'):
+            path = process / 'environ'
+            raw = path.read_bytes()
+            raw = raw.replace(b'/fixture/auth.current-boot', b'bad\nauth') if case == 'bad_auth' else raw.replace(b'DISPLAY=:7', b'DISPLAY=').replace(b'WAYLAND_DISPLAY=wayland-fixture', b'WAYLAND_DISPLAY=')
+            path.write_bytes(raw)
+    with pytest.raises(ValueError):
+        client.display_environment('/fixture/prefix', proc_root=tmp_path)
+
+
+def test_display_environment_rejects_wrong_uid_and_pid_reuse(tmp_path, monkeypatch):
+    process = fake_main(tmp_path)
+    with monkeypatch.context() as patcher:
+        patcher.setattr(client.os, 'getuid', lambda: process.stat().st_uid + 1)
+        with pytest.raises(ValueError):
+            client.display_environment('/fixture/prefix', proc_root=tmp_path)
+    original = Path.read_text
+    def reused(path, *args, **kwargs):
+        text = original(path, *args, **kwargs)
+        if path == process / 'stat' and text.endswith('100'):
+            path.write_text(text[:-3] + '101')
+        return text
+    monkeypatch.setattr(Path, 'read_text', reused)
+    with pytest.raises(ValueError):
+        client.display_environment('/fixture/prefix', proc_root=tmp_path)
 
 
 def reload_request():

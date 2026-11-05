@@ -1,8 +1,10 @@
 //! Durable interaction facts in the existing database, separate from disposable logs.
 //! Real ingress is accepted only from the owned worker; attachment is not live proof.
+mod gift;
 mod ingress;
 use crate::guard::Policy;
 use crate::memory::MemoryStore;
+pub use gift::GiftTiers;
 pub use ingress::{AcceptedInteraction, FeedBatch, FeedConnection};
 use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior, params};
 use serde_json::{Value, json};
@@ -39,6 +41,33 @@ const COMBOS: &str = "CREATE TABLE broadcast_combo_totals (
     combo_key TEXT NOT NULL COLLATE BINARY,
     quantity INTEGER NOT NULL CHECK(quantity BETWEEN 1 AND 10000),
     PRIMARY KEY(source,combo_key))";
+
+const GIFT_VALUES: &str = "CREATE TABLE broadcast_gift_values (
+    event_row INTEGER PRIMARY KEY REFERENCES broadcast_events(id),
+    unit_price INTEGER NOT NULL CHECK(unit_price BETWEEN 1 AND 1000000000))";
+
+// Only the owned ingress writes this exact source identity. Filter before LIMIT
+// so console/QQ/history rows cannot occupy the public audience feed's slots.
+const PUBLIC_SOURCE: &str = "e.simulated=0 AND length(e.source)=83 AND substr(e.source,1,19)='official_companion:' AND substr(e.source,20) NOT GLOB '*[^0-9a-f]*'";
+
+fn provenance(source: &str, simulated: bool) -> (&'static str, &'static str) {
+    if !simulated
+        && source
+            .strip_prefix("official_companion:")
+            .is_some_and(|room| {
+                room.len() == 64
+                    && room
+                        .bytes()
+                        .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
+            })
+    {
+        ("official_companion", "public_live")
+    } else if simulated && source == "manual" {
+        ("manual", "local_simulation")
+    } else {
+        ("unknown", "unverified")
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BroadcastError(&'static str);
@@ -113,7 +142,7 @@ fn validate_base(connection: &Connection) -> Result<(), BroadcastError> {
         }
     }
     let triggers: u32 = connection.query_row(
-        "SELECT COUNT(*) FROM sqlite_schema WHERE type='trigger' AND tbl_name IN ('broadcast_events','broadcast_ingress_seen','broadcast_combo_totals')",
+        "SELECT COUNT(*) FROM sqlite_schema WHERE type='trigger' AND tbl_name IN ('broadcast_events','broadcast_ingress_seen','broadcast_combo_totals','broadcast_gift_values')",
         [],
         |row| row.get(0),
     )?;
@@ -127,6 +156,7 @@ fn validate(connection: &Connection) -> Result<(), BroadcastError> {
     for (name, sql) in [
         ("broadcast_ingress_seen", SEEN),
         ("broadcast_combo_totals", COMBOS),
+        ("broadcast_gift_values", GIFT_VALUES),
     ] {
         let actual: String = connection.query_row(
             "SELECT sql FROM sqlite_schema WHERE type='table' AND name=?1",
@@ -153,6 +183,7 @@ pub fn install_schema(path: &Path) -> Result<(), BroadcastError> {
     for (name, sql) in [
         ("broadcast_ingress_seen", SEEN),
         ("broadcast_combo_totals", COMBOS),
+        ("broadcast_gift_values", GIFT_VALUES),
     ] {
         let present: u32 = transaction.query_row(
             "SELECT COUNT(*) FROM sqlite_schema WHERE name=?1",
@@ -202,6 +233,50 @@ impl BroadcastStore {
         let connection = existing(path)?;
         validate(&connection)?;
         Ok(Self { connection })
+    }
+
+    /// Received public comments remain context even when their model reply failed.
+    /// Read a bounded tail of the existing ledger, never private/manual conversations.
+    pub fn recent_comments(
+        &self,
+        room: &str,
+        now: u64,
+        policy: &Policy,
+    ) -> Result<Vec<(String, String)>, BroadcastError> {
+        if room.len() != 64
+            || !room
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+            || !policy.ready()
+        {
+            return Err(BroadcastError("invalid_public_room"));
+        }
+        let now = i64::try_from(now).map_err(|_| BroadcastError("invalid_broadcast_clock"))?;
+        let mut query = self.connection.prepare("SELECT username,text FROM broadcast_events WHERE id>(SELECT COALESCE(MAX(id),0)-256 FROM broadcast_events) AND source COLLATE BINARY=?1 AND simulated=0 AND kind='comment' AND occurred_at>?2 AND occurred_at<=?3 ORDER BY id DESC LIMIT 32")?;
+        let rows = query.query_map(
+            params![
+                format!("official_companion:{room}"),
+                now.saturating_sub(600),
+                now
+            ],
+            |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+        )?;
+        let mut selected = Vec::new();
+        for row in rows {
+            let (name, text) = row?;
+            if bounded(&name, 24, false, false)
+                && bounded(&text, 160, false, true)
+                && policy.check(&name).allowed
+                && policy.check(&text).allowed
+            {
+                selected.push((name, text));
+                if selected.len() == 4 {
+                    break;
+                }
+            }
+        }
+        selected.reverse();
+        Ok(selected)
     }
 
     /// `seconds` comes from the trusted host clock, never an incoming JSON timestamp.
@@ -295,6 +370,14 @@ impl BroadcastStore {
             };
             let written=transaction.execute("INSERT INTO broadcast_events(source,event_id,kind,occurred_at,day_key,username,text,quantity,points,simulated) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,0) ON CONFLICT(source,event_id) DO NOTHING",
                 params![source,event.id,event.kind.label(),event.received_at as i64,day,username,text,quantity,points])?;
+            if written == 1
+                && let Some(price) = event.gift_unit_price
+            {
+                transaction.execute(
+                    "INSERT INTO broadcast_gift_values(event_row,unit_price) VALUES(?1,?2)",
+                    params![transaction.last_insert_rowid(), price as i64],
+                )?;
+            }
             if written == 1 && safe_name && safe_text {
                 let session = match &event.viewer {
                     Some(viewer) => format!("companion:{room}:{viewer}"),
@@ -314,19 +397,42 @@ impl BroadcastStore {
     }
 
     pub fn status(&self, seconds: u64) -> Result<Value, BroadcastError> {
+        self.status_with_tiers(seconds, GiftTiers::default(), false)
+    }
+    fn status_with_tiers(
+        &self,
+        seconds: u64,
+        tiers: GiftTiers,
+        public_only: bool,
+    ) -> Result<Value, BroadcastError> {
         let transaction = self.connection.unchecked_transaction()?;
         validate(&transaction)?;
         let day = date(&transaction, seconds)?;
+        let visibility = if public_only { PUBLIC_SOURCE } else { "1" };
         let totals = |simulated: bool| -> Result<Value, BroadcastError> {
-            let (points, entries): (i64,i64) = transaction.query_row("SELECT COALESCE(SUM(CASE WHEN kind='gift' THEN points ELSE 0 END),0),COALESCE(SUM(CASE WHEN kind='entrance' THEN 1 ELSE 0 END),0)
-                FROM broadcast_events WHERE day_key=?1 AND simulated=?2",params![day,simulated],|row|Ok((row.get(0)?,row.get(1)?)))?;
-            Ok(json!({"fish_food":points,"entries":entries}))
+            // Legacy points are quantity facts, not verified diamond value. Never rewrite them.
+            let (value, entries, unpriced): (i64,i64,i64) = transaction.query_row(&format!("SELECT
+                COALESCE(SUM(CASE WHEN e.kind='gift' AND v.unit_price IS NOT NULL THEN v.unit_price*e.quantity ELSE 0 END),0),
+                COALESCE(SUM(CASE WHEN e.kind='entrance' THEN 1 ELSE 0 END),0),
+                COALESCE(SUM(CASE WHEN e.kind='gift' AND v.unit_price IS NULL THEN e.quantity ELSE 0 END),0)
+                FROM broadcast_events e LEFT JOIN broadcast_gift_values v ON v.event_row=e.id
+                WHERE e.day_key=?1 AND e.simulated=?2 AND ({visibility})"),params![day,simulated],|row|Ok((row.get(0)?,row.get(1)?,row.get(2)?)))?;
+            Ok(json!({"fish_food":value,"entries":entries,"unpriced_gifts":unpriced}))
         };
-        let mut query = transaction.prepare("SELECT kind,substr(username,1,24),substr(text,1,160),simulated FROM broadcast_events WHERE day_key=?1 ORDER BY id DESC LIMIT 5")?;
-        let recent = query.query_map([&day], |row| Ok(json!({"kind":row.get::<_,String>(0)?,"username":row.get::<_,String>(1)?,"text":row.get::<_,String>(2)?,"simulated":row.get::<_,bool>(3)?,"status":"received"})))?.collect::<Result<Vec<_>,_>>()?;
-        let result = json!({"date":day,"timezone":"Asia/Shanghai","connection":"disconnected",
-            "today":totals(false)?,"simulation":totals(true)?,"recent":recent,
-            "rules":[{"kind":"gift","label":"礼物互动","description":"每份礼物记1鱼干；鱼干是互动积分，非金额。","enabled":true},
+        let mut query = transaction.prepare(&format!("SELECT e.kind,substr(e.username,1,24),substr(e.text,1,160),e.simulated,e.quantity,v.unit_price,e.source,e.id,e.occurred_at FROM broadcast_events e LEFT JOIN broadcast_gift_values v ON v.event_row=e.id WHERE e.day_key=?1 AND ({visibility}) ORDER BY e.id DESC LIMIT 5"))?;
+        let recent = query.query_map([&day], |row| {
+            let kind:String=row.get(0)?;
+            let simulated:bool=row.get(3)?;
+            let raw_source:String=row.get(6)?;
+            let (source,channel)=provenance(&raw_source,simulated);
+            // Local numeric receipt identity; never a platform viewer/event ID.
+            let mut item=json!({"id":row.get::<_,i64>(7)?,"at":row.get::<_,i64>(8)?,"kind":kind,"username":row.get::<_,String>(1)?,"text":row.get::<_,String>(2)?,"simulated":simulated,"status":"received","source":source,"channel":channel});
+            if kind=="gift" { item["gift"]=tiers.receipt(row.get::<_,Option<u32>>(5)?.map(u64::from),row.get(4)?); }
+            Ok(item)
+        })?.collect::<Result<Vec<_>,_>>()?;
+        let result = json!({"date":day,"timezone":"Asia/Shanghai","connection":"disconnected","fish_food_basis":"platform_diamond",
+            "today":totals(false)?,"simulation":totals(true)?,"recent":recent,"gift_tiers":tiers.definitions(),
+            "rules":[{"kind":"gift","label":"礼物互动","description":"按平台实际价值计鱼干：1钻=1鱼干；未标价礼物待确认。","enabled":true},
                 {"kind":"entrance","label":"进场欢迎","description":"按去重后的进场事件统计人次，不代表在线人数。","enabled":true},
                 {"kind":"comment","label":"聊天互动","description":"收到留言后按运行状态安排回复；已收到不代表动作已完成。","enabled":true}]});
         drop(query);
@@ -336,10 +442,18 @@ impl BroadcastStore {
 
     /// Re-check historical receipts against the current policy as well as guarding writes.
     pub fn public_status(&self, seconds: u64, policy: &Policy) -> Result<Value, BroadcastError> {
+        self.public_status_with_tiers(seconds, policy, GiftTiers::default())
+    }
+    pub fn public_status_with_tiers(
+        &self,
+        seconds: u64,
+        policy: &Policy,
+        tiers: GiftTiers,
+    ) -> Result<Value, BroadcastError> {
         if !policy.ready() {
             return Err(BroadcastError("broadcast_policy_unavailable"));
         }
-        let mut status = self.status(seconds)?;
+        let mut status = self.status_with_tiers(seconds, tiers, true)?;
         if let Some(items) = status["recent"].as_array_mut() {
             for item in items {
                 for field in ["username", "text"] {

@@ -4,7 +4,9 @@ import http.client
 import os
 from pathlib import Path
 import re
+import socket
 import tempfile
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -24,6 +26,51 @@ HEADERS = {'User-Agent': 'Mozilla/5.0', 'Referer': 'https://music.163.com'}
 
 class NeteaseError(RuntimeError):
     """可直接显示的错误；不包含 Cookie、签名地址或上游响应原文。"""
+
+
+class NeteaseTrackUnavailable(NeteaseError):
+    """One track lacks a full playable stream; other recommendations may work."""
+
+
+class RecommendationDownload:
+    """Cancel only the response owned by one recommendation, without waiting.
+
+    urllib's HTTPResponse wraps its connection in fp.raw._sock. Check that
+    shape before using it; never close unrelated sockets or hold the song lock
+    while waiting on BufferedReader.close(). The reader closes its response.
+    DNS/connect before open() returns remains subject to the original timeout.
+    """
+    def __init__(self):
+        self._stopped = threading.Event()
+        self._lock = threading.Lock()
+        self._response = self._socket = None
+
+    def check(self):
+        if self._stopped.is_set():
+            raise NeteaseError('推荐曲下载已取消。')
+
+    def cancel(self):
+        self._stopped.set()
+        with self._lock:
+            owned = self._socket
+        if owned is not None:
+            try: owned.shutdown(socket.SHUT_RDWR)
+            except OSError: pass
+
+    def bind(self, response):
+        owned = getattr(getattr(getattr(response, 'fp', None), 'raw', None), '_sock', None)
+        if not isinstance(owned, socket.socket):
+            raise NeteaseError('本机推荐下载连接暂不支持安全取消。')
+        with self._lock:
+            self._response, self._socket = response, owned
+        if self._stopped.is_set():
+            self.cancel()
+            self.check()
+
+    def release(self, response):
+        with self._lock:
+            if self._response is response:
+                self._response = self._socket = None
 
 
 def sanitize_filename(name: str) -> str:
@@ -102,19 +149,34 @@ class _NeteaseRedirect(urllib.request.HTTPRedirectHandler):
         return super().redirect_request(request, fp, code, msg, headers, newurl)
 
 
-def _http_get(url: str, headers: dict, timeout: int = 15) -> tuple[bytes, str]:
+def _http_get(url: str, headers: dict, timeout: int = 15, *, cancel=None) -> tuple[bytes, str]:
     has_cookie = any(key.lower() == 'cookie' for key in headers)
     _safe_url(url, authenticated=has_cookie)
     request = urllib.request.Request(url, headers=headers)
     try:
+        if cancel is not None: cancel.check()
         with urllib.request.build_opener(_NeteaseRedirect()).open(request, timeout=timeout) as response:
-            length = response.headers.get('Content-Length')
-            if length and int(length) > MAX_RESPONSE_BYTES:
-                raise NeteaseError('歌曲超过本地测试的大小上限。')
-            content = response.read(MAX_RESPONSE_BYTES + 1)
-            if len(content) > MAX_RESPONSE_BYTES:
-                raise NeteaseError('歌曲超过本地测试的大小上限。')
-            return content, (response.headers.get('Content-Type') or '').lower()
+            try:
+                if cancel is not None: cancel.bind(response)
+                length = response.headers.get('Content-Length')
+                if length and int(length) > MAX_RESPONSE_BYTES:
+                    raise NeteaseError('歌曲超过本地测试的大小上限。')
+                if cancel is None:
+                    content = response.read(MAX_RESPONSE_BYTES + 1)
+                else:
+                    content = bytearray()
+                    while len(content) <= MAX_RESPONSE_BYTES:
+                        cancel.check()
+                        chunk = response.read1(min(65536, MAX_RESPONSE_BYTES + 1 - len(content)))
+                        cancel.check()
+                        if not chunk: break
+                        content.extend(chunk)
+                    content = bytes(content)
+                if len(content) > MAX_RESPONSE_BYTES:
+                    raise NeteaseError('歌曲超过本地测试的大小上限。')
+                return content, (response.headers.get('Content-Type') or '').lower()
+            finally:
+                if cancel is not None: cancel.release(response)
     except urllib.error.HTTPError as error:
         if error.code in (401, 403):
             raise NeteaseError('网易云拒绝访问，请重新登录或在官方客户端确认歌曲权限。') from None
@@ -122,6 +184,7 @@ def _http_get(url: str, headers: dict, timeout: int = 15) -> tuple[bytes, str]:
             raise NeteaseError('网易云请求受限，请稍后再试。') from None
         raise NeteaseError('网易云服务暂不可用，请稍后再试。') from None
     except (OSError, ValueError, http.client.HTTPException):
+        if cancel is not None: cancel.check()
         raise NeteaseError('网易云网络请求失败，请检查连接后再试。') from None
 
 
@@ -162,22 +225,25 @@ def _json_body(body):
         raise NeteaseError('网易云响应格式无效，请稍后再试。') from None
 
 
-def _account_url(song_id, headers):
+def _account_url(song_id, headers, *, cancel=None):
     token = _read_music_u()
     if not token:
         raise NeteaseError('请先在本机保存网易云 MUSIC_U 登录凭据。')
     song_id = _song_id(song_id)
     auth_headers = {**headers, 'Cookie': f'MUSIC_U={token}; os=pc; appver=2.9.7'}
-    body, _ = _http_get(f'https://music.163.com/api/song/enhance/player/url?ids=[{song_id}]&br=320000', auth_headers, 15)
+    body, _ = _http_get(f'https://music.163.com/api/song/enhance/player/url?ids=[{song_id}]&br=320000', auth_headers, 15,
+                       **({'cancel': cancel} if cancel is not None else {}))
     data = _json_body(body)
     items = data.get('data') or []
     item = items[0] if isinstance(items, list) and items and isinstance(items[0], dict) else {}
-    if data.get('code', 200) != 200 or item.get('code', 200) != 200:
+    if data.get('code', 200) != 200:
         raise NeteaseError('账号没有该歌曲的完整播放权限，请在网易云确认登录和会员范围。')
+    if item.get('code', 200) != 200:
+        raise NeteaseTrackUnavailable('该歌曲暂时无法完整播放，请换一首歌曲。')
     if item.get('freeTrialInfo'):
-        raise NeteaseError('账号当前只能试听该歌曲，未加入播放队列。')
+        raise NeteaseTrackUnavailable('账号当前只能试听该歌曲，未加入播放队列。')
     if not item.get('url') or item.get('id', song_id) != song_id:
-        raise NeteaseError('账号没有该歌曲的完整播放权限，请在网易云确认登录和会员范围。')
+        raise NeteaseTrackUnavailable('账号没有该歌曲的完整播放权限，请在网易云确认登录和会员范围。')
     # 官方旧接口有时返回 HTTP CDN，仍只用同一地址的 HTTPS 传输。
     url = str(item['url'])
     if url.startswith('http://'):
@@ -185,9 +251,10 @@ def _account_url(song_id, headers):
     return _safe_url(url)
 
 
-def _download_audio(url, headers, timeout):
+def _download_audio(url, headers, timeout, *, cancel=None):
     # 播放 CDN 的签名地址不需要也不能携带账号 Cookie。
-    content, content_type = _http_get(url, {'User-Agent': headers.get('User-Agent', HEADERS['User-Agent'])}, timeout)
+    content, content_type = _http_get(url, {'User-Agent': headers.get('User-Agent', HEADERS['User-Agent'])}, timeout,
+                                    **({'cancel': cancel} if cancel is not None else {}))
     if not _audio_ok(content, content_type):
         raise NeteaseError('网易云未返回完整音频，未加入播放队列。')
     return content
@@ -262,15 +329,22 @@ def _song_ids(song: dict, fallback: str = '未命名'):
     return song_id, name, artist, f'{name} - {artist}'
 
 
-def _download_candidate(song, save_dir):
+def _download_candidate(song, save_dir, *, cancel=None):
+    if cancel is not None: cancel.check()
     song_id, name, _, title = _song_ids(song)
     path = Path(save_dir).resolve() / f'{song_id}_{name}.mp3'
-    account_url = _account_url(song_id, HEADERS) if _read_music_u() else None
+    account_url = _account_url(song_id, HEADERS, **({'cancel': cancel} if cancel is not None else {})) if _read_music_u() else None
     # 有账号时仍先检查完整播放权限，缓存命中不冒充会员验证。
     if is_valid_audio_file(str(path)):
+        if cancel is not None: cancel.check()
         return str(path), title
-    content = (_download_audio(account_url, HEADERS, 30) if account_url else
-               _fetch_audio_bytes(song_id, HEADERS, 30))
+    if cancel is None:
+        content = (_download_audio(account_url, HEADERS, 30) if account_url else
+                   _fetch_audio_bytes(song_id, HEADERS, 30))
+    else:
+        content = _download_audio(account_url or f'https://music.163.com/song/media/outer/url?id={song_id}.mp3',
+                                  HEADERS, 30, cancel=cancel)
+        cancel.check()
     if content is None:
         raise NeteaseError('该歌曲没有可用的完整播放流。')
     path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -278,6 +352,7 @@ def _download_candidate(song, save_dir):
     try:
         with os.fdopen(fd, 'wb') as output:
             output.write(content)
+        if cancel is not None: cancel.check()
         os.replace(temporary, path)
     finally:
         Path(temporary).unlink(missing_ok=True)

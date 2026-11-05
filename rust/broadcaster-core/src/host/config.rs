@@ -2,6 +2,7 @@
 //!
 //! Provider endpoints, keys, voice credentials and cookies are deliberately not
 //! retained here. Only the owned capability worker reads those configuration fields.
+use crate::broadcast::GiftTiers;
 use crate::conversation::{CharacterSettings, CoreConfig, MusicTool};
 use crate::guard::Policy;
 use crate::runtime::RuntimeConfig;
@@ -78,6 +79,7 @@ pub struct HostConfig {
     pub mock_provider: bool,
     pub no_audio: bool,
     pub companion_events_enabled: bool,
+    pub gift_tiers: GiftTiers,
 }
 
 fn section<'a>(value: &'a Value, key: &str) -> Result<&'a Value, ConfigError> {
@@ -480,6 +482,10 @@ impl HostConfig {
         let stage_port = stage_port(&value)?;
         let companion_events_enabled =
             flag(section(&value, "companion_events")?, "enabled", false)?;
+        let gift_tiers = GiftTiers::from_config(
+            section(&value, "broadcast_interactions")?.get("gift_tier_thresholds"),
+        )
+        .ok_or(ConfigError::InvalidField)?;
         if stage_port == port || stage_port == callback_port {
             return Err(ConfigError::InvalidField);
         }
@@ -510,6 +516,7 @@ impl HostConfig {
             mock_provider,
             no_audio,
             companion_events_enabled,
+            gift_tiers,
         })
     }
 }

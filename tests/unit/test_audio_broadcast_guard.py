@@ -138,6 +138,18 @@ def test_missing_caption_file_does_not_prevent_stage_clear(audio):
     assert audio.published == [('/send_message', '')]
 
 
+def test_caption_carries_only_the_actual_playback_identity_and_clear_has_no_identity(audio):
+    published = []
+    audio.common.notify_stage = lambda api, path, value: published.append(value)
+    audio.runtime_control.control('resume')
+    message = {'speaker': 'pet', 'runtime_playback_epoch': audio.runtime_control.playback_epoch,
+               'playback_id': 'f'*32}  # Message data cannot choose a playback identity.
+    assert audio._publish_caption('欢迎坐坐。', message, playback_id='a'*32)
+    assert published[-1] == {'content': '欢迎坐坐。', 'speaker': 'pet', 'playback_id': 'a'*32}
+    assert audio._publish_caption('', message)
+    assert published[-1] == {'content': '', 'speaker': 'pet'}
+
+
 def test_old_song_lyrics_cannot_reappear_after_emergency_and_resume(audio, monkeypatch):
     entered, release = threading.Event(), threading.Event()
     def match(*_):

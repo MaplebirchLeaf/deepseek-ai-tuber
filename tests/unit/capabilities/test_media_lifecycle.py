@@ -16,6 +16,94 @@ from capabilities.live import MediaPorts
 ROOT = Path(__file__).resolve().parents[3]
 
 
+@pytest.fixture
+def queued_speech_executor(monkeypatch):
+    from capabilities.audio_adapter import create_audio_executor
+    from fakes import FakeConfig
+    from utils.audio import Audio
+    from utils.runtime_control import RuntimeControl
+    audio = Audio.__new__(Audio)
+    audio.capability_mode = True
+    audio.config = FakeConfig({'audio_synthesis_type': 'fish_audio',
+        'play_audio': {'enable': True, 'player': 'pygame'},
+        'filter': {'priority_mapping': {'reread': 3, 'reread_top_priority': 100, 'idle_time_task': 1},
+                   'message_queue_max_len': 1}})
+    audio.common = SimpleNamespace(split_sentences=lambda _: ['first', 'second', 'third'],
+                                   is_all_space_and_punct=lambda text: not text.strip())
+    audio._broadcast_message_allowed = lambda _: True
+    for name in ('mixer_normal', 'mixer_copywriting', 'mixer_song', 'bgm'):
+        monkeypatch.setattr(Audio, name, None)
+    monkeypatch.setattr(Audio, 'message_queue', [])
+    monkeypatch.setattr(Audio, 'voice_tmp_path_queue', [])
+    runtime = RuntimeControl({})
+    executor = create_audio_executor(runtime, audio, lambda actor, text: {
+        'content': text, 'username': actor, 'tts_type': 'fish_audio', 'data': {'streaming': True}})
+    executor.register_boot('queue-test'); executor.control('queue-test', 1, 'resume')
+    return audio, executor
+
+
+@pytest.mark.parametrize('actor,priority,kind', [
+    ('main', 'normal', 'reread'), ('pet', 'high', 'reread_top_priority'),
+    ('main', 'background', 'idle_time_task')])
+def test_original_audio_queue_rejection_reaches_executor(queued_speech_executor, actor, priority, kind):
+    from utils.audio import Audio
+    audio, executor = queued_speech_executor
+    Audio.message_queue.append({'type': kind, 'content': 'already waiting'})
+    with pytest.raises(CapabilityRejected, match='^media_failed$'):
+        executor.enqueue_speech(CommandEnvelope('queue-test', 1, 'cmd-1', actor),
+                                'new speech', priority=priority)
+    assert [item['content'] for item in Audio.message_queue] == ['already waiting']
+
+
+def test_split_speech_stops_after_first_rejection_without_repeating_admitted_part(queued_speech_executor):
+    audio, executor = queued_speech_executor
+    audio.config.config['play_audio']['text_split_enable'] = True
+    audio._speech_pcm_wanted = lambda _: False
+    seen = []
+    def queue(_kind, item):
+        seen.append(item['content'])
+        return {'code': 200 if len(seen) == 1 else 1}
+    audio.data_priority_insert = queue
+    with pytest.raises(CapabilityRejected, match='^media_failed$'):
+        executor.enqueue_speech(CommandEnvelope('queue-test', 1, 'cmd-1', 'pet'), 'split speech')
+    assert seen == ['first', 'second']
+    with pytest.raises(CapabilityRejected, match='^duplicate_command$'):
+        executor.enqueue_speech(CommandEnvelope('queue-test', 1, 'cmd-1', 'pet'), 'split speech')
+    assert seen == ['first', 'second']
+
+
+@pytest.mark.parametrize('split', [False, True])
+def test_original_audio_queue_success_is_dispatch_only(queued_speech_executor, split):
+    audio, executor = queued_speech_executor
+    audio.config.config['play_audio']['text_split_enable'] = split
+    audio._speech_pcm_wanted = lambda _: False
+    queued = []
+    audio.data_priority_insert = lambda _kind, item: queued.append(item['content']) or {'code': 200}
+    result = executor.enqueue_speech(CommandEnvelope('queue-test', 1, 'cmd-1', 'pet'), 'one utterance')
+    assert result.accepted and result.state == 'dispatched'
+    assert queued == (['first', 'second', 'third'] if split else ['one utterance'])
+
+
+def test_queue_exception_is_not_acknowledged_as_success(queued_speech_executor):
+    audio, executor = queued_speech_executor
+    def broken_queue(*_): raise RuntimeError('synthetic queue failure')
+    audio.data_priority_insert = broken_queue
+    with pytest.raises(CapabilityRejected, match='^media_failed$'):
+        executor.enqueue_speech(CommandEnvelope('queue-test', 1, 'cmd-1', 'pet'), 'new speech')
+
+
+def test_replay_original_audio_queue_full_is_rejected(queued_speech_executor, tmp_path):
+    from utils.audio import Audio
+    audio, executor = queued_speech_executor
+    Audio.message_queue.append({'type': 'reread', 'content': 'already waiting'})
+    ports = MediaPorts.__new__(MediaPorts)
+    ports.audio, ports.runtime = audio, audio.runtime_control
+    lease = executor.claim(CommandEnvelope('queue-test', 1, 'cmd-1', 'pet'))
+    with pytest.raises(CapabilityRejected, match='^media_rejected$'):
+        ports.replay(tmp_path/'out/test.wav', 'replay speech', 'pet', lease)
+    assert [item['content'] for item in Audio.message_queue] == ['already waiting']
+
+
 def test_replay_reports_negative_audio_receipt_instead_of_success(tmp_path):
     ports = MediaPorts(mock=True, root=tmp_path)
     ports.executor.register_boot('test-boot'); ports.executor.control('test-boot', 1, 'resume')
@@ -44,7 +132,7 @@ def test_capability_audio_starts_only_owned_daemon_media_workers_no_producers_or
     monkeypatch.setattr(module, 'Common', lambda: object())
     monkeypatch.setattr(module, 'MY_TTS', lambda _: object())
     monkeypatch.setattr(module, 'AUDIO_PLAYER', lambda _: object())
-    monkeypatch.setattr(module, 'PlaybackStream', lambda channel: streams.append(channel) or SimpleNamespace())
+    monkeypatch.setattr(module, 'PlaybackStream', lambda channel: streams.append(channel) or SimpleNamespace(set_gain=lambda value: None, set_volume=lambda value: None))
     monkeypatch.setattr(module, 'BGMPlayer', forbidden)
     monkeypatch.setattr(module.threading, 'Thread', Thread)
     monkeypatch.setattr(module.threading, 'Timer', forbidden)
@@ -146,7 +234,9 @@ def test_real_media_assembly_keeps_distinct_voice_builders_and_eof_preserves_gam
         def __init__(self, path, *, capability_mode):
             super().__init__(); constructed.append((path, capability_mode))
     class Songs:
-        def __init__(self, config, audio): pass
+        def __init__(self, config, audio): self.audio = audio
+        def start(self): assert self.audio.runtime_control.status()['mode'] == 'paused'
+        def close(self): pass
         def control(self, action): song_calls.append(action)
     class Game:
         def estop(self): game_calls.append('estop')

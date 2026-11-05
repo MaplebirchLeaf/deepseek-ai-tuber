@@ -72,6 +72,24 @@ def test_unregistered_and_paused_executor_cannot_enqueue(executor):
         other.enqueue_speech(envelope(), '本地测试')
 
 
+def test_paused_music_claim_has_atomic_owner_and_sound_generation_guards(executor):
+    owner, runtime, media = executor
+    lease = owner.claim(envelope(epoch=10_000), allow_paused=True)
+    assert lease.is_current()
+    with pytest.raises(CapabilityRejected, match='stale_generation'):
+        owner.claim(envelope('old', epoch=9_999), allow_paused=True)
+    with pytest.raises(CapabilityRejected, match='not_running'):
+        owner.claim(envelope('ordinary', epoch=10_000))
+    owner.control('boot-A', 10_001, 'estop')
+    assert not lease.is_current()
+    with pytest.raises(CapabilityRejected, match='not_running'):
+        owner.claim(envelope('stopped'), allow_paused=True)
+    owner.control('boot-A', 10_002, 'reset')
+    with pytest.raises(CapabilityRejected, match='not_running'):
+        owner.claim(envelope('muted', epoch=10_002), allow_paused=True)
+    assert not media.messages and runtime.status()['audio_muted']
+
+
 def test_epoch_mapping_uses_local_audio_generation_and_actor(executor):
     owner, runtime, media = executor
     owner.control('boot-A', 10_001, 'resume')

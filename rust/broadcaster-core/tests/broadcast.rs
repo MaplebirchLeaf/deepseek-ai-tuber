@@ -139,8 +139,12 @@ fn duplicate_source_id_is_immutable_and_survives_reopening() {
     drop(store);
     let store = BroadcastStore::open_existing(&f.path).unwrap();
     let status = store.status(0).unwrap();
-    assert_eq!(status["simulation"]["fish_food"], 3);
-    assert_eq!(status["today"], json!({"fish_food":0,"entries":0}));
+    assert_eq!(status["simulation"]["fish_food"], 0);
+    assert_eq!(status["simulation"]["unpriced_gifts"], 3);
+    assert_eq!(
+        status["today"],
+        json!({"fish_food":0,"entries":0,"unpriced_gifts":0})
+    );
     assert!(!status.to_string().contains("private fixture"));
     assert_eq!(store.status(90000).unwrap()["simulation"]["fish_food"], 0);
 }
@@ -158,10 +162,16 @@ fn shanghai_midnight_changes_both_totals_without_reclassifying_simulated_events(
         .unwrap();
     let first = store.status(57599).unwrap();
     assert_eq!(first["date"], "1970-01-01");
-    assert_eq!(first["simulation"], json!({"fish_food":2,"entries":0}));
+    assert_eq!(
+        first["simulation"],
+        json!({"fish_food":0,"entries":0,"unpriced_gifts":2})
+    );
     let second = store.status(57600).unwrap();
     assert_eq!(second["date"], "1970-01-02");
-    assert_eq!(second["simulation"], json!({"fish_food":0,"entries":1}));
+    assert_eq!(
+        second["simulation"],
+        json!({"fish_food":0,"entries":1,"unpriced_gifts":0})
+    );
     assert_eq!(second["timezone"], "Asia/Shanghai");
     assert_eq!(second["connection"], "disconnected");
     assert_eq!(second["recent"].as_array().unwrap().len(), 1);
@@ -179,8 +189,10 @@ fn future_trusted_source_and_manual_ids_aggregate_in_separate_buckets() {
     db.execute("INSERT INTO broadcast_events(source,event_id,kind,occurred_at,day_key,username,text,quantity,points,simulated) VALUES('fixture-platform','shared-id','gift',0,'1970-01-01','synthetic','synthetic',8,8,0)",[]).unwrap();
     assert!(db.execute("INSERT INTO broadcast_events(source,event_id,kind,occurred_at,day_key,username,text,quantity,points,simulated) VALUES('manual','forged','gift',0,'1970-01-01','synthetic','synthetic',8,8,0)",[]).is_err());
     let status = store.status(0).unwrap();
-    assert_eq!(status["today"]["fish_food"], 8);
-    assert_eq!(status["simulation"]["fish_food"], 3);
+    assert_eq!(status["today"]["fish_food"], 0);
+    assert_eq!(status["today"]["unpriced_gifts"], 8);
+    assert_eq!(status["simulation"]["fish_food"], 0);
+    assert_eq!(status["simulation"]["unpriced_gifts"], 3);
     assert_eq!(status["connection"], "disconnected");
 }
 
@@ -234,6 +246,9 @@ fn bounded_recent_receipts_do_not_fabricate_completed_actions_or_leak_ids() {
     let status = store.status(10).unwrap();
     let recent = status["recent"].as_array().unwrap();
     assert_eq!(recent.len(), 5);
+    assert_eq!(recent[0]["id"], 10);
+    assert_eq!(recent[0]["at"], 9);
+    assert_eq!(store.status(10).unwrap()["recent"][0]["id"], 10);
     assert!(
         recent
             .iter()
@@ -300,7 +315,8 @@ fn shared_event_id_is_exact_case_sensitive_and_sql_metacharacters_are_data() {
             .record_manual(event(id, InteractionKind::Gift, 1), 0)
             .unwrap();
     }
-    assert_eq!(store.status(0).unwrap()["simulation"]["fish_food"], 3);
+    assert_eq!(store.status(0).unwrap()["simulation"]["fish_food"], 0);
+    assert_eq!(store.status(0).unwrap()["simulation"]["unpriced_gifts"], 3);
     let db = Connection::open(&f.path).unwrap();
     assert_eq!(
         db.query_row(

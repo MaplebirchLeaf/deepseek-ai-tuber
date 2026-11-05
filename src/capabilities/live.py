@@ -1,10 +1,13 @@
 """Explicit media assembly. No import of the legacy brain, platforms or timers."""
 import asyncio
+from http.client import HTTPConnection, HTTPException
 import threading
+from time import monotonic_ns
 from copy import deepcopy
 from pathlib import Path
 from .audio_adapter import build_speech_message, create_audio_executor, require_media_dispatch
 from .executor import CapabilityRejected
+from utils.probably_stolen_backend import game_session_id
 
 
 class MockAudio:
@@ -34,6 +37,7 @@ class MediaPorts:
         self.root = Path(root or ROOT).resolve()
         self.mock, self.game_mode, self.game_epoch = mock, 'manual', 0
         self.game_generation = 0
+        self._thinking_order = 0
         self._game_slot = threading.Lock()
         self._synthesis_slot = threading.Lock()
         from .broadcast_adapter import BroadcastAdapter
@@ -61,11 +65,32 @@ class MediaPorts:
                 message['data'] = deepcopy(config.get(selected) or {})
                 if actor == 'pet' and selected == 'edge-tts':
                     message['data'].update({key: speech[key] for key in ('voice', 'rate', 'volume', 'proxy') if key in speech})
-                if actor == 'pet' and selected == 'fish_audio' and (speech.get('reference_id') or speech.get('voice')):
-                    message['data']['reference_id'] = speech.get('reference_id') or speech['voice']
+                if actor == 'pet' and selected == 'fish_audio':
+                    if speech.get('reference_id') or speech.get('voice'):
+                        message['data']['reference_id'] = speech.get('reference_id') or speech['voice']
+                    if 'speed' in speech:
+                        speed = speech['speed']
+                        if type(speed) not in (int, float) or not .5 <= speed <= 2:
+                            raise CapabilityRejected('invalid_speech_speed')
+                        message['data']['speed'] = float(speed)
                 return message
         self._build_speech = builder
         self.executor = create_audio_executor(self.runtime, self.audio, builder, command_mode='monotonic')
+        if self.songs is not None: self.songs.start()
+
+    def notify_thinking(self, on, actor):
+        """Best-effort owned presentation, never model content or a caller URL."""
+        if self.mock or type(on) is not bool or actor not in ('main', 'pet'): return False
+        self._thinking_order = max(self._thinking_order + 1, monotonic_ns())
+        connection = HTTPConnection('127.0.0.1', 5500, timeout=.2)
+        try:
+            # A kernel-monotonic sequence survives worker restarts in this boot.
+            connection.request('GET', f'/thinking?on={int(on)}&actor={actor}&order={self._thinking_order}')
+            return connection.getresponse().status == 200
+        except (OSError, HTTPException):
+            return False
+        finally:
+            connection.close()
 
     def speech_status(self):
         if self.mock:
@@ -114,7 +139,8 @@ class MediaPorts:
         if action == 'status':
             return self.songs.status()
         if action == 'play':
-            self.songs.request(data['query'], '主播')
+            if type(self.songs.request(data['query'], '主播')) is not dict:
+                raise CapabilityRejected('music_request_rejected')
             return {'status': 'queued'}
         if action in ('skip', 'stop'):
             previous = self.songs.status()
@@ -130,7 +156,14 @@ class MediaPorts:
     def game_status(self):
         if self.mock: return {'simulated': True, 'mode': self.game_mode, 'ready': False}
         state = self.game.request('status')
-        return {key: state[key] for key in ('running', 'ready', 'mode', 'degraded', 'width', 'height') if key in state}
+        return {**{key: state[key] for key in ('running', 'ready', 'mode', 'degraded', 'width', 'height') if key in state},
+                'session_id': game_session_id(state)}
+
+    def game_state(self):
+        """Read-only Rust sample; never load saved progress as live evidence."""
+        if self.mock:
+            return {'status': 'unavailable', 'source': 'live_process', 'reason': 'mock_game'}
+        return self.game.read_state()
 
     def check_game_generation(self, value, *, new=False):
         if type(value) is not int or not 0 < value < 2**64:
@@ -160,13 +193,26 @@ class MediaPorts:
         if self.game_mode != 'auto' or not lease.is_current(): raise CapabilityRejected('game_not_running')
         if self.mock: return {'simulated': True, 'operation': action, 'game_result': 'unverified'}
         epoch = self.game_epoch
+        before_hash, before_sequence = self.game.frame_sha256, self.game.frame_sequence
         result = self.game.execute('game_'+action, parameters,
             is_current=lambda: lease.is_current() and self.game_mode == 'auto' and self.game_epoch == epoch
                 and self.game_generation == generation)
         if (not lease.is_current() or self.game_epoch != epoch or self.game_generation != generation):
             raise CapabilityRejected('cancelled')
-        return {'simulated': False, 'width': result['width'], 'height': result['height'],
-                'image': self.game.latest_image, 'game_result': 'unverified'}
+        response = {'simulated': False, 'width': result['width'], 'height': result['height'],
+                    'image': self.game.latest_image, 'game_result': 'unverified'}
+        # Initial observation keeps the strict GameFrame wire contract. Only
+        # input receipts add diagnostics; Rust rebuilds and stores a fixed subset.
+        if action != 'observe':
+            delivery = result.get('delivery') or {}
+            response['diagnostic'] = {'schema_version': 1, 'operation': action,
+                'session_id': self.game.frame_session_id,
+                'parameters': dict(result['parameters']), 'before_sha256': before_hash,
+                'after_sha256': self.game.frame_sha256, 'before_sequence': before_sequence,
+                'after_sequence': self.game.frame_sequence,
+                'delivery_synchronized': delivery.get('synchronized') is True,
+                'transport': 'gamescope_eis' if delivery.get('transport') == 'gamescope_eis' else 'unverified'}
+        return response
 
     def replay(self, path, text, actor, lease):
         if not lease.is_current(): raise CapabilityRejected('cancelled')
@@ -179,6 +225,7 @@ class MediaPorts:
     def close(self):
         self.game_mode = 'manual'; self.game_epoch += 1
         self.broadcast.close()
+        if self.songs is not None: self.songs.close()
         try:
             if self.songs is not None: self.songs.control('stop')
         finally:

@@ -101,7 +101,10 @@ def test_safe_request_retains_title_and_normal_status_shape():
     assert played[0]['song_title'] == '普通曲名 - 歌手'
     assert played[0]['username'] == '大鲸鱼'
     assert requests.status() == {**state, 'enabled': True, 'resolving': '',
-                               'cancelling': False, 'pending_requests': [], 'last_error': ''}
+                               'cancelling': False, 'pending_requests': [], 'last_error': '',
+                               'recommendations_enabled':False, 'recommendations_paused':False,
+                               'recommendations_source':'daily',
+                               'recommendations':{'cached_songs':0,'failures':0,'retry_seconds':0,'blocked_today':False}}
 
 
 @pytest.mark.parametrize('keyword', ['347230', 'https://music.163.com/#/song?id=347230'])

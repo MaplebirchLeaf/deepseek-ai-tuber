@@ -47,9 +47,10 @@ def configuration(path):
 
 
 def validate_request(value, width, height):
-    fields = {'move': {'x', 'y'}, 'click': {'x', 'y'}, 'drag': {'fromX', 'fromY', 'toX', 'toY', 'duration_ms'}}
+    fields = {'move': {'x', 'y'}, 'click': {'x', 'y'}, 'right_click': {'x', 'y'},
+              'drag': {'fromX', 'fromY', 'toX', 'toY', 'duration_ms'}}
     if not isinstance(value, dict) or value.get('op') not in fields or set(value) - fields[value['op']] - {'op'}:
-        raise ValueError('只允许移动、单次左击或有界拖拽。')
+        raise ValueError('只允许移动、单次左/右击或有界左键拖拽。')
     def point(x, y):
         if type(x) is not int or type(y) is not int or not 0 <= x < width or not 0 <= y < height:
             raise ValueError('坐标超出游戏视口。')
@@ -195,12 +196,16 @@ class PointerClient:
         self.lib.ei_device_pointer_motion_absolute(self.device, x, y)
         self.frame()
 
-    def button(self, pressed):
+    def button(self, pressed, button=272):
+        if button not in (272, 273):
+            raise ValueError('只允许固定左/右键。')
         if pressed and time.monotonic() >= self.deadline:
             raise TimeoutError('隔离指针操作超时。')
         if pressed:
-            self.held = True  # Latch before entering C so SIGTERM cannot skip neutralization.
-        self.lib.ei_device_button_button(self.device, 272, pressed)  # BTN_LEFT only.
+            self.held = button  # Latch the actual button before C; cleanup must release that button.
+        else:
+            button = self.held or button
+        self.lib.ei_device_button_button(self.device, button, pressed)
         self.frame()
         if not pressed:
             self.held = False
@@ -210,12 +215,12 @@ class PointerClient:
         self.started = True
         self.barrier()
         permit('before_move')
-        if request['op'] in ('move', 'click'):
+        if request['op'] in ('move', 'click', 'right_click'):
             self.move(request['x'], request['y'])
-            if request['op'] == 'click':
+            if request['op'] in ('click', 'right_click'):
                 time.sleep(.12)  # Let the game consume hover before the next input frame.
                 permit('before_press')
-                self.button(True)
+                self.button(True, 273 if request['op'] == 'right_click' else 272)
                 time.sleep(.25)
                 self.button(False)
         else:
@@ -237,7 +242,7 @@ class PointerClient:
         try:
             if self.held:
                 if not self.available:
-                    raise RuntimeError('EIS断开，无法确认左键释放。')
+                    raise RuntimeError('EIS断开，无法确认鼠标按键释放。')
                 self.button(False)
         except (OSError, RuntimeError, TimeoutError) as failure:
             error = failure
@@ -303,7 +308,7 @@ def main(config_file):
             permission_gate(stage, sequence)
         client.perform(request, permit)
     finally:
-        signal.signal(signal.SIGTERM, signal.SIG_IGN)  # A repeated stop must not interrupt left-button neutralization.
+        signal.signal(signal.SIGTERM, signal.SIG_IGN)  # A repeated stop must not interrupt button neutralization.
         if client:
             client.close()
         link.close()

@@ -154,6 +154,16 @@ def test_busy_clears_when_the_audio_finishes(streams):
     assert stream.music.get_busy() is False
 
 
+def test_cached_replays_get_new_actual_playback_ids(streams):
+    stream = streams(0, seconds=.3)
+    first = stream.music.play()
+    assert isinstance(first, str) and len(first) == 32 and all(c in '0123456789abcdef' for c in first)
+    assert stream.playback_id == first
+    stream.stop()
+    second = stream.music.play()
+    assert isinstance(second, str) and len(second) == 32 and second != first
+
+
 def test_fadeout_stops_the_stream_within_its_own_window(streams):
     stream = streams(0)
     stream.music.play()
@@ -218,7 +228,7 @@ def test_original_stream_publishes_only_selected_speaker(streams, tmp_path, monk
     output = tmp_path / 'mouth.json'
     monkeypatch.setenv('LUNA_LINUX_LIPSYNC', '1')
     monkeypatch.setattr(linux_lipsync, 'PlaybackMeter',
-        lambda sound, channel, speaker='main': meter_type(sound, channel, output, speaker=speaker))
+        lambda sound, channel, **options: meter_type(sound, channel, output, **options))
     stream = streams(0)
     for speaker in ('pet', 'main'):
         stream.set_speaker(speaker)
@@ -230,6 +240,7 @@ def test_original_stream_publishes_only_selected_speaker(streams, tmp_path, monk
             time.sleep(.01)
         state = json.loads(output.read_text())
         assert state['speaker'] == speaker
+        assert state['playback_id'] == stream.playback_id
         assert stream.get_busy()
         stream.stop()
     with pytest.raises(ValueError):

@@ -17,6 +17,24 @@ fn plan(action: Value) -> String {
 }
 
 #[test]
+fn intentional_silence_is_a_valid_game_plan_but_not_whitespace_or_a_bypass_for_actions() {
+    let raw = json!({"commentary":"","action":{"kind":"move","x":4,"y":5}}).to_string();
+    let silent = GamePlan::parse(&raw, &frame()).unwrap();
+    assert!(silent.commentary.is_empty());
+    assert_eq!(silent.action().to_rpc().unwrap().0, "game.move");
+    for invalid in [
+        json!({"commentary":" \n","action":{"kind":"none"}}),
+        json!({"commentary":"看\t一下","action":{"kind":"none"}}),
+        json!({"commentary":"看\n一下","action":{"kind":"none"}}),
+        json!({"commentary":"\0","action":{"kind":"none"}}),
+        json!({"commentary":"","action":{"kind":"shell","command":"never"}}),
+        json!({"commentary":"","action":{"kind":"click","x":1920,"y":5}}),
+    ] {
+        assert!(GamePlan::parse(&invalid.to_string(), &frame()).is_err());
+    }
+}
+
+#[test]
 fn live_frame_requires_the_exact_worker_envelope_and_unverified_receipt() {
     let frame = frame();
     assert_eq!((frame.width(), frame.height()), (1920, 1080));
@@ -228,6 +246,10 @@ fn each_supported_action_maps_to_exact_worker_arguments_without_authority_fields
             Some(("game.click", json!({"x":1919,"y":1079}))),
         ),
         (
+            json!({"kind":"right_click","x":1919,"y":1079}),
+            Some(("game.right_click", json!({"x":1919,"y":1079}))),
+        ),
+        (
             json!({"kind":"drag","fromX":0,"fromY":1079,"toX":1919,"toY":0}),
             Some((
                 "game.drag",
@@ -250,6 +272,10 @@ fn coordinates_are_strict_integers_inside_the_actual_frame() {
         json!({"kind":"click","x":1.0,"y":0}),
         json!({"kind":"click","x":true,"y":0}),
         json!({"kind":"click","x":"1","y":0}),
+        json!({"kind":"right_click","x":1920,"y":0}),
+        json!({"kind":"right_click","x":0,"y":1080}),
+        json!({"kind":"right_click","x":-1,"y":0}),
+        json!({"kind":"right_click","x":1.0,"y":0}),
         json!({"kind":"drag","fromX":0,"fromY":0,"toX":0,"toY":1080}),
     ] {
         assert!(matches!(
@@ -270,6 +296,8 @@ fn coordinates_are_strict_integers_inside_the_actual_frame() {
 fn unknown_fields_compound_scripts_and_non_game_capabilities_are_never_plans() {
     for action in [
         json!({"kind":"click","x":0,"y":0,"button":"right"}),
+        json!({"kind":"right_click","x":0,"y":0,"button":"left"}),
+        json!({"kind":"right_click","x":0,"y":0,"count":2}),
         json!({"kind":"observe","shell":"PRIVATE_SCRIPT"}),
         json!({"kind":"none","actions":[{"kind":"click","x":0,"y":0}]}),
         json!({"kind":"keyboard","key":"enter"}),
@@ -340,10 +368,264 @@ fn commentary_is_bounded_and_known_unverified_success_claims_are_refused() {
             "{commentary}"
         );
     }
-    for commentary in ["".into(), " ".into(), "字".repeat(501), "尝试\0这里".into()] {
+    for commentary in [" ".into(), "字".repeat(501), "尝试\0这里".into()] {
         let raw = json!({"commentary":commentary,"action":{"kind":"none"}}).to_string();
         assert!(GamePlan::parse(&raw, &frame()).is_err());
     }
     let raw = json!({"commentary":"字".repeat(500),"action":{"kind":"none"}}).to_string();
     assert!(GamePlan::parse(&raw, &frame()).is_ok());
+}
+
+fn input_receipt(operation: &str, parameters: Value) -> Value {
+    let mut receipt = frame_value();
+    receipt["diagnostic"] = json!({"schema_version":1,"operation":operation,"parameters":parameters,
+        "session_id":"c".repeat(64),"before_sha256":"a".repeat(64),"after_sha256":"b".repeat(64),
+        "before_sequence":1,"after_sequence":2,"delivery_synchronized":true,"transport":"gamescope_eis"});
+    receipt
+}
+
+#[test]
+fn right_click_feedback_keeps_button_identity_without_upgrading_cancelled_input() {
+    let frame = frame();
+    let parsed = GamePlan::parse(&plan(json!({"kind":"right_click","x":4,"y":5})), &frame).unwrap();
+    let receipt = input_receipt("right_click", json!({"x":4,"y":5}));
+    let mut record = game::action_diagnostic(parsed.action(), &frame, &Ok(receipt.clone()), true);
+    assert_eq!(record["operation"], "right_click");
+    assert_eq!(record["parameters"], json!({"x":4,"y":5}));
+    assert_eq!(record["result"], "delivered_unverified");
+    assert_eq!(record["game_result"], "unverified");
+    record["epoch"] = json!(7);
+    record["game_generation"] = json!(9);
+    record["session_id"] = json!("c".repeat(64));
+    let feedback = game::scoped_feedback(&record, 7, 9, &"c".repeat(64)).unwrap();
+    assert_eq!(feedback["operation"], "right_click");
+    let mut body = json!({"messages":[{"role":"system","content":"personality"},{"role":"user","content":"current frame"}]});
+    game::add_action_feedback(&mut body, &feedback).unwrap();
+    assert!(
+        body["messages"][1]["content"]
+            .as_str()
+            .unwrap()
+            .contains("right_click")
+    );
+    assert!(
+        body["messages"][1]["content"]
+            .as_str()
+            .unwrap()
+            .contains("右键")
+    );
+
+    let cancelled = game::action_diagnostic(parsed.action(), &frame, &Ok(receipt), false);
+    assert_eq!(cancelled["result"], "cancelled");
+    assert!(cancelled["frames"].is_null());
+    let wrong_button_receipt = input_receipt("click", json!({"x":4,"y":5}));
+    let wrong = game::action_diagnostic(parsed.action(), &frame, &Ok(wrong_button_receipt), true);
+    assert_eq!(wrong["result"], "receipt_invalid");
+    assert!(wrong["frames"].is_null());
+}
+
+#[test]
+fn action_diagnostics_use_validated_arguments_and_never_upgrade_cancellation_or_echo_worker_text() {
+    let frame = frame();
+    let parsed = GamePlan::parse(&plan(json!({"kind":"move","x":4,"y":5})), &frame).unwrap();
+    let receipt = input_receipt("move", json!({"x":4,"y":5}));
+    let record = game::action_diagnostic(parsed.action(), &frame, &Ok(receipt.clone()), true);
+    assert_eq!(record["operation"], "move");
+    assert_eq!(record["parameters"], json!({"x":4,"y":5}));
+    assert_eq!(record["result"], "delivered_unverified");
+    assert_eq!(record["game_result"], "unverified");
+    assert!(!record.to_string().contains("image_url"));
+    let cancelled = game::action_diagnostic(parsed.action(), &frame, &Ok(receipt), false);
+    assert_eq!(cancelled["result"], "cancelled");
+    assert!(cancelled["frames"].is_null());
+    let failed = game::action_diagnostic(
+        parsed.action(),
+        &frame,
+        &Err("PRIVATE_PROVIDER_ERROR"),
+        true,
+    );
+    assert_eq!(failed["result"], "execution_failed");
+    assert!(!failed.to_string().contains("PRIVATE"));
+    assert_eq!(
+        parsed.action().to_rpc().unwrap(),
+        ("game.move", json!({"x":4,"y":5}))
+    );
+    assert!(GamePlan::parse(&plan(json!({"kind":"move","x":1920,"y":5})), &frame).is_err());
+}
+
+#[test]
+fn malformed_input_metadata_cannot_log_foreign_coordinates_hashes_or_extra_fields() {
+    let frame = frame();
+    let parsed = GamePlan::parse(&plan(json!({"kind":"click","x":4,"y":5})), &frame).unwrap();
+    for (key, value) in [
+        ("parameters", json!({"x":9999,"y":5})),
+        ("before_sequence", json!(true)),
+        ("after_sequence", json!(1)),
+        ("after_sha256", json!("bad PRIVATE")),
+        ("schema_version", json!(2)),
+        ("session_id", json!("not a session")),
+        ("reasoning_content", json!("PRIVATE_REASONING")),
+    ] {
+        let mut receipt = input_receipt("click", json!({"x":4,"y":5}));
+        receipt["diagnostic"][key] = value;
+        let record = game::action_diagnostic(parsed.action(), &frame, &Ok(receipt), true);
+        assert_eq!(record["result"], "receipt_invalid", "{key}");
+        assert!(record["frames"].is_null());
+        assert_eq!(record["parameters"], json!({"x":4,"y":5}));
+        assert!(!record.to_string().contains("PRIVATE"));
+        assert!(!record.to_string().contains("9999"));
+    }
+}
+
+#[test]
+fn only_current_session_feedback_reaches_the_next_frame_and_preserves_move_identity() {
+    let frame = frame();
+    let parsed = GamePlan::parse(&plan(json!({"kind":"move","x":4,"y":5})), &frame).unwrap();
+    let mut record = game::action_diagnostic(
+        parsed.action(),
+        &frame,
+        &Ok(input_receipt("move", json!({"x":4,"y":5}))),
+        true,
+    );
+    record["epoch"] = json!(7);
+    record["game_generation"] = json!(9);
+    record["session_id"] = json!("c".repeat(64));
+    record["PRIVATE_FIELD"] = json!("DO_NOT_INJECT");
+    let feedback = game::scoped_feedback(&record, 7, 9, &"c".repeat(64)).unwrap();
+    assert_eq!(feedback["operation"], "move");
+    assert_eq!(feedback["frame_changed"], true);
+    assert!(!feedback.to_string().contains("DO_NOT_INJECT"));
+    assert!(!feedback.to_string().contains("session_id"));
+    for (epoch, generation, session) in [
+        (8, 9, "c".repeat(64)),
+        (7, 10, "c".repeat(64)),
+        (7, 9, "d".repeat(64)),
+    ] {
+        assert!(game::scoped_feedback(&record, epoch, generation, &session).is_none());
+    }
+    record["result"] = json!("cancelled");
+    assert!(game::scoped_feedback(&record, 7, 9, &"c".repeat(64)).is_none());
+    let mut body = json!({"messages":[{"role":"system","content":"personality"},{"role":"user","content":"current frame"}]});
+    game::add_action_feedback(&mut body, &feedback).unwrap();
+    let text = body["messages"][1]["content"].as_str().unwrap();
+    assert!(text.contains("\"operation\":\"move\""));
+    assert!(text.contains("不等于按钮命中"));
+    assert!(!text.contains("DO_NOT_INJECT"));
+    assert_eq!(body["messages"][2]["content"], "current frame");
+    let mut poisoned = feedback;
+    poisoned["reasoning_content"] = json!("PRIVATE");
+    assert!(game::add_action_feedback(&mut body, &poisoned).is_err());
+    let mut failed = record.clone();
+    failed["result"] = json!("rpc_game_failed");
+    failed["frames"] = Value::Null;
+    let failure = game::scoped_feedback(&failed, 7, 9, &"c".repeat(64)).unwrap();
+    assert_eq!(failure["delivery"], "rpc_game_failed");
+    assert!(failure["frame_changed"].is_null());
+    for (key, value) in [
+        ("operation", json!("PRIVATE")),
+        ("parameters", json!({"x":1920,"y":5})),
+        ("delivery", json!("completed")),
+        ("frame_changed", json!("PRIVATE")),
+    ] {
+        let mut bad = failure.clone();
+        bad[key] = value;
+        let before = body.clone();
+        assert!(game::add_action_feedback(&mut body, &bad).is_err());
+        assert_eq!(body, before);
+    }
+}
+
+#[test]
+fn bounded_action_logs_roll_only_owned_rows_in_the_existing_private_database() {
+    use std::{
+        fs,
+        os::unix::fs::PermissionsExt,
+        time::{SystemTime, UNIX_EPOCH},
+    };
+    let path = std::env::temp_dir().join(format!(
+        "game-diag-{}-{}.db",
+        std::process::id(),
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let mut db = rusqlite::Connection::open(&path).unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+    db.execute_batch("CREATE TABLE runtime_records(id INTEGER PRIMARY KEY,kind TEXT,created_at REAL,message TEXT,data TEXT);CREATE TABLE conversation_turns(value TEXT);INSERT INTO conversation_turns VALUES('retain');INSERT INTO runtime_records VALUES(1,'log',0,'other private log','null')").unwrap();
+    let transaction = db.transaction().unwrap();
+    for index in 0..1003 {
+        transaction.execute("INSERT INTO runtime_records(kind,created_at,message,data) VALUES('log',0,?1,'null')",[format!("GAME-ACTION unrelated {index}")]).unwrap();
+    }
+    transaction.execute("INSERT INTO runtime_records(kind,created_at,message,data) VALUES('log',0,'game_action unrelated','null')",[]).unwrap();
+    for _ in 0..1001 {
+        transaction.execute("INSERT INTO runtime_records(kind,created_at,message,data) VALUES('log',0,'GAME_ACTION old','null')",[]).unwrap();
+    }
+    transaction.commit().unwrap();
+    let frame = frame();
+    let parsed = GamePlan::parse(&plan(json!({"kind":"click","x":4,"y":5})), &frame).unwrap();
+    let record = game::action_diagnostic(
+        parsed.action(),
+        &frame,
+        &Ok(input_receipt("click", json!({"x":4,"y":5}))),
+        true,
+    );
+    game::persist_action_diagnostic(&path, &record).unwrap();
+    assert_eq!(
+        db.query_row(
+            "SELECT COUNT(*) FROM runtime_records WHERE substr(message,1,12)='GAME_ACTION '",
+            [],
+            |r| r.get::<_, i64>(0)
+        )
+        .unwrap(),
+        1000
+    );
+    assert_eq!(
+        db.query_row(
+            "SELECT COUNT(*) FROM runtime_records WHERE substr(message,1,12)='GAME-ACTION '",
+            [],
+            |r| r.get::<_, i64>(0)
+        )
+        .unwrap(),
+        1003
+    );
+    assert_eq!(
+        db.query_row(
+            "SELECT COUNT(*) FROM runtime_records WHERE message='game_action unrelated'",
+            [],
+            |r| r.get::<_, i64>(0)
+        )
+        .unwrap(),
+        1
+    );
+    assert_eq!(
+        db.query_row("SELECT message FROM runtime_records WHERE id=1", [], |r| {
+            r.get::<_, String>(0)
+        })
+        .unwrap(),
+        "other private log"
+    );
+    assert_eq!(
+        db.query_row("SELECT value FROM conversation_turns", [], |r| r
+            .get::<_, String>(0))
+            .unwrap(),
+        "retain"
+    );
+    drop(db);
+    fs::remove_file(path).unwrap();
+}
+
+#[test]
+fn game_session_identity_requires_a_ready_real_source_and_valid_hash() {
+    let status = json!({"running":true,"ready":true,"degraded":false,"session_id":"c".repeat(64)});
+    assert_eq!(game::session_identity(&status), Some("c".repeat(64)));
+    for (key, value) in [
+        ("running", json!(false)),
+        ("ready", json!(false)),
+        ("degraded", json!(true)),
+        ("session_id", json!("PRIVATE_PATH")),
+    ] {
+        let mut bad = status.clone();
+        bad[key] = value;
+        assert!(game::session_identity(&bad).is_none());
+    }
 }

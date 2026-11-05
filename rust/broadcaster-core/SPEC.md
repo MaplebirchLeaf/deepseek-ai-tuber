@@ -17,7 +17,7 @@ Chatgpt。Python 能力 worker 只执行单次原始模型 HTTP、媒体和绑�
   不自动重试。预算暂不跨进程持久化。
 - lease 绑定 Runtime、ticket 和 epoch；旧轮次、异源实例和重复完成均拒绝提交。
 - 记忆事务期间仅持短状态锁，不在事务回调中执行 HTTP 或媒体 I/O。
-- 模型只得到明确音乐工具；游戏采用经过图像和坐标校验的 observe/move/click/drag 计划。
+- 模型只得到明确音乐工具；游戏采用经过图像和坐标校验的 observe/move/click/right_click/drag 计划。right_click仅为私有Gamescope游戏窗口的固定右键单击，不接受任意button、键盘或宿主桌面回退。
   无键盘、桌面回退、任意 shell、购买、凭据读取、预算修改或开播工具。
 
 ## 控制与媒体协议

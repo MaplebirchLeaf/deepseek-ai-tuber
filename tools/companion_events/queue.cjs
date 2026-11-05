@@ -5,13 +5,14 @@ const {roomKey}=require('./projection.cjs');
 const HEX=/^[a-f0-9]{64}$/;
 function validEvent(e) {
   if (!e || typeof e!=='object' || Array.isArray(e)) return false;
-  if (!Object.keys(e).every(k=>['event_id','kind','username','text','quantity','received_at','viewer_key','combo_key'].includes(k))) return false;
+  if (!Object.keys(e).every(k=>['event_id','kind','username','text','quantity','received_at','viewer_key','combo_key','gift_unit_price'].includes(k))) return false;
   if (typeof e.event_id!=='string' || !/^[A-Za-z0-9_.:-]{1,128}$/.test(e.event_id)
       || !['comment','gift','entrance'].includes(e.kind) || typeof e.username!=='string' || Array.from(e.username).length>80
       || typeof e.text!=='string' || Array.from(e.text).length>4000 || /[\u0000-\u001f\u007f]/.test(e.username+e.text)
       || !Number.isSafeInteger(e.received_at) || e.received_at<=0
       || !Number.isSafeInteger(e.quantity) || e.quantity<1 || e.quantity>10000) return false;
-  if (e.kind!=='gift' && (e.quantity!==1 || e.combo_key!==undefined)) return false;
+  if (e.gift_unit_price!==undefined && (!Number.isSafeInteger(e.gift_unit_price) || e.gift_unit_price<1 || e.gift_unit_price>1000000000)) return false;
+  if (e.kind!=='gift' && (e.quantity!==1 || e.combo_key!==undefined || e.gift_unit_price!==undefined)) return false;
   return ['viewer_key','combo_key'].every(k=>e[k]===undefined || (typeof e[k]==='string' && HEX.test(e[k])));
 }
 function createQueue({token,getHome,getSnapshot,clock=()=>Date.now(),instance=randomBytes(16).toString('hex')}) {

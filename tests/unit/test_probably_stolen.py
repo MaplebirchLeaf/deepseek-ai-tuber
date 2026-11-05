@@ -232,6 +232,18 @@ def test_private_socket_exposes_real_session_metadata_and_bounded_mouse(live_con
     assert owner.session.calls == [('click', {'x': 12, 'y': 16})]
 
 
+def test_right_click_socket_is_fixed_and_gamescope_only(live_control, monkeypatch):
+    directory, owner = live_control
+    assert wire(directory, b'{"op":"right_click","x":12,"y":16}\n')['ok'] is False
+    original = owner.session.status
+    monkeypatch.setattr(owner.session, 'status', lambda: {**original(), 'backend': 'gamescope'})
+    frame = control.client_request('right_click', state_dir=directory, x=12, y=16)
+    assert Path(frame['image_path']).parent == owner.session.state_dir
+    assert owner.session.calls == [('right_click', {'x': 12, 'y': 16})]
+    assert wire(directory, b'{"op":"right_click","x":12,"y":16,"button":272}\n')['ok'] is False
+    assert len(owner.session.calls) == 1
+
+
 @pytest.mark.parametrize('payload', [
     b'{"op":"shell","command":"do not run"}\n',
     b'{"op":"click","x":true,"y":5}\n',

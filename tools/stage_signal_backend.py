@@ -25,7 +25,7 @@ def mouth_snapshot():
         raise ValueError('Mouth signal too large')
     value = json.loads(raw)
     numbers = {'updated_at', 'peak', 'source_pid', 'session_count'}
-    if not isinstance(value, dict) or not set(value) <= numbers | {'source', 'speaker'} or 'peak' not in value:
+    if not isinstance(value, dict) or not set(value) <= numbers | {'source', 'speaker', 'playback_id'} or 'peak' not in value:
         raise ValueError('Invalid mouth schema')
     for key in numbers & value.keys():
         if type(value[key]) not in (int, float) or not math.isfinite(value[key]) or value[key] < 0:
@@ -34,6 +34,8 @@ def mouth_snapshot():
         raise ValueError('Invalid mouth actor or peak')
     if 'source' in value and value['source'] not in ('linux-pygame-pcm-estimate', 'isolated-demo'):
         raise ValueError('Invalid mouth source')
+    if 'playback_id' in value and not stage.valid_playback_id(value['playback_id']):
+        raise ValueError('Invalid playback identity')
     return value
 
 
@@ -110,7 +112,10 @@ class StageSignals:
                 # Keep ephemeral state for a crash fallback before persisting its event.
                 with stage.LOCK:
                     if name == 'CAPTION_RECEIVED' and event['id'] >= stage.STATE['id']:
+                        stage.STATE.pop('playback_id', None)
                         stage.STATE.update({key: event[key] for key in ('id', 'text', 'at', 'speaker')})
+                        if stage.valid_playback_id(event.get('playback_id')):
+                            stage.STATE['playback_id'] = event['playback_id']
                     elif name == 'THINKING' and event['at'] >= stage.THINKING['at']:
                         stage.THINKING.update(on=event['on'], at=event['at'], actor=event['actor'])
                     elif name == 'EFFECT' and event['seq'] >= stage.EFFECT['seq']:

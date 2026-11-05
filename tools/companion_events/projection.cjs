@@ -51,6 +51,8 @@ function project(message,roomId,receivedAt=Math.floor(Date.now()/1000)) {
     const group=quantity(p.groupCount),combo=quantity(p.comboCount),gift=positive(p.giftId),groupId=positive(p.groupId);
     if (!group || !combo || !gift || group*combo>10000) return null;
     event.kind='gift';event.quantity=group*combo;
+    const price=positive(p.gift && p.gift.diamondCount);
+    if (price!==null && BigInt(price)<=1000000000n) event.gift_unit_price=Number(price);
     event.text=p.gift && p.gift.name!==undefined ? clean(p.gift.name,4000) : '收到礼物';if(event.text===null) return null;
     if (groupId && uid) event.combo_key=hash('douyin-combo',[room,gift,groupId,uid].join('\0'));
     // A cumulative gift without a stable combo identity cannot be safely accounted.

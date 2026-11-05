@@ -1,11 +1,15 @@
 use super::{
     config::HostConfig,
     game,
+    game_state::GameState,
     http::{self, Request, Response},
     load_game_guidance, new_boot_id,
 };
 mod events;
+mod game_learning;
 mod gift_queue;
+mod planning;
+mod room_context;
 use crate::{
     broadcast::{BroadcastStore, FeedConnection, InteractionKind, ManualEvent, clock_seconds},
     completion,
@@ -23,9 +27,12 @@ use crate::{
     runtime::{Character, ControlAction, EventKind, Mode, RuntimeError},
     thinking::{TaskKind, ThinkingLevel, ThinkingSession},
 };
+use game_learning::GameLearning;
+use planning::GamePlanning;
+use room_context::RoomContext;
 use serde_json::{Value, json};
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::HashMap,
     io::{self, Write},
     net::{SocketAddr, TcpListener, TcpStream},
     process::Command,
@@ -50,7 +57,30 @@ struct PendingTurn {
     autonomous: bool,
     game: bool,
     game_generation: u64,
+    public_room: Option<String>,
     reply: Option<mpsc::Sender<Result<String, &'static str>>>,
+}
+impl PendingTurn {
+    fn viewer_display_name(&self) -> Option<&str> {
+        (!self.autonomous
+            && !self.game
+            && self.public_room.is_some()
+            && room_context::event_room(&self.session) == self.public_room)
+            .then_some(self.username.as_str())
+    }
+    fn public_question(&self) -> String {
+        match self.viewer_display_name() {
+            Some(name) => {
+                let quoted = json!({"viewer_display_name":name,"text":self.question}).to_string();
+                if quoted.chars().count() <= 4000 {
+                    quoted
+                } else {
+                    self.question.clone()
+                }
+            }
+            None => self.question.clone(),
+        }
+    }
 }
 struct App {
     config: Arc<HostConfig>,
@@ -61,17 +91,28 @@ struct App {
     worker: Mutex<WorkerRpc>,
     owner: Mutex<()>,
     game_control: Mutex<()>,
+    game_state_read: Mutex<()>,
     pending: Mutex<HashMap<u64, PendingTurn>>,
     running: AtomicBool,
     game_auto: AtomicBool,
+    game_last_error: Mutex<&'static str>,
     memory_degraded: AtomicBool,
     game_generation: AtomicU64,
+    game_feedback: Mutex<Option<Value>>,
+    game_learning: Mutex<GameLearning>,
     started: Instant,
     last_error: Mutex<&'static str>,
+    provider_failures: Mutex<[u8; 2]>,
+    game_planning: Mutex<Option<GamePlanning>>,
+    planning_yields: AtomicU64,
     connections: AtomicUsize,
-    recent: Mutex<[VecDeque<(String, String)>; 2]>,
+    room_context: Mutex<RoomContext>,
     broadcast: Mutex<BroadcastStore>,
     broadcast_connection: Mutex<(FeedConnection, u64)>,
+}
+fn speech_dispatched(receipt: &Value) -> bool {
+    receipt.get("accepted").and_then(Value::as_bool) == Some(true)
+        && receipt.get("state").and_then(Value::as_str) == Some("dispatched")
 }
 fn actor_name(actor: Character) -> &'static str {
     if actor == Character::Pet {
@@ -190,7 +231,12 @@ impl App {
     }
     fn status(&self) -> Value {
         let state = self.core.lock().unwrap().status();
-        json!({"brain_backend":"rust","memory_degraded":self.memory_degraded.load(Ordering::SeqCst),"ready":self.rpc.is_healthy(),"mode":match state.mode{Mode::Running=>"running",Mode::Paused=>"paused",Mode::Estopped=>"estopped"},"epoch":state.epoch,"playback_epoch":state.playback_epoch,"sound_epoch":state.sound_epoch,"pending":state.pending,"inflight":state.inflight,"cancelling":state.cancelling,"max_pending":self.config.runtime.max_pending,"min_interval_seconds":self.config.runtime.min_input_interval.as_secs_f64(),"audio_muted":state.audio_muted,"supported_player":self.config.runtime.supported_player,"rejected_count":state.rejected_count,"last_rejection":state.last_rejection.map(|_|"runtime_rejected").unwrap_or(""),"model_requests":state.model_requests,"request_limit":state.request_limit,"provider_mode":if self.config.mock_provider{"mock"}else{"configured"},"media_backend":if self.config.mock_provider||self.config.no_audio{"mock"}else{"python-capability"},"last_error":*self.last_error.lock().unwrap(),"uptime_seconds":self.started.elapsed().as_secs()})
+        let failures = *self.provider_failures.lock().unwrap();
+        let (connection, heartbeat) = *self.broadcast_connection.lock().unwrap();
+        let source = clock_seconds()
+            .map(|now| connection.with_freshness(heartbeat, now))
+            .unwrap_or(FeedConnection::Disconnected);
+        json!({"brain_backend":"rust","memory_degraded":self.memory_degraded.load(Ordering::SeqCst),"ready":self.rpc.is_healthy(),"mode":match state.mode{Mode::Running=>"running",Mode::Paused=>"paused",Mode::Estopped=>"estopped"},"public_source_state":source.source_label(),"epoch":state.epoch,"playback_epoch":state.playback_epoch,"sound_epoch":state.sound_epoch,"pending":state.pending,"inflight":state.inflight,"cancelling":state.cancelling,"max_pending":self.config.runtime.max_pending,"min_interval_seconds":self.config.runtime.min_input_interval.as_secs_f64(),"audio_muted":state.audio_muted,"supported_player":self.config.runtime.supported_player,"rejected_count":state.rejected_count,"last_rejection":state.last_rejection.map(|_|"runtime_rejected").unwrap_or(""),"model_requests":state.model_requests,"request_limit":state.request_limit,"provider_mode":if self.config.mock_provider{"mock"}else{"configured"},"media_backend":if self.config.mock_provider||self.config.no_audio{"mock"}else{"python-capability"},"last_error":*self.last_error.lock().unwrap(),"game_last_error":*self.game_last_error.lock().unwrap(),"provider_failures":{"main":failures[0],"pet":failures[1]},"game_planning_yields":self.planning_yields.load(Ordering::SeqCst),"provider_circuit_open":{"main":failures[0]>=3,"pet":failures[1]>=3},"token_usage":crate::usage::snapshot(&self.config.database,&self.boot),"uptime_seconds":self.started.elapsed().as_secs()})
     }
     fn envelope(&self, epoch: u64, actor: Character) -> Value {
         json!({"boot_id":self.boot,"epoch":epoch,"command_id":null,"actor":actor_name(actor)})
@@ -217,17 +263,28 @@ impl App {
         self.rpc.call(op, payload, timeout).map_err(|e| e.code())
     }
     fn query(&self, op: &str, actor: Character) -> Result<Value, &'static str> {
+        // Operator inspection and a planner must not collide at the worker's
+        // single read slot. This lock is independent of pause/estop authority.
+        let _state_read = (op == "game.state").then(|| self.game_state_read.lock().unwrap());
         let epoch = self.core.lock().unwrap().status().epoch;
+        // Reader has its own 3s deadline plus two bounded session checks.
+        // Leave RPC delivery margin without weakening transport fail-closed.
+        let timeout = if op == "game.state" {
+            Duration::from_secs(8)
+        } else {
+            CAP_TIMEOUT
+        };
         self.rpc
             .call(
                 op,
                 json!({"boot_id":self.boot,"epoch":epoch,"actor":actor_name(actor)}),
-                CAP_TIMEOUT,
+                timeout,
             )
             .map_err(|e| e.code())
     }
     fn control(&self, action: ControlAction) -> Result<Value, &'static str> {
         let _owner = self.owner.lock().unwrap();
+        *self.provider_failures.lock().unwrap() = [0; 2];
         self.control_locked(action)
     }
     fn control_locked(&self, action: ControlAction) -> Result<Value, &'static str> {
@@ -242,6 +299,9 @@ impl App {
         }
         self.game_auto.store(false, Ordering::SeqCst);
         self.game_generation.fetch_add(1, Ordering::SeqCst);
+        *self.game_feedback.lock().unwrap() = None;
+        self.game_learning.lock().unwrap().clear();
+        self.room_context.lock().unwrap().clear();
         self.reject_pending("generation_cancelled");
         if before != state.epoch {
             let name = match action {
@@ -308,7 +368,13 @@ impl App {
             let _ = reply.send(Err("game_generation_cancelled"));
         }
     }
+    fn provider_circuit_open(&self, actor: Character) -> bool {
+        self.provider_failures.lock().unwrap()[usize::from(actor == Character::Pet)] >= 3
+    }
     fn admit(&self, kind: EventKind, mut pending: PendingTurn) -> Result<u64, Response> {
+        if self.provider_circuit_open(pending.actor) {
+            return Err(Response::error(503, "actor_provider_circuit_open"));
+        }
         if !self.policy.check(&pending.username).allowed {
             return Err(Response::error(422, "private_display_name"));
         }
@@ -349,6 +415,48 @@ impl App {
             }
         }
     }
+    fn provider_succeeded(&self, actor: Character) {
+        let failures_cleared = {
+            let mut failures = self.provider_failures.lock().unwrap();
+            let counter = &mut failures[usize::from(actor == Character::Pet)];
+            // Queued successes cannot rearm an already open provider circuit.
+            if *counter < 3 {
+                *counter = 0;
+            }
+            *failures == [0; 2]
+        };
+        if failures_cleared
+            && matches!(
+                *self.last_error.lock().unwrap(),
+                "thinking_invalid_completion_message"
+                    | "thinking_invalid_tool_call"
+                    | "rpc_provider_failed"
+            )
+        {
+            *self.last_error.lock().unwrap() = "";
+        }
+    }
+    fn finish_silent_game(&self, id: RequestId, pending: PendingTurn) {
+        let _game_control = self.game_control.lock().unwrap();
+        let _owner = self.owner.lock().unwrap();
+        let mut core = self.core.lock().unwrap();
+        let state = core.status();
+        let finished = if self.game_current(&pending)
+            && state.epoch == id.epoch()
+            && state.mode == Mode::Running
+        {
+            core.finish_silent_game(id).is_ok()
+        } else {
+            let _ = core.fail_model(id);
+            false
+        };
+        drop(core);
+        if finished {
+            self.provider_succeeded(Character::Main);
+        } else if let Some(reply) = pending.reply {
+            let _ = reply.send(Err("generation_cancelled"));
+        }
+    }
     fn complete(&self, pending: PendingTurn, turn: CompletedTurn) {
         if matches!(turn.memory_update, crate::extraction::MemoryUpdate::Failed) {
             self.memory_degraded.store(true, Ordering::SeqCst);
@@ -374,13 +482,10 @@ impl App {
             {
                 return;
             }
-            if pending.show && pending.speak && !pending.autonomous {
-                let mut recent = self.recent.lock().unwrap();
-                let turns = &mut recent[usize::from(pending.actor == Character::Pet)];
-                turns.push_back((pending.question.clone(), text.clone()));
-                while turns.len() > 12 {
-                    turns.pop_front();
-                }
+            self.provider_succeeded(pending.actor);
+            if pending.game {
+                // A silent game step has no public chat pair to present.
+                self.callback(&pending, &pending.question, false);
             }
             self.callback(&pending, &text, true);
             if !pending.speak {
@@ -394,17 +499,75 @@ impl App {
         // receipt must not hold the owner lock needed by emergency controls.
         let (operation, fields) = match turn.speech.gift_gesture {
             Some(gesture) => ("speech.gift", json!({"text":text,"gesture":gesture})),
+            None if pending.game => ("speech.background", json!({"text":text})),
+            None if !pending.autonomous => ("speech.priority", json!({"text":text})),
             None => ("speech.enqueue", json!({"text":text})),
         };
-        if let Err(code) = self.capability(
+        match self.capability(
             operation,
             turn.speech.envelope.epoch,
             pending.actor,
             fields,
             CAP_TIMEOUT,
         ) {
-            self.pause_failure_epoch(code, turn.speech.envelope.epoch);
+            Err(code) => self.pause_failure_epoch(code, turn.speech.envelope.epoch),
+            Ok(receipt) if speech_dispatched(&receipt) => {
+                if let Some(room) = &pending.public_room {
+                    self.record_public_turn(
+                        room,
+                        turn.speech.envelope.epoch,
+                        pending.actor,
+                        &pending.public_question(),
+                        &text,
+                        pending.game.then_some(pending.game_generation),
+                    );
+                }
+            }
+            Ok(_) => {}
         }
+    }
+    fn active_public_room(&self, epoch: u64) -> Option<String> {
+        let (connection, heartbeat) = *self.broadcast_connection.lock().unwrap();
+        if !clock_seconds()
+            .is_ok_and(|now| connection.with_freshness(heartbeat, now) == FeedConnection::Live)
+        {
+            return None;
+        }
+        self.room_context
+            .lock()
+            .unwrap()
+            .room(epoch)
+            .map(str::to_owned)
+    }
+    fn record_public_turn(
+        &self,
+        room: &str,
+        epoch: u64,
+        actor: Character,
+        question: &str,
+        answer: &str,
+        game_generation: Option<u64>,
+    ) {
+        let _game_control = game_generation.map(|_| self.game_control.lock().unwrap());
+        let _owner = self.owner.lock().unwrap();
+        let state = self.core.lock().unwrap().status();
+        if state.epoch != epoch
+            || state.mode != Mode::Running
+            || !self.policy.check(question).allowed
+            || !self.policy.check(answer).allowed
+            || game_generation.is_some_and(|generation| {
+                generation != self.game_generation.load(Ordering::SeqCst)
+                    || !self.game_auto.load(Ordering::SeqCst)
+            })
+        {
+            return;
+        }
+        self.room_context.lock().unwrap().push(
+            room,
+            epoch,
+            (actor, question.into(), answer.into()),
+            self.started.elapsed(),
+        );
     }
     fn music_tool(
         &self,
@@ -438,17 +601,81 @@ impl App {
             _ => ToolOutcome::Rejected,
         })
     }
+    fn record_game_action(
+        &self,
+        id: RequestId,
+        pending: &PendingTurn,
+        frame: &game::GameFrame,
+        action: &game::GameAction,
+        result: &Result<Value, &'static str>,
+        evidence: (&str, Option<Value>),
+    ) -> Result<(), &'static str> {
+        let (session_id, before_state) = evidence;
+        // Control changes cannot race a diagnostic into a delivered receipt.
+        let _game_control = self.game_control.lock().unwrap();
+        let _owner = self.owner.lock().unwrap();
+        let state = self.core.lock().unwrap().status();
+        let current =
+            self.game_current(pending) && state.epoch == id.epoch() && state.mode == Mode::Running;
+        let mut record = game::action_diagnostic(action, frame, result, current);
+        if record["frames"]["session_id"]
+            .as_str()
+            .is_some_and(|value| value != session_id)
+        {
+            record["result"] = json!("receipt_invalid");
+            record["frames"] = Value::Null;
+        }
+        record["boot_id"] = json!(self.boot);
+        record["epoch"] = json!(id.epoch());
+        record["game_generation"] = json!(pending.game_generation);
+        record["session_id"] = json!(session_id);
+        record["model_request"] = json!(state.model_requests);
+        if self.config.runtime_storage_enabled {
+            game::persist_action_diagnostic(&self.config.database, &record)?;
+        }
+        let invalid = record["result"] == "receipt_invalid";
+        if current && !invalid {
+            self.game_learning.lock().unwrap().delivered(
+                &record,
+                before_state,
+                format!("{}:{}:{}", self.boot, id.epoch(), id.ticket()),
+            );
+        }
+        *self.game_feedback.lock().unwrap() = if current && !invalid {
+            Some(record)
+        } else {
+            None
+        };
+        if invalid {
+            Err("game_diagnostic_invalid")
+        } else {
+            Ok(())
+        }
+    }
     fn process_model(&self, mut request: ModelRequest, pending: PendingTurn) {
+        // Already queued turns must not bypass the same actor circuit checked
+        // at admission. A healthy peer keeps its own turn and memory scope.
+        if self.provider_circuit_open(pending.actor) {
+            let _ = self.core.lock().unwrap().fail_model(request.id);
+            if let Some(reply) = pending.reply {
+                let _ = reply.send(Err("actor_provider_circuit_open"));
+            }
+            return;
+        }
+        if pending.autonomous
+            && !pending.game
+            && (pending.public_room.is_none()
+                || self.active_public_room(request.id.epoch()) != pending.public_room)
+        {
+            let _ = self.core.lock().unwrap().fail_model(request.id);
+            return; // Idle topics cannot start paid I/O after the room goes offline.
+        }
         if pending.autonomous {
             let index = usize::from(pending.actor == Character::Pet);
-            let recent = self.recent.lock().unwrap()[index]
-                .iter()
-                .cloned()
-                .collect::<Vec<_>>();
             let context = self.core.lock().unwrap().add_autonomous_context(
                 request.id,
                 &self.config.autonomy[index].goal,
-                &recent,
+                &[],
             );
             match context {
                 Ok(value) => request = value,
@@ -458,7 +685,39 @@ impl App {
                 }
             }
         }
-        self.callback(&pending, &pending.question, false);
+        if let Some(room) = &pending.public_room {
+            let recent = self.room_context.lock().unwrap().snapshot(
+                room,
+                request.id.epoch(),
+                self.started.elapsed(),
+            );
+            let received = clock_seconds()
+                .ok()
+                .and_then(|now| {
+                    self.broadcast
+                        .lock()
+                        .unwrap()
+                        .recent_comments(room, now, &self.policy)
+                        .ok()
+                })
+                .unwrap_or_default();
+            let context = self.core.lock().unwrap().add_public_context(
+                request.id,
+                &recent,
+                pending.viewer_display_name(),
+                &received,
+            );
+            match context {
+                Ok(value) => request = value,
+                Err(_) => {
+                    self.fail_turn(request.id, pending, "room_context_rejected");
+                    return;
+                }
+            }
+        }
+        if !pending.game {
+            self.callback(&pending, &pending.question, false);
+        }
         let level = if self.core.lock().unwrap().is_gift_turn(request.id) {
             ThinkingLevel::Off // A short thank-you must not spend its 256 tokens on reasoning.
         } else {
@@ -480,6 +739,10 @@ impl App {
             None
         };
         let mut frame = None;
+        let mut game_session = None;
+        let mut previous_action = None;
+        let mut game_state = None;
+        let mut game_memories = Vec::new();
         if pending.game {
             if !self.game_current(&pending) {
                 self.cancel_game_turn(request.id, pending);
@@ -498,12 +761,97 @@ impl App {
                 }) {
                 Ok(value) => frame = Some(value),
                 Err(code) => {
-                    self.fail_turn(request.id, pending, code);
+                    self.fail_game_observation(request.id, pending, code);
                     return;
                 }
             }
+            game_session = self
+                .query("game.status", Character::Main)
+                .ok()
+                .and_then(|state| game::session_identity(&state));
+            let Some(session_id) = game_session.as_ref() else {
+                self.fail_game_observation(request.id, pending, "game_session_unavailable");
+                return;
+            };
+            if !self.config.mock_provider {
+                let state = self.query("game.state", Character::Main).and_then(|value| {
+                    let now = SystemTime::now()
+                        .duration_since(UNIX_EPOCH)
+                        .map_err(|_| "game_state_clock_unavailable")?
+                        .as_millis() as u64;
+                    GameState::from_worker(&value, session_id, now)
+                });
+                match state {
+                    Ok(value) => game_state = Some(value),
+                    Err(code) => {
+                        self.fail_game_observation(request.id, pending, code);
+                        return;
+                    }
+                }
+            }
+            if let Some(state) = &game_state {
+                let _game_control = self.game_control.lock().unwrap();
+                let _owner = self.owner.lock().unwrap();
+                let current = self.core.lock().unwrap().status();
+                if self.game_current(&pending)
+                    && current.epoch == request.id.epoch()
+                    && current.mode == Mode::Running
+                    && let Ok(projection) = SystemTime::now()
+                        .duration_since(UNIX_EPOCH)
+                        .map_err(|_| "game_state_clock_unavailable")
+                        .and_then(|now| state.projection(now.as_millis() as u64))
+                {
+                    game_memories = self.game_learning.lock().unwrap().observe(
+                        request.id.epoch(),
+                        pending.game_generation,
+                        session_id,
+                        &projection,
+                    );
+                    if let Some(frame) = &frame {
+                        game_memories.retain(|memory| {
+                            memory["action"]["width"] == frame.width()
+                                && memory["action"]["height"] == frame.height()
+                        });
+                    }
+                }
+            }
+            let mut feedback = self.game_feedback.lock().unwrap();
+            previous_action = feedback.as_ref().and_then(|record| {
+                game::scoped_feedback(
+                    record,
+                    request.id.epoch(),
+                    pending.game_generation,
+                    session_id,
+                )
+            });
+            if previous_action.is_none() {
+                *feedback = None;
+            }
         }
         loop {
+            // A role may be hidden after admission while an earlier turn is
+            // running. Recheck before every provider call, including tool
+            // follow-ups; discard this ticket without rerouting or retrying.
+            if pending.show
+                && !self
+                    .config
+                    .current_cast()
+                    .is_ok_and(|cast| cast[usize::from(pending.actor == Character::Pet)])
+            {
+                let _ = self.core.lock().unwrap().fail_model(request.id);
+                if let Some(reply) = pending.reply {
+                    let _ = reply.send(Err("character_not_visible"));
+                }
+                return;
+            }
+            if pending.autonomous
+                && !pending.game
+                && (pending.public_room.is_none()
+                    || self.active_public_room(request.id.epoch()) != pending.public_room)
+            {
+                let _ = self.core.lock().unwrap().fail_model(request.id);
+                return;
+            }
             if pending.game && !self.game_current(&pending) {
                 self.cancel_game_turn(request.id, pending);
                 return;
@@ -525,16 +873,68 @@ impl App {
                 self.fail_turn(request.id, pending, "game_plan_context_rejected");
                 return;
             }
-            let raw = match self.capability(
-                "provider.complete",
-                request.id.epoch(),
-                pending.actor,
-                json!({"body":body}),
-                PROVIDER_TIMEOUT,
-            ) {
+            if let Some(feedback) = &previous_action
+                && game::add_action_feedback(&mut body, feedback).is_err()
+            {
+                self.fail_turn(request.id, pending, "game_feedback_rejected");
+                return;
+            }
+            if let Some(state) = &game_state {
+                let result = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .map_err(|_| "game_state_clock_unavailable")
+                    .and_then(|now| state.augment(&mut body, now.as_millis() as u64));
+                if let Err(code) = result {
+                    self.fail_game_observation(request.id, pending, code);
+                    return;
+                }
+            }
+            game_learning::augment(&mut body, &game_memories);
+            let (result, yielded) = self.provider_call(&request, &pending, body);
+            if yielded && self.rpc.is_healthy() {
+                if !self.config.mock_provider {
+                    let completion = result
+                        .as_ref()
+                        .ok()
+                        .and_then(|raw| raw.get("completion"))
+                        .unwrap_or(&Value::Null);
+                    if crate::usage::record(
+                        &self.config.database,
+                        &self.boot,
+                        &format!(
+                            "{}:{}:{}",
+                            request.id.epoch(),
+                            request.id.ticket(),
+                            request.id.round()
+                        ),
+                        actor_name(pending.actor),
+                        completion,
+                    )
+                    .is_err()
+                    {
+                        eprintln!("usage_record_failed");
+                    }
+                }
+                let _ = self.core.lock().unwrap().fail_model(request.id);
+                self.planning_yields.fetch_add(1, Ordering::SeqCst);
+                eprintln!("GAME_PLAN_YIELDED audience_priority");
+                return; // No game input, speech, archive row or replay of this plan.
+            }
+            let raw = match result {
                 Ok(value) => value,
                 Err(code) => {
-                    self.fail_turn(request.id, pending, code);
+                    // Planning has not delivered any game input. A provider
+                    // failure can revoke game autonomy without silencing Pet.
+                    if pending.game && code == "rpc_provider_failed" {
+                        self.fail_game_observation(request.id, pending, code);
+                    } else if code == "rpc_provider_failed" {
+                        // A follow-up starts only after an accepted, matching tool
+                        // receipt. Discarding its missing reply does not replay that
+                        // confirmed action or make the other role unsafe to speak.
+                        self.skip_unusable_reply(request.id, pending, code);
+                    } else {
+                        self.fail_turn(request.id, pending, code);
+                    }
                     return;
                 }
             };
@@ -542,10 +942,38 @@ impl App {
                 self.fail_turn(request.id, pending, "invalid_provider_receipt");
                 return;
             };
+            if !self.config.mock_provider
+                && crate::usage::record(
+                    &self.config.database,
+                    &self.boot,
+                    &format!(
+                        "{}:{}:{}",
+                        request.id.epoch(),
+                        request.id.ticket(),
+                        request.id.round()
+                    ),
+                    actor_name(pending.actor),
+                    value,
+                )
+                .is_err()
+            {
+                eprintln!("usage_record_failed");
+            }
+            let mut recoverable_reply = false;
             let reply = match &mut thinking {
                 Some(session) => session
                     .parse_completion(request.id, value)
-                    .map_err(|_| "thinking_response_rejected"),
+                    .map_err(|error| {
+                        recoverable_reply = crate::thinking::recoverable_empty_final(error, value)
+                            || crate::thinking::recoverable_initial_invalid_tool_reply(
+                                &request, error, value,
+                            );
+                        eprintln!(
+                            "THINKING_REJECTION {}",
+                            crate::thinking::rejection_diagnostic(error, value)
+                        );
+                        error.code()
+                    }),
                 None => {
                     completion::parse_completion(value).map_err(|_| "provider_response_rejected")
                 }
@@ -553,7 +981,11 @@ impl App {
             let mut reply = match reply {
                 Ok(value) => value,
                 Err(code) => {
-                    self.fail_turn(request.id, pending, code);
+                    if recoverable_reply && self.rpc.is_healthy() {
+                        self.skip_unusable_reply(request.id, pending, code);
+                    } else {
+                        self.fail_turn(request.id, pending, code);
+                    }
                     return;
                 }
             };
@@ -577,9 +1009,9 @@ impl App {
                     self.fail_turn(request.id, pending, "game_commentary_rejected");
                     return;
                 }
-                if let Some((op, mut args)) = plan.action().to_rpc() {
+                let action_result = if let Some((op, mut args)) = plan.action().to_rpc() {
                     args["game_generation"] = json!(pending.game_generation);
-                    let action_result = {
+                    {
                         let state = self.core.lock().unwrap().status();
                         if !self.game_current(&pending)
                             || state.epoch != request.id.epoch()
@@ -595,11 +1027,35 @@ impl App {
                                 Duration::from_secs(12),
                             )
                         }
-                    };
-                    if let Err(code) = action_result {
-                        self.fail_turn(request.id, pending, code);
-                        return;
                     }
+                } else {
+                    Ok(json!({}))
+                };
+                if let Err(code) = self.record_game_action(
+                    request.id,
+                    &pending,
+                    frame,
+                    plan.action(),
+                    &action_result,
+                    (
+                        game_session.as_deref().unwrap_or(""),
+                        game_state.as_ref().map(|state| {
+                            // The sample was fresh before the model request. It is
+                            // retained as historical evidence, not a new live sample.
+                            state.evidence()
+                        }),
+                    ),
+                ) {
+                    self.fail_turn(request.id, pending, code);
+                    return;
+                }
+                if let Err(code) = action_result {
+                    self.fail_turn(request.id, pending, code);
+                    return;
+                }
+                if plan.commentary.is_empty() {
+                    self.finish_silent_game(request.id, pending);
+                    return;
                 }
                 reply = ModelReply::Final(plan.commentary);
             }
@@ -654,6 +1110,111 @@ impl App {
             }
         }
     }
+    fn skip_unusable_reply(&self, id: RequestId, pending: PendingTurn, code: &'static str) {
+        let _game_control = pending.game.then(|| self.game_control.lock().unwrap());
+        let _owner = self.owner.lock().unwrap();
+        let current = {
+            let mut core = self.core.lock().unwrap();
+            let state = core.status();
+            let current = state.epoch == id.epoch()
+                && state.mode == Mode::Running
+                && (!pending.game || self.game_current(&pending));
+            let released = core.fail_model(id).is_ok();
+            current && released
+        };
+        if !current {
+            if let Some(reply) = pending.reply {
+                let _ = reply.send(Err("generation_cancelled"));
+            }
+            return;
+        }
+        *self.last_error.lock().unwrap() = code;
+        if !self.rpc.is_healthy() {
+            let _ = self.control_locked(ControlAction::Pause);
+            self.running.store(false, Ordering::SeqCst);
+        } else {
+            let count = {
+                let mut failures = self.provider_failures.lock().unwrap();
+                let counter = &mut failures[usize::from(pending.actor == Character::Pet)];
+                *counter = counter.saturating_add(1).min(3);
+                *counter
+            };
+            eprintln!(
+                "PROVIDER_REPLY_DISCARDED {}",
+                json!({"actor":actor_name(pending.actor),"consecutive":count,"cause":code})
+            );
+            if count == 3 && pending.game {
+                *self.game_last_error.lock().unwrap() = code;
+                self.game_auto.store(false, Ordering::SeqCst);
+                *self.game_feedback.lock().unwrap() = None;
+                self.game_learning.lock().unwrap().clear();
+                let generation = self.game_generation.fetch_add(1, Ordering::SeqCst) + 1;
+                drop(_owner);
+                if !self.confirm_game_pause(id.epoch(), generation) {
+                    self.pause_failure_epoch("game_pause_failed", id.epoch());
+                }
+            }
+        }
+        // No answer, action, speech or memory is synthesized for this turn.
+        if let Some(reply) = pending.reply {
+            let _ = reply.send(Err(code));
+        }
+    }
+
+    fn confirm_game_pause(&self, epoch: u64, generation: u64) -> bool {
+        self.capability(
+            "game.control",
+            epoch,
+            Character::Main,
+            json!({"action":"pause","game_generation":generation}),
+            CAP_TIMEOUT,
+        )
+        .is_ok_and(|receipt| {
+            receipt.get("game_generation").and_then(Value::as_u64) == Some(generation)
+                && receipt.get("mode").and_then(Value::as_str) == Some("manual")
+        })
+    }
+
+    // A failed observation or provider plan has executed no game input this turn.
+    // Revoke only game autonomy, then require the worker's pause receipt before
+    // allowing audience replies and music to continue on the healthy transport.
+    fn fail_game_observation(&self, id: RequestId, pending: PendingTurn, code: &'static str) {
+        if !self.rpc.is_healthy() {
+            self.fail_turn(id, pending, code);
+            return;
+        }
+        let _game_control = self.game_control.lock().unwrap();
+        let generation = {
+            let _owner = self.owner.lock().unwrap();
+            let mut core = self.core.lock().unwrap();
+            let state = core.status();
+            let current = state.epoch == id.epoch()
+                && state.mode == Mode::Running
+                && pending.game
+                && self.game_current(&pending);
+            let released = core.fail_model(id).is_ok();
+            if !current || !released {
+                if let Some(reply) = pending.reply {
+                    let _ = reply.send(Err("generation_cancelled"));
+                }
+                return;
+            }
+            drop(core);
+            self.game_auto.store(false, Ordering::SeqCst);
+            *self.game_feedback.lock().unwrap() = None;
+            self.game_learning.lock().unwrap().clear();
+            *self.last_error.lock().unwrap() = code;
+            *self.game_last_error.lock().unwrap() = code;
+            self.game_generation.fetch_add(1, Ordering::SeqCst) + 1
+        };
+        let paused = self.confirm_game_pause(id.epoch(), generation);
+        if let Some(reply) = pending.reply {
+            let _ = reply.send(Err(code));
+        }
+        if !paused {
+            self.pause_failure_epoch("game_pause_failed", id.epoch());
+        }
+    }
     fn fail_turn(&self, id: RequestId, pending: PendingTurn, code: &'static str) {
         if pending.game && !self.game_current(&pending) {
             self.cancel_game_turn(id, pending);
@@ -695,11 +1256,18 @@ impl App {
                     Err(code) => Response::error(503, code),
                 },
                 "/broadcast/status" => match clock_seconds().and_then(|seconds| {
-                    let mut value = self
-                        .broadcast
-                        .lock()
-                        .unwrap()
-                        .public_status(seconds, &self.policy)?;
+                    let mut value = self.broadcast.lock().unwrap().public_status_with_tiers(
+                        seconds,
+                        &self.policy,
+                        self.config.gift_tiers,
+                    )?;
+                    if let Some(fields) =
+                        crate::usage::public_today(&self.config.database, &self.boot).as_object()
+                    {
+                        for (key, value_field) in fields {
+                            value["today"][key] = value_field.clone();
+                        }
+                    }
                     let (connection, heartbeat) = *self.broadcast_connection.lock().unwrap();
                     let effective = connection.with_freshness(heartbeat, seconds);
                     value["connection"] = json!(effective.connection_label());
@@ -719,10 +1287,16 @@ impl App {
                             "manual"
                         });
                         value["brain_backend"] = json!("rust");
+                        value["autonomy_last_error"] = json!(*self.game_last_error.lock().unwrap());
                         Response::ok(value)
                     }
                     Err(code) => Response::error(503, code),
                 },
+                "/game/state" => match self.query("game.state", Character::Main) {
+                    Ok(value) => Response::ok(value),
+                    Err(code) => Response::error(503, code),
+                },
+                "/game/experience" => Response::ok(self.game_learning.lock().unwrap().status()),
                 _ => Response::error(404, "unknown_route"),
             };
         }
@@ -918,6 +1492,7 @@ impl App {
                         autonomous: false,
                         game: false,
                         game_generation: 0,
+                        public_room: None,
                         reply: if sync { Some(sender) } else { None },
                     },
                 ) {
@@ -1001,6 +1576,8 @@ impl App {
                 let state = self.core.lock().unwrap().status();
                 self.game_auto.store(false, Ordering::SeqCst);
                 let generation = self.game_generation.fetch_add(1, Ordering::SeqCst) + 1;
+                *self.game_feedback.lock().unwrap() = None;
+                self.game_learning.lock().unwrap().clear();
                 if action == "resume" && state.mode != Mode::Running {
                     return Response::error(409, "resume_chat_before_game");
                 }
@@ -1023,10 +1600,38 @@ impl App {
                         {
                             return Response::error(503, "invalid_game_receipt");
                         }
+                        // A current generation alone does not prove recovery.
+                        // Keep the cause if the worker did not acknowledge the
+                        // explicitly requested game mode.
+                        let target_mode = if action == "resume" { "auto" } else { "manual" };
+                        if value.get("mode").and_then(Value::as_str) != Some(target_mode) {
+                            return Response::error(503, "invalid_game_receipt");
+                        }
+                        *self.game_last_error.lock().unwrap() = "";
+                        self.provider_failures.lock().unwrap()[0] = 0;
                         self.game_auto.store(action == "resume", Ordering::SeqCst);
                         Response::ok(value)
                     }
                     Err(code) => Response::error(409, code),
+                }
+            }
+            "/game/experience" => {
+                if body.as_object().unwrap().len() != 2 || body["action"] != "forget" {
+                    return Response::error(422, "invalid_game_memory_control");
+                }
+                let Some(id) = body["id"].as_i64().filter(|id| *id > 0) else {
+                    return Response::error(422, "invalid_game_memory_id");
+                };
+                // An in-flight plan may already contain this evidence. Revoke
+                // game autonomy first, rather than pretending SQL retracts it.
+                let _game_control = self.game_control.lock().unwrap();
+                let _owner = self.owner.lock().unwrap();
+                if self.game_auto.load(Ordering::SeqCst) {
+                    return Response::error(409, "game_pause_required");
+                }
+                match self.game_learning.lock().unwrap().forget(id) {
+                    Ok(forgotten) => Response::ok(json!({"forgotten":forgotten})),
+                    Err(code) => Response::error(503, code),
                 }
             }
             "/callback" => {
@@ -1060,11 +1665,29 @@ fn serve_connection(mut stream: TcpStream, app: Arc<App>) {
     app.connections.fetch_sub(1, Ordering::SeqCst);
 }
 
+// A successful autonomous admission yields the next shared idle slot to the
+// other actor. Eligibility, due times and all input/voice guards stay in the loop.
+#[derive(Default)]
+struct AutonomyRotation {
+    last: Option<usize>,
+}
+impl AutonomyRotation {
+    fn candidates(&self) -> [usize; 2] {
+        if self.last == Some(0) { [1, 0] } else { [0, 1] }
+    }
+    fn record(&mut self, index: usize, accepted: bool) {
+        if accepted {
+            self.last = Some(index);
+        }
+    }
+}
+
 fn conversation_loop(app: Arc<App>) {
     let mut due = [
         Instant::now() + app.config.autonomy[0].interval,
         Instant::now() + app.config.autonomy[1].interval,
     ];
+    let mut rotation = AutonomyRotation::default();
     while app.running.load(Ordering::SeqCst) {
         if !app.rpc.is_healthy() {
             app.pause_after_failure("capability_worker_unavailable");
@@ -1102,7 +1725,8 @@ fn conversation_loop(app: Arc<App>) {
             )) => {
                 let state = app.core.lock().unwrap().status();
                 if state.mode == Mode::Running && state.pending == 0 && !state.inflight {
-                    for (index, next) in due.iter_mut().enumerate() {
+                    for index in rotation.candidates() {
+                        let next = &mut due[index];
                         let settings = &app.config.autonomy[index];
                         if !settings.enabled || Instant::now() < *next {
                             continue;
@@ -1113,6 +1737,9 @@ fn conversation_loop(app: Arc<App>) {
                         } else {
                             Character::Pet
                         };
+                        if app.provider_circuit_open(actor) {
+                            continue;
+                        }
                         let Ok(cast) = app.config.current_cast() else {
                             continue;
                         };
@@ -1129,28 +1756,36 @@ fn conversation_loop(app: Arc<App>) {
                             *next = Instant::now() + Duration::from_secs(1);
                             continue;
                         }
+                        let public_room = app.active_public_room(state.epoch);
                         let is_game = index == 0 && app.game_auto.load(Ordering::SeqCst);
+                        if !is_game && public_room.is_none() {
+                            continue;
+                        }
                         let question = if is_game {
                             "继续根据当前画面推进店铺经营，只做一个可核验的小动作。"
                         } else {
                             "根据最近的公开交流，自然接一个话题；没有合适内容时简短回应即可。"
                         }
                         .to_string();
-                        let _ = app.admit(
-                            EventKind::Autonomous,
-                            PendingTurn {
-                                actor,
-                                username: "__autonomous__".into(),
-                                session: "__autonomous__".into(),
-                                question,
-                                speak: true,
-                                show: true,
-                                autonomous: true,
-                                game: is_game,
-                                game_generation: 0,
-                                reply: None,
-                            },
-                        );
+                        let accepted = app
+                            .admit(
+                                EventKind::Autonomous,
+                                PendingTurn {
+                                    actor,
+                                    username: "__autonomous__".into(),
+                                    session: "__autonomous__".into(),
+                                    question,
+                                    speak: true,
+                                    show: true,
+                                    autonomous: true,
+                                    game: is_game,
+                                    game_generation: 0,
+                                    public_room,
+                                    reply: None,
+                                },
+                            )
+                            .is_ok();
+                        rotation.record(index, accepted);
                         break;
                     }
                 }
@@ -1201,6 +1836,13 @@ pub fn run(mut config: HostConfig) -> Result<(), Box<dyn std::error::Error>> {
         .with_history_search(HistorySearch::open_existing(&config.database)?);
     core.attach_memory_engine(memory)?;
     let broadcast = BroadcastStore::open_existing(&config.database)?;
+    let game_learning = GameLearning::open(
+        &config.database,
+        config.runtime_storage_enabled
+            && config.actor_memory[0].enabled
+            && config.actor_memory[0].persist
+            && !config.mock_provider,
+    )?;
     let mut command = Command::new(&config.python);
     command
         .current_dir(&config.root)
@@ -1252,15 +1894,22 @@ pub fn run(mut config: HostConfig) -> Result<(), Box<dyn std::error::Error>> {
         worker: Mutex::new(worker),
         owner: Mutex::new(()),
         game_control: Mutex::new(()),
+        game_state_read: Mutex::new(()),
         pending: Mutex::new(HashMap::new()),
         running: AtomicBool::new(true),
         game_auto: AtomicBool::new(false),
+        game_last_error: Mutex::new(""),
         memory_degraded: AtomicBool::new(false),
         game_generation: AtomicU64::new(0),
+        game_feedback: Mutex::new(None),
+        game_learning: Mutex::new(game_learning),
         started: Instant::now(),
         last_error: Mutex::new(""),
+        provider_failures: Mutex::new([0; 2]),
+        game_planning: Mutex::new(None),
+        planning_yields: AtomicU64::new(0),
         connections: AtomicUsize::new(0),
-        recent: Mutex::new([VecDeque::new(), VecDeque::new()]),
+        room_context: Mutex::new(RoomContext::default()),
         broadcast: Mutex::new(broadcast),
         broadcast_connection: Mutex::new((FeedConnection::Disconnected, 0)),
     });
@@ -1304,4 +1953,24 @@ pub fn run(mut config: HostConfig) -> Result<(), Box<dyn std::error::Error>> {
         let _ = source.join();
     }
     Err(io::Error::other("capability_owner_stopped").into())
+}
+
+#[cfg(test)]
+mod autonomy_fairness_tests {
+    use super::*;
+    #[test]
+    fn equal_due_autonomy_rotates_only_after_successful_admission() {
+        let mut rotation = AutonomyRotation::default();
+        assert_eq!(rotation.candidates(), [0, 1]);
+        rotation.record(0, false);
+        assert_eq!(rotation.candidates(), [0, 1]);
+        for expected in [0, 1, 0, 1] {
+            // Both due/eligible after speech drains, regardless of their reset due timestamps.
+            assert_eq!(rotation.candidates()[0], expected);
+            rotation.record(expected, true);
+            let next = rotation.candidates();
+            rotation.record(next[0], false);
+            assert_eq!(rotation.candidates(), next);
+        }
+    }
 }

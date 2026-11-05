@@ -34,6 +34,15 @@ def test_only_bounded_pointer_requests_are_allowed(helper, value):
         helper.validate_request(value, 960, 540)
 
 
+def test_right_click_has_only_bounded_integer_coordinates(helper):
+    request = {'op': 'right_click', 'x': 959, 'y': 539}
+    assert helper.validate_request(request, 960, 540) == request
+    for changed in ({'x': 960}, {'x': True}, {'x': 1.5}, {'y': -1},
+                    {'button': 273}, {'key': 'CTRL'}, {'modifiers': []}, {'duration_ms': 100}):
+        with pytest.raises(ValueError):
+            helper.validate_request({**request, **changed}, 960, 540)
+
+
 class FakeEI:
     """Models asynchronous device/PONG events; never calls a native input API."""
     def __init__(self):
@@ -92,17 +101,18 @@ def client(helper, fake):
         peer.close()
 
 
-def test_click_requires_matching_pong_for_every_frame_and_stops_before_unref(helper, monkeypatch):
+@pytest.mark.parametrize(('operation', 'button'), [('click', 272), ('right_click', 273)])
+def test_click_requires_matching_pong_for_every_frame_and_stops_before_unref(helper, monkeypatch, operation, button):
     fake = FakeEI()
     waits = []
     monkeypatch.setattr(helper.time, 'sleep', waits.append)
     pointer = client(helper, fake)
     try:
-        pointer.perform({'op': 'click', 'x': 809, 'y': 448}, lambda _: None)
+        pointer.perform({'op': operation, 'x': 809, 'y': 448}, lambda _: None)
     finally:
         pointer.close()
     buttons = [args for name, args in fake.calls if name == 'ei_device_button_button']
-    assert [args[1:] for args in buttons] == [(272, True), (272, False)]
+    assert [args[1:] for args in buttons] == [(button, True), (button, False)]
     assert waits == [.12, .25]
     names = [name for name, _ in fake.calls]
     assert names.count('ei_ping') == 5  # start, move, press, release, stop
@@ -110,18 +120,19 @@ def test_click_requires_matching_pong_for_every_frame_and_stops_before_unref(hel
     assert not pointer.held and pointer.context is None
 
 
-def test_cancel_during_pressed_frame_still_releases_left_button_and_stops(helper, monkeypatch):
+@pytest.mark.parametrize(('operation', 'button'), [('click', 272), ('right_click', 273)])
+def test_cancel_during_pressed_frame_still_releases_actual_button_and_stops(helper, monkeypatch, operation, button):
     fake = FakeEI()
     fake.interrupt_press = True
     monkeypatch.setattr(helper.time, 'sleep', lambda _: None)
     pointer = client(helper, fake)
     with pytest.raises(InterruptedError, match='cancel while held'):
         try:
-            pointer.perform({'op': 'click', 'x': 809, 'y': 448}, lambda _: None)
+            pointer.perform({'op': operation, 'x': 809, 'y': 448}, lambda _: None)
         finally:
             pointer.close()
-    buttons = [args[2] for name, args in fake.calls if name == 'ei_device_button_button']
-    assert buttons == [True, False]
+    buttons = [args[1:] for name, args in fake.calls if name == 'ei_device_button_button']
+    assert buttons == [(button, True), (button, False)]
     assert any(name == 'ei_device_stop_emulating' for name, _ in fake.calls)
     assert pointer.context is None
 
@@ -168,21 +179,23 @@ def test_endpoint_peer_must_be_the_recorded_compositor(helper, tmp_path):
         child.wait(timeout=3)
 
 
-def test_cancel_at_native_press_return_cannot_skip_button_neutralization(helper, monkeypatch):
+@pytest.mark.parametrize(('operation', 'button'), [('click', 272), ('right_click', 273)])
+def test_cancel_at_native_press_return_cannot_skip_button_neutralization(helper, monkeypatch, operation, button):
     fake = FakeEI()
     fake.interrupt_button = True
     monkeypatch.setattr(helper.time, 'sleep', lambda _: None)
     pointer = client(helper, fake)
     with pytest.raises(InterruptedError, match='native press'):
         try:
-            pointer.perform({'op': 'click', 'x': 809, 'y': 448}, lambda _: None)
+            pointer.perform({'op': operation, 'x': 809, 'y': 448}, lambda _: None)
         finally:
             pointer.close()
-    assert [args[2] for name, args in fake.calls if name == 'ei_device_button_button'] == [True, False]
+    assert [args[1:] for name, args in fake.calls if name == 'ei_device_button_button'] == [(button, True), (button, False)]
     assert not pointer.held and pointer.context is None
 
 
-def test_refused_prepress_checkpoint_never_sends_a_button(helper, monkeypatch):
+@pytest.mark.parametrize('operation', ['click', 'right_click'])
+def test_refused_prepress_checkpoint_never_sends_a_button(helper, monkeypatch, operation):
     fake = FakeEI()
     monkeypatch.setattr(helper.time, 'sleep', lambda _: None)
     pointer = client(helper, fake)
@@ -193,7 +206,7 @@ def test_refused_prepress_checkpoint_never_sends_a_button(helper, monkeypatch):
             raise helper.InputRefused('new popup')
     with pytest.raises(helper.InputRefused):
         try:
-            pointer.perform({'op': 'click', 'x': 809, 'y': 448}, permit)
+            pointer.perform({'op': operation, 'x': 809, 'y': 448}, permit)
         finally:
             pointer.close()
     assert checkpoints == ['before_move', 'before_press']

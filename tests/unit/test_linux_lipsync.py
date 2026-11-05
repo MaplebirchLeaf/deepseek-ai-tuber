@@ -6,7 +6,8 @@ from utils.audio_handle.linux_lipsync import PlaybackMeter
 
 
 @pytest.mark.parametrize('speaker', [None, 'pet'])
-def test_meter_pause_and_stop(tmp_path, speaker):
+@pytest.mark.parametrize('playback_id', [None, 'a'*32])
+def test_meter_pause_and_stop(tmp_path, speaker, playback_id):
     import pygame
     import numpy as np
 
@@ -21,6 +22,7 @@ def test_meter_pause_and_stop(tmp_path, speaker):
         channel.play(sound)
         path = tmp_path / "mouth.json"
         kwargs = {} if speaker is None else {'speaker': speaker}
+        if playback_id is not None: kwargs['playback_id'] = playback_id
         meter = PlaybackMeter(sound, channel, path, **kwargs)
         meter.start()
         try:
@@ -32,7 +34,7 @@ def test_meter_pause_and_stop(tmp_path, speaker):
             channel.pause()
             time.sleep(.12)
             assert json.loads(path.read_text())["peak"] == 0
-            assert json.loads(path.read_text())["session_count"] == 0
+            assert json.loads(path.read_text())["session_count"] == (1 if playback_id else 0)
             meter.paused = False
             channel.unpause()
             time.sleep(.12)
@@ -44,5 +46,6 @@ def test_meter_pause_and_stop(tmp_path, speaker):
         assert state["peak"] == 0
         assert state["session_count"] == 0
         assert state["speaker"] == (speaker or 'main')
+        assert state.get('playback_id') == playback_id
     finally:
         pygame.mixer.quit()

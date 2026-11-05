@@ -117,7 +117,7 @@ def test_rust_actor_limits_headers_methods_and_event_persistence(storage, tmp_pa
 def test_rust_crash_falls_back_with_state_and_monotonic_sequences(storage, tmp_path):
     service = rust_service()
     try:
-        request(service, '/send_message', content='故障前', speaker='pet')
+        request(service, '/send_message', content='故障前', speaker='pet', playback_id='a'*32)
         request(service, '/thinking', on=1, actor='pet')
         request(service, '/effect', name='nod', actor='pet')
         request(service, '/interaction', kind='comment', text='保留互动')
@@ -125,6 +125,7 @@ def test_rust_crash_falls_back_with_state_and_monotonic_sequences(storage, tmp_p
         wait_for(lambda: service.backend == 'python')
         value = request(service, '/state')[2]
         assert value['id'] == value['effect_seq'] == 1
+        assert value['playback_id'] == 'a'*32
         assert value['thinking_actor'] == 'pet' and value['thinking'] is True
         assert value['interactions'][0]['id'] == 1
         assert request(service, '/send_message', content='回退后', speaker='main')[2]['id'] == 2
@@ -133,6 +134,7 @@ def test_rust_crash_falls_back_with_state_and_monotonic_sequences(storage, tmp_p
         time.sleep(.05)
         final = request(service, '/state')[2]
         assert final['text'] == '回退后' and final['id'] == final['effect_seq'] == 2
+        assert 'playback_id' not in final
         assert final['interactions'][-1]['id'] == 2
         assert json.loads((tmp_path / 'caption-last.json').read_text())['id'] == 2
     finally:
@@ -148,6 +150,23 @@ def test_concurrent_rust_captions_publish_the_latest_complete_json(storage, tmp_
         value = request(service, '/state')[2]
         assert value['id'] == 24
         assert json.loads((tmp_path / 'caption-last.json').read_text()) == {key:value[key] for key in ('id','text','at','speaker')}
+    finally:
+        service.close()
+
+
+@pytest.mark.parametrize('backend', ['python', 'rust'])
+def test_caption_playback_identity_is_optional_validated_and_replaced(storage, tmp_path, backend):
+    service = rust_service() if backend == 'rust' else StageSignals(port=0)
+    try:
+        identity = '0123456789abcdef'*2
+        assert request(service, '/send_message', content='hello', speaker='pet', playback_id=identity)[0] == 200
+        assert request(service, '/state')[2]['playback_id'] == identity
+        assert json.loads((tmp_path/'caption-last.json').read_text())['playback_id'] == identity
+        for bad in ['a'*31, 'A'*32, 'g'*32, 'a'*33, '../private']:
+            assert request(service, '/send_message', content='bad', playback_id=bad)[0] == 400
+            assert request(service, '/state')[2]['id'] == 1
+        assert request(service, '/send_message', content='')[0] == 200
+        assert 'playback_id' not in request(service, '/state')[2]
     finally:
         service.close()
 
@@ -230,7 +249,7 @@ def test_mouth_route_has_bounded_schema_and_never_serves_other_files(storage, tm
     path = '/out/songroom/mouth.json'
     try:
         value = {'peak': .25, 'session_count': 1, 'speaker': 'pet', 'updated_at': 123.4,
-                 'source_pid': 123, 'source': 'linux-pygame-pcm-estimate'}
+                 'source_pid': 123, 'source': 'linux-pygame-pcm-estimate', 'playback_id': 'a'*32}
         mouth.write_text(json.dumps(value))
         code, headers, received = request(service, path, origin='http://localhost:12345')
         assert code == 200 and received == value
@@ -238,7 +257,8 @@ def test_mouth_route_has_bounded_schema_and_never_serves_other_files(storage, tm
         assert headers['Cache-Control'] == 'no-store'
         assert request(service, path, origin='https://evil.test')[0] == 403
         for raw in ('{invalid', json.dumps({'peak': .2, 'api_key':'never-serve'}),
-                    json.dumps({'peak':float('nan')}), 'x'*16385):
+                    json.dumps({'peak':float('nan')}), 'x'*16385,
+                    *[json.dumps({'peak':0, 'playback_id':bad}) for bad in [None, True, 'A'*32, 'a'*31, 'a'*33]]):
             mouth.write_text(raw)
             assert request(service, path)[0] == 503
         mouth.unlink()

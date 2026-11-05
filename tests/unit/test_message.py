@@ -65,6 +65,14 @@ def test_playback_entry_omits_the_queue_position_when_the_source_has_none():
     assert entry["voice_path"] == "data/qa/a.mp3"
 
 
+def test_song_playback_carries_only_known_song_origins():
+    message={'type':'song','content':'out/song.mp3'}
+    for origin in ('request','recommendation'):
+        assert build_playback({**message,'song_origin':origin},message['content'])['song_origin']==origin
+    assert 'song_origin' not in build_playback({**message,'song_origin':'untrusted'},message['content'])
+    assert 'song_origin' not in build_playback({**message,'type':'local_qa_audio','song_origin':'recommendation'},message['content'])
+
+
 def test_playback_routes_only_a_single_known_speaker():
     message = {'type': 'local_qa_audio', 'content': '小肥鱼回应', 'speaker': 'pet'}
     assert build_playback(message, 'out/a.wav')['speaker'] == 'pet'

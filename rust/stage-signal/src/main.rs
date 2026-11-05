@@ -1,4 +1,4 @@
-//! Optional loopback stage signals; the existing Python core still owns LLM/audio.
+//! Loopback presentation signals for the Rust core and existing Python media player.
 mod assets;
 mod events;
 
@@ -16,6 +16,8 @@ struct State {
     thinking: bool,
     thinking_at: f64,
     thinking_actor: String,
+    thinking_order: Option<u64>,
+    thinking_orders: HashMap<String, u64>,
     effect: Value,
     interactions: VecDeque<Value>,
     interaction_seq: u64,
@@ -27,6 +29,8 @@ impl Default for State {
             thinking: false,
             thinking_at: 0.0,
             thinking_actor: "main".into(),
+            thinking_order: None,
+            thinking_orders: HashMap::new(),
             effect: json!({"name":"","seq":0,"at":0,"actor":"both"}),
             interactions: VecDeque::new(),
             interaction_seq: 0,
@@ -98,6 +102,12 @@ fn field(query: &HashMap<String, String>, key: &str, default: &str, limit: usize
         .take(limit)
         .collect()
 }
+fn valid_playback_id(value: &str) -> bool {
+    value.len() == 32
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+}
 fn respond(stream: &mut TcpStream, status: u16, data: Value, origin: &str, head: bool) {
     let raw = serde_json::to_vec(&data).unwrap();
     let label = match status {
@@ -154,6 +164,7 @@ fn mouth_snapshot(output: &Path) -> Result<Value, u16> {
                 }
             }
             "speaker" if matches!(value.as_str(), Some("main" | "pet")) => {}
+            "playback_id" if value.as_str().is_some_and(valid_playback_id) => {}
             "source"
                 if matches!(
                     value.as_str(),
@@ -191,8 +202,15 @@ fn route(
     let timestamp = now();
     let result = match path {
         "/send_message" => {
+            let playback_id = params.get("playback_id");
+            if playback_id.is_some_and(|value| !valid_playback_id(value)) {
+                return Err(400);
+            }
             let id = state.caption["id"].as_u64().unwrap() + 1;
             state.caption = json!({"id":id,"text":field(params,"content","",1000),"at":timestamp,"speaker":actor});
+            if let Some(playback_id) = playback_id {
+                state.caption["playback_id"] = json!(playback_id);
+            }
             let mut event = state.caption.clone();
             event["event"] = json!("CAPTION_RECEIVED");
             (
@@ -201,6 +219,30 @@ fn route(
             )
         }
         "/thinking" => {
+            let order = params
+                .get("order")
+                .map(|value| {
+                    if value.is_empty() || !value.bytes().all(|byte| byte.is_ascii_digit()) {
+                        return Err(400u16);
+                    }
+                    value.parse::<u64>().map_err(|_| 400u16)
+                })
+                .transpose()?;
+            // Late HTTP requests must not undo a newer owner/epoch, including a
+            // switch to the other actor. Legacy senders cannot overwrite an
+            // actor once its owned worker has entered ordered mode.
+            if (order.is_none() && state.thinking_orders.contains_key(&actor))
+                || order
+                    .is_some_and(|order| state.thinking_orders.values().any(|seen| order <= *seen))
+            {
+                return Ok((
+                    json!({"code":200,"thinking":state.thinking,"applied":false}),
+                    None,
+                ));
+            }
+            if let Some(order) = order {
+                state.thinking_orders.insert(actor.clone(), order);
+            }
             let on = matches!(
                 params.get("on").map(String::as_str).unwrap_or("0"),
                 "1" | "true" | "True"
@@ -208,12 +250,13 @@ fn route(
             state.thinking = on;
             state.thinking_at = timestamp;
             state.thinking_actor = actor;
-            (
-                json!({"code":200,"thinking":on}),
-                Some(
-                    json!({"event":"THINKING","on":on,"at":timestamp,"actor":state.thinking_actor}),
-                ),
-            )
+            state.thinking_order = order;
+            let mut event =
+                json!({"event":"THINKING","on":on,"at":timestamp,"actor":state.thinking_actor});
+            if let Some(order) = order {
+                event["order"] = json!(order.to_string());
+            }
+            (json!({"code":200,"thinking":on}), Some(event))
         }
         "/effect" => {
             let name = field(params, "name", "clap", 96);
@@ -247,6 +290,7 @@ fn route(
             let mut data = state.caption.clone();
             data["thinking"] = json!(state.thinking && timestamp - state.thinking_at < 25.0);
             data["thinking_actor"] = json!(state.thinking_actor);
+            data["thinking_order"] = json!(state.thinking_order.map(|order| order.to_string()));
             data["thinking_age"] = if state.thinking_at == 0.0 {
                 Value::Null
             } else {
@@ -536,6 +580,81 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn ordered_thinking_rejects_late_completion_and_legacy_overwrite() {
+        let state = Mutex::new(State::default());
+        assert!(
+            route("/thinking", &query("on=1&actor=main"), &state)
+                .unwrap()
+                .1
+                .is_some()
+        );
+        let event = route("/thinking", &query("on=0&actor=main&order=20"), &state)
+            .unwrap()
+            .1
+            .unwrap();
+        assert_eq!(event["order"], "20");
+        for params in [
+            "on=1&actor=main&order=19",
+            "on=1&actor=main&order=20",
+            "on=1&actor=main",
+        ] {
+            assert!(
+                route("/thinking", &query(params), &state)
+                    .unwrap()
+                    .1
+                    .is_none()
+            );
+            assert_eq!(
+                route("/state", &query(""), &state).unwrap().0["thinking"],
+                false
+            );
+        }
+        route("/thinking", &query("on=1&actor=pet&order=22"), &state).unwrap();
+        assert!(
+            route("/thinking", &query("on=0&actor=main&order=21"), &state)
+                .unwrap()
+                .1
+                .is_none()
+        );
+        let snapshot = route("/state", &query(""), &state).unwrap().0;
+        assert_eq!(snapshot["thinking_actor"], "pet");
+        assert_eq!(snapshot["thinking"], true);
+        assert_eq!(snapshot["thinking_order"], "22");
+    }
+    #[test]
+    fn ordered_thinking_u64_is_lossless_and_invalid_orders_have_no_side_effects() {
+        let state = Mutex::new(State::default());
+        for order in ["true", "false", "-1", "+1", "1.5", "18446744073709551616"] {
+            assert_eq!(
+                route(
+                    "/thinking",
+                    &query(&format!("on=1&actor=main&order={order}")),
+                    &state
+                )
+                .unwrap_err(),
+                400
+            );
+        }
+        assert_eq!(
+            route("/thinking", &query("on=1&actor=both&order=1"), &state).unwrap_err(),
+            400
+        );
+        assert_eq!(
+            route("/state", &query(""), &state).unwrap().0["thinking"],
+            false
+        );
+        route(
+            "/thinking",
+            &query("on=1&actor=main&order=18446744073709551615"),
+            &state,
+        )
+        .unwrap();
+        assert_eq!(
+            route("/state", &query(""), &state).unwrap().0["thinking_order"],
+            "18446744073709551615"
+        );
+    }
     #[test]
     fn thinking_timestamp_is_captured_after_acquiring_state_lock() {
         let state = Arc::new(Mutex::new(State::default()));

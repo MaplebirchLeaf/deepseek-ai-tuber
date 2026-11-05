@@ -39,6 +39,10 @@ def receipt():return {'connection':'live','source_instance':'fixture','room_key'
 class ConnectorTest(unittest.TestCase):
     def setUp(self):
         self.f=Fixture();FakeProcess.requests=[];FakeProcess.replies=[];FakeProcess.envs=[]
+        self.display_patch=patch('tools.companion_local.client.display_environment',return_value={
+            'DISPLAY':':7','XAUTHORITY':'/fixture/auth.current-boot',
+            'WAYLAND_DISPLAY':'wayland-fixture','XDG_RUNTIME_DIR':'/run/user/1000'})
+        self.display_lookup=self.display_patch.start();self.addCleanup(self.display_patch.stop)
     def tearDown(self):self.f.close()
     def source(self):return CompanionEvents(self.f.root,self.f.config)
     def test_disabled_does_not_read_files_or_launch_anything(self):
@@ -64,6 +68,18 @@ class ConnectorTest(unittest.TestCase):
             with patch('tools.companion_local.client.app_running',return_value=True),patch('subprocess.Popen',FakeProcess):self.assertEqual(self.source().poll(),disconnected())
     def test_no_running_official_app_never_launches_wine(self):
         with patch('tools.companion_local.client.app_running',return_value=False),patch('subprocess.Popen',side_effect=AssertionError('no child')):self.assertEqual(self.source().poll(),disconnected())
+    def test_stale_runtime_display_is_replaced_by_actual_main_display(self):
+        runtime=json.loads(self.f.env.read_text());runtime.update(DISPLAY='',XAUTHORITY='/stale/auth',WAYLAND_DISPLAY='stale-wayland')
+        self.f.env.write_text(json.dumps(runtime));FakeProcess.replies=[PROBE,receipt()]
+        with patch('tools.companion_local.client.app_running',return_value=True),patch('subprocess.Popen',FakeProcess):
+            self.assertEqual(self.source().poll(),receipt())
+        for env in FakeProcess.envs:
+            self.assertEqual(env['DISPLAY'],':7');self.assertEqual(env['XAUTHORITY'],'/fixture/auth.current-boot')
+            self.assertEqual(env['WAYLAND_DISPLAY'],'wayland-fixture')
+    def test_invalid_or_ambiguous_display_never_launches_transport(self):
+        self.display_lookup.side_effect=ValueError('no unique main display')
+        with patch('tools.companion_local.client.app_running',return_value=True),patch('subprocess.Popen',side_effect=AssertionError('no child')):
+            self.assertEqual(self.source().poll(),disconnected())
     def test_timeout_has_no_retry_and_fixed_disconnected_result(self):
         FakeProcess.replies=[subprocess.TimeoutExpired('fixed-transport',0.5)]
         with patch('tools.companion_local.client.app_running',return_value=True),patch('subprocess.Popen',FakeProcess):self.assertEqual(self.source().poll(),disconnected())

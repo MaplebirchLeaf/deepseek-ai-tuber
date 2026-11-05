@@ -13,7 +13,7 @@ from utils.audio import Audio
 CONFIG = {
     "play_audio": {"out_path": "out", "player": "pygame", "enable": True},
     "filter": {
-        "priority_mapping": {"gift": 10, "comment": 5, "reread": 3, "schedule": 10},
+        "priority_mapping": {"reread_top_priority": 100, "gift": 10, "comment": 5, "reread": 3, "schedule": 10, "idle_time_task": 1},
         "message_queue_max_len": 5,
         "voice_tmp_path_queue_max_len": 3,
         "voice_tmp_path_queue_min_start_play": 0,
@@ -63,6 +63,24 @@ def test_equal_priority_keeps_arrival_order(audio):
     audio.data_priority_insert("等待合成消息", msg("schedule", "同级的定时任务"))
 
     assert [m["content"] for m in Audio.message_queue] == ["先到的礼物", "同级的定时任务"]
+
+def test_audience_reply_discards_only_waiting_game_commentary_and_rejects_its_late_tts(audio):
+    audio.capability_mode=True
+    background={'type':'idle_time_task','content_type':'reread','_speech_background':True,
+                'content':'旧游戏解说','username':'main'}
+    audio.audio_synthesis(background)
+    late=dict(background,voice_path='late-game.wav')
+    earlier={'type':'reread_top_priority','content':'先来的观众','username':'main'}
+    Audio.message_queue.insert(0,earlier)
+    Audio.voice_tmp_path_queue[:]=[dict(late),{'type':'reread_top_priority','content':'正在排队的观众','voice_path':'viewer.wav'},
+                                  {'type':'song','content':'音乐','voice_path':'music.wav'}]
+    audio.stop_current_audio=lambda *args,**kwargs:pytest.fail('must not interrupt current speech')
+    audio.audio_synthesis({'type':'reread_top_priority','content':'新观众回复','username':'main'})
+    assert [item['content']for item in Audio.message_queue]==['先来的观众','新观众回复']
+    assert [item['voice_path']for item in Audio.voice_tmp_path_queue]==['viewer.wav','music.wav']
+    assert not audio.game_message_is_current(late)
+    assert audio.data_priority_insert('待播放音频列表',late)['code']!=200
+    assert all(item.get('voice_path')!='late-game.wav'for item in Audio.voice_tmp_path_queue)
 
 
 def test_full_queue_discards_the_new_coming(audio):

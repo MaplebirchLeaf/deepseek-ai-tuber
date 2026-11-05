@@ -5,7 +5,10 @@ use serde_json::{Value, json};
 use std::fs;
 use std::path::PathBuf;
 use std::process::Command;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{
+    atomic::{AtomicU64, Ordering},
+    mpsc,
+};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -65,6 +68,8 @@ for line in sys.stdin:
         emit(value)
     elif mode == 'pending':
         pass
+    elif mode == 'classified_error':
+        emit({'protocol':1,'rpc_id':request['rpc_id'],'ok':False,'error':request['reason']})
     elif mode == 'error' and request['op'] == 'reject':
         emit({'protocol':1,'rpc_id':request['rpc_id'],'ok':False,'error':'not_ready'})
     else:
@@ -125,6 +130,60 @@ impl Drop for Fixture {
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(&self.0);
     }
+}
+
+#[test]
+fn queued_notification_precedes_cancellation_in_the_single_pipe_fifo() {
+    let fixture = Fixture::new();
+    let worker = fixture.spawn("concurrent", true);
+    let client = worker.client();
+    let cancel_client = client.clone();
+    let (queued, observed) = mpsc::channel();
+    let cancel = thread::spawn(move || {
+        observed.recv_timeout(WAIT).unwrap();
+        cancel_client
+            .call("cancel", json!({"target":"unique-planning-id"}), WAIT)
+            .unwrap()
+    });
+    let plan = client
+        .call_with_queued(
+            "provider",
+            json!({"planning_id":"unique-planning-id"}),
+            WAIT,
+            || {
+                queued.send(()).unwrap();
+            },
+        )
+        .unwrap();
+    let cancelled = cancel.join().unwrap();
+    assert_eq!(plan["rpc_id"], "r1");
+    assert_eq!(cancelled["rpc_id"], "r2");
+    assert_eq!(fs::read_to_string(fixture.marker()).unwrap(), "r1\nr2\n");
+    assert!(client.is_healthy());
+}
+
+#[test]
+fn invalid_or_closed_requests_never_publish_a_queued_notification() {
+    let fixture = Fixture::new();
+    let worker = fixture.spawn("echo", true);
+    let client = worker.client();
+    let mut notified = false;
+    assert_eq!(
+        client.call_with_queued("bad\noperation", json!({}), WAIT, || notified = true),
+        Err(RpcError::InvalidRequest)
+    );
+    assert!(!notified);
+    assert_eq!(
+        client.call_with_queued("echo", Value::Null, WAIT, || notified = true),
+        Err(RpcError::InvalidRequest)
+    );
+    assert!(!notified);
+    drop(worker);
+    assert_eq!(
+        client.call_with_queued("echo", json!({}), WAIT, || notified = true),
+        Err(RpcError::Closed)
+    );
+    assert!(!notified);
 }
 
 #[test]
@@ -368,4 +427,25 @@ fn spawn_errors_do_not_disclose_the_worker_path() {
     };
     assert_eq!(error, RpcError::SpawnFailed);
     assert!(!error.to_string().contains("PRIVATE_WORKER"));
+}
+
+#[test]
+fn known_worker_failure_codes_remain_diagnostic_without_echoing_arbitrary_text() {
+    let fixture = Fixture::new();
+    let worker = fixture.spawn("classified_error", false);
+    let client = worker.client();
+    for (reason, expected) in [
+        ("provider_failed", "rpc_provider_failed"),
+        ("provider_unconfigured", "rpc_provider_unconfigured"),
+        ("invalid_provider_request", "rpc_invalid_provider_request"),
+        ("game_failed", "rpc_game_failed"),
+        ("synthesis_failed", "rpc_synthesis_failed"),
+        ("private_body", "rpc_worker_rejected"),
+    ] {
+        let error = client
+            .call("reject", json!({"reason":reason}), WAIT)
+            .unwrap_err();
+        assert_eq!(error.code(), expected);
+        assert!(client.is_healthy());
+    }
 }

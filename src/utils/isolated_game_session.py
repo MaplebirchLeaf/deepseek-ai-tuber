@@ -240,8 +240,10 @@ class IsolatedGameSession:
         if op == 'release':
             self.close()
             return {'released': True, 'session_closed': True}
-        if op not in ('observe', 'move', 'click', 'drag'):
-            raise ValueError('仅支持observe/move/click/drag/release。')
+        if op not in ('observe', 'move', 'click', 'right_click', 'drag'):
+            raise ValueError('仅支持observe/move/click/right_click/drag/release。')
+        if op == 'right_click' and self.status().get('backend') != 'gamescope':
+            raise RuntimeError('右键只支持私有Gamescope游戏会话。')
         with self._io:
             if self._stopped.is_set() or self._input_revoked.is_set() or not self.ready:
                 raise RuntimeError('隔离会话未就绪或已经停止。')

@@ -20,6 +20,7 @@ import time
 from project_paths import ROOT
 from utils.isolated_game_session import SDK_VERSION, _process_start
 from utils.gamescope_session import GamescopeSession
+from utils.game_audio import GameAudioPolicy
 
 APP_ID = 4348910
 MAX_REQUEST = 4096
@@ -317,9 +318,12 @@ class GameControl:
     def dispatch(self, request):
         op = request.get('op')
         fields = {'status': (), 'observe': (), 'estop': (), 'move': ('x', 'y'), 'click': ('x', 'y'),
+                  'right_click': ('x', 'y'),
                   'drag': ('fromX', 'fromY', 'toX', 'toY', 'duration_ms')}
         if not isinstance(op, str) or op not in fields or set(request) - {'op', *fields[op]}:
             raise ValueError('invalid request')
+        if op == 'right_click' and self._session_status().get('backend') != 'gamescope':
+            raise ValueError('right_click requires private Gamescope')
         parameters = {key: value for key, value in request.items() if key != 'op'}
         expected = set(fields[op]) - ({'duration_ms'} if op == 'drag' else set())
         if not expected <= parameters.keys():
@@ -473,8 +477,10 @@ class ControlHandler(socketserver.StreamRequestHandler):
             pass
 
 
-def client_request(op, *, state_dir=None, **parameters):
+def client_request(op, *, state_dir=None, timeout=8, **parameters):
     try:
+        if type(timeout) not in (int, float) or not 0.1 <= timeout <= 8:
+            raise ValueError("控制连接等待时间无效。")
         directory = private_directory(state_dir)
         path = directory / 'control.sock'
         info = path.lstat()
@@ -484,7 +490,7 @@ def client_request(op, *, state_dir=None, **parameters):
         if len(raw) > MAX_REQUEST:
             raise ValueError('控制请求过大。')
         with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as connection:
-            connection.settimeout(8)
+            connection.settimeout(timeout)
             connection.connect(str(path))
             if peer_uid(connection) != os.getuid():
                 raise ControlError('控制服务不属于当前用户。')
@@ -514,6 +520,10 @@ def run_game(arguments, *, state_dir=None, sdk_root=None, width=1280, height=720
         session = session_factory(sdk_root=discover_sdk(sdk_root),
                                   state_dir=directory / ('session-' + secrets.token_hex(8)), width=width, height=height)
         control = GameControl(session, directory)
+        try:
+            game_audio = GameAudioPolicy()
+        except (OSError, ValueError):
+            game_audio = None  # An optional gain preference must not stop the game.
         reason, started = 'start_failure', time.monotonic()
         old_signals = {}
         signal_threads = []
@@ -560,6 +570,17 @@ def run_game(arguments, *, state_dir=None, sdk_root=None, width=1280, height=720
                     quiet += 1
                     if quiet >= 2:
                         break
+                if game_audio is not None:
+                    with control.children_lock:
+                        owned_audio_processes = dict(control.game_children)
+                    gain = game_audio.poll(owned_audio_processes)
+                    if gain['changed']:
+                        try:
+                            with os.fdopen(os.open(session.state_dir / 'audio-volume.json',
+                                    os.O_CREAT | os.O_WRONLY | os.O_TRUNC | os.O_NOFOLLOW, 0o600), 'w') as target:
+                                json.dump(gain, target)
+                        except OSError:
+                            pass
                 if not control._session_status()['ready'] and not control.input_revoked.is_set():
                     control.revoke_input()
             return process.returncode if process.returncode is not None else 1

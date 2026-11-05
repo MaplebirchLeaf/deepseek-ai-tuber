@@ -121,6 +121,73 @@ fn global_input_throttle_is_separate_from_speech_throttle() {
 }
 
 #[test]
+fn autonomous_game_admission_does_not_consume_the_viewer_input_throttle() {
+    let mut runtime = Runtime::new(RuntimeConfig {
+        max_pending: 8,
+        min_input_interval: Duration::from_secs(1),
+        ..config()
+    })
+    .unwrap();
+    let mut game = event("自主游戏规划", 10, Character::Main);
+    game.kind = EventKind::Autonomous;
+    runtime.admit(game, Duration::ZERO).unwrap();
+    let plan = runtime.start_next(Duration::ZERO).unwrap();
+    assert!(
+        runtime
+            .admit(
+                event("Pet及时接话", 60, Character::Pet),
+                Duration::from_millis(100)
+            )
+            .is_ok()
+    );
+    assert_eq!(runtime.status().pending, 2);
+    assert_eq!(
+        runtime.admit(
+            event("连续外部输入仍限流", 60, Character::Pet),
+            Duration::from_millis(200)
+        ),
+        Err(RuntimeError::InputRateLimited)
+    );
+    assert_eq!(
+        runtime.start_next(Duration::from_millis(200)),
+        Err(RuntimeError::InflightBusy)
+    );
+    runtime.finish(&plan).unwrap();
+    let pet = runtime.start_next(Duration::from_millis(200)).unwrap();
+    assert_eq!(runtime.event(&pet).unwrap().payload, "Pet及时接话");
+}
+
+#[test]
+fn autonomous_admission_does_not_clear_or_renew_an_existing_external_throttle() {
+    let mut runtime = Runtime::new(RuntimeConfig {
+        min_input_interval: Duration::from_secs(1),
+        ..config()
+    })
+    .unwrap();
+    queued(&mut runtime, "第一条真实输入");
+    let mut game = event("自主游戏规划", 10, Character::Main);
+    game.kind = EventKind::Autonomous;
+    assert_eq!(
+        runtime.admit(game.clone(), Duration::from_millis(500)),
+        Err(RuntimeError::InputRateLimited)
+    );
+    runtime.admit(game, Duration::from_secs(1)).unwrap();
+    runtime
+        .admit(
+            event("第二条真实输入", 60, Character::Pet),
+            Duration::from_millis(1100),
+        )
+        .unwrap();
+    assert_eq!(
+        runtime.admit(
+            event("连续外部输入仍限流", 60, Character::Pet),
+            Duration::from_millis(1200)
+        ),
+        Err(RuntimeError::InputRateLimited)
+    );
+}
+
+#[test]
 fn monotonic_clock_regression_cannot_bypass_throttle_or_remove_event() {
     let mut runtime = Runtime::new(config()).unwrap();
     runtime

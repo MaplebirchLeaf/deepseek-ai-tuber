@@ -34,6 +34,32 @@ def test_only_fixed_event_schema_crosses_port_and_ack_does_not_invent_success(tm
     adapter.close();assert source.closed
 
 
+def test_confirmed_gift_price_crosses_the_existing_port_without_changing_quantity(tmp_path):
+    value=feed();value['events'][0]['gift_unit_price']=10
+    assert BroadcastAdapter(tmp_path,connector=Source(value)).poll()==value
+
+
+@pytest.mark.parametrize('price',[True,0,-1,None,1.5,1_000_000_001])
+def test_invalid_or_unconfirmed_gift_price_is_not_accepted(tmp_path,price):
+    value=feed();value['events'][0]['gift_unit_price']=price
+    with pytest.raises(ValueError,match='^invalid_broadcast_feed$'):
+        BroadcastAdapter(tmp_path,connector=Source(value)).poll()
+
+
+def test_visible_backend_is_explicit_and_construction_never_starts_native_io(tmp_path,monkeypatch):
+    import sys,types
+    created=[]
+    class Native:
+        def __init__(self,root,manifest): created.append((root,manifest))
+        def __call__(self): pytest.fail('constructor must not read native UI')
+        def close(self): pass
+    monkeypatch.setitem(sys.modules,'tools.companion_events.visible_native',types.SimpleNamespace(NativeSnapshot=Native))
+    manifest=str(tmp_path/'private-reader.json')
+    adapter=BroadcastAdapter(tmp_path,{'companion_events':{'enabled':True,'backend':'visible_ui','reader_manifest':manifest}})
+    assert created==[(tmp_path,manifest)] and adapter._source.__class__.__name__=='VisibleFeed'
+    adapter.close()
+
+
 @pytest.mark.parametrize('field,value', [('degraded',0),('heartbeat_at',True),('heartbeat_at',1.5),
     ('room_key','raw-room-id'),('connection','connected'),('cookie','PRIVATE_CANARY'),
     ('events',{}),('batch_id','')])

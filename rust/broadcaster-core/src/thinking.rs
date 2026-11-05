@@ -77,6 +77,212 @@ pub enum ThinkingError {
     UnauthorizedTool,
     Codec(CodecError),
 }
+impl ThinkingError {
+    pub fn code(self) -> &'static str {
+        match self {
+            Self::Inactive => "thinking_inactive",
+            Self::WrongTurn => "thinking_wrong_turn",
+            Self::WrongRound => "thinking_wrong_round",
+            Self::UnexpectedReply => "thinking_unexpected_reply",
+            Self::InvalidContext => "thinking_invalid_context",
+            Self::InvalidReasoning => "thinking_invalid_reasoning",
+            Self::InvalidPreface => "thinking_invalid_preface",
+            Self::TraceLimit => "thinking_trace_limit",
+            Self::DuplicateTool => "thinking_duplicate_tool",
+            Self::UnauthorizedTool => "thinking_unauthorized_tool",
+            Self::Codec(error) => match error {
+                CodecError::InvalidResponse => "thinking_invalid_completion_response",
+                CodecError::InvalidChoice => "thinking_invalid_completion_choice",
+                CodecError::InvalidMessage => "thinking_invalid_completion_message",
+                CodecError::Incomplete => "thinking_incomplete_completion",
+                CodecError::Refused => "thinking_refused_completion",
+                CodecError::UnsupportedFinishReason => "thinking_unsupported_finish_reason",
+                CodecError::InvalidToolCall => "thinking_invalid_tool_call",
+                CodecError::UnknownTool => "thinking_unknown_tool",
+                CodecError::InvalidArguments => "thinking_invalid_tool_arguments",
+            },
+        }
+    }
+}
+
+/// A fixed-size diagnostic projection, never raw provider content or reasoning.
+/// Unknown finish strings become a static category rather than being copied.
+pub fn rejection_diagnostic(error: ThinkingError, response: &Value) -> Value {
+    let choices = response.get("choices").and_then(Value::as_array);
+    let finish = match choices {
+        Some(choices) if choices.len() == 1 => match choices[0].get("finish_reason") {
+            Some(Value::String(reason)) => match reason.as_str() {
+                "stop" => "stop",
+                "tool_calls" => "tool_calls",
+                "length" => "length",
+                "content_filter" => "content_filter",
+                "function_call" => "function_call",
+                _ => "other",
+            },
+            None | Some(Value::Null) => "missing",
+            _ => "invalid",
+        },
+        _ => "invalid_choices",
+    };
+    let message = choices
+        .filter(|choices| choices.len() == 1)
+        .and_then(|choices| choices[0].get("message"))
+        .and_then(Value::as_object);
+    let content = message.and_then(|message| message.get("content"));
+    let content_type = match content {
+        None => "missing",
+        Some(Value::Null) => "null",
+        Some(Value::String(_)) => "string",
+        Some(Value::Array(_)) => "array",
+        _ => "other",
+    };
+    let text = content.and_then(Value::as_str);
+    let calls = message
+        .and_then(|message| message.get("tool_calls"))
+        .and_then(Value::as_array);
+    let tokens = |value: Option<&Value>| {
+        value
+            .and_then(Value::as_u64)
+            .filter(|count| *count <= 10_000_000)
+    };
+    json!({"schema_version":2,"code":error.code(),"finish_reason":finish,
+        "message":{"object":message.is_some(),
+            "role":if message.and_then(|message| message.get("role")).and_then(Value::as_str)==Some("assistant"){"assistant"}else{"other"},
+            "content_type":content_type,"content_blank":text.map(|text| text.trim().is_empty()),
+            "content_invalid_controls":text.map(|text| text.chars().any(|ch| ch.is_control() && ch!='\n' && ch!='\t')),
+            "tool_calls_present":message.is_some_and(|message| message.contains_key("tool_calls")),
+            "tool_calls_count":calls.map(|calls| calls.len().min(32)),
+            "tool_calls_count_capped":calls.is_some_and(|calls| calls.len()>32)},
+        "usage":{"prompt_tokens":tokens(response.pointer("/usage/prompt_tokens")),
+            "completion_tokens":tokens(response.pointer("/usage/completion_tokens")),
+            "reasoning_tokens":tokens(response.pointer("/usage/completion_tokens_details/reasoning_tokens"))}})
+}
+
+/// Only an explicitly empty assistant final may be discarded without pausing.
+/// This does not accept a response, emit speech, or authorize a tool/action.
+pub fn recoverable_empty_final(error: ThinkingError, response: &Value) -> bool {
+    if error != ThinkingError::Codec(CodecError::InvalidMessage) {
+        return false;
+    }
+    let Some(choices) = response.get("choices").and_then(Value::as_array) else {
+        return false;
+    };
+    if choices.len() != 1
+        || choices[0].get("index").and_then(Value::as_u64) != Some(0)
+        || choices[0].get("finish_reason").and_then(Value::as_str) != Some("stop")
+    {
+        return false;
+    }
+    let Some(message) = choices[0].get("message").and_then(Value::as_object) else {
+        return false;
+    };
+    if message.get("role").and_then(Value::as_str) != Some("assistant")
+        || ["refusal", "function_call"]
+            .iter()
+            .any(|key| message.get(*key).is_some_and(|value| !value.is_null()))
+        || !matches!(message.get("tool_calls"), None | Some(Value::Null))
+            && !message
+                .get("tool_calls")
+                .and_then(Value::as_array)
+                .is_some_and(Vec::is_empty)
+    {
+        return false;
+    }
+    match message.get("content") {
+        None | Some(Value::Null) => true,
+        Some(Value::String(text)) => text.trim().is_empty() && text_valid(text, MAX_CONTEXT_CHARS),
+        _ => false,
+    }
+}
+
+/// Discard a bounded malformed first tool reply; never repair/accept its content.
+/// The small parser projection checks the intended action and current authority
+/// only. No original call ID, extra field, preface or reasoning can be executed.
+pub fn recoverable_initial_invalid_tool_reply(
+    request: &ModelRequest,
+    error: ThinkingError,
+    response: &Value,
+) -> bool {
+    if request.id.round() != 0
+        || !request.music_tools
+        || error != ThinkingError::Codec(CodecError::InvalidToolCall)
+    {
+        return false;
+    }
+    let Some(choices) = response.get("choices").and_then(Value::as_array) else {
+        return false;
+    };
+    if choices.len() != 1
+        || choices[0]["index"].as_u64() != Some(0)
+        || !matches!(
+            choices[0]["finish_reason"].as_str(),
+            Some("stop" | "tool_calls")
+        )
+    {
+        return false;
+    }
+    let Some(message) = choices[0].get("message").and_then(Value::as_object) else {
+        return false;
+    };
+    let bounded_optional = |key, limit| match message.get(key) {
+        None | Some(Value::Null) => true,
+        Some(Value::String(text)) => text_valid(text, limit),
+        _ => false,
+    };
+    if message.get("role").and_then(Value::as_str) != Some("assistant")
+        || ["refusal", "function_call"]
+            .iter()
+            .any(|key| message.get(*key).is_some_and(|v| !v.is_null()))
+        || !bounded_optional("content", MAX_PREFACE_CHARS)
+        || !bounded_optional("reasoning_content", MAX_REASONING_CHARS)
+    {
+        return false;
+    }
+    let Some(calls) = message
+        .get("tool_calls")
+        .and_then(Value::as_array)
+        .filter(|v| v.len() == 1)
+    else {
+        return false;
+    };
+    let Some(call) = calls[0].as_object() else {
+        return false;
+    };
+    if call
+        .keys()
+        .any(|key| !matches!(key.as_str(), "id" | "type" | "function" | "index"))
+        || call
+            .get("index")
+            .is_some_and(|v| v.as_u64().is_none_or(|n| n > 7))
+        || call
+            .get("id")
+            .is_some_and(|v| v.as_str().is_none_or(|s| !text_valid(s, 96)))
+        || call.get("type").and_then(Value::as_str) != Some("function")
+    {
+        return false;
+    }
+    let Some(function) = call.get("function").and_then(Value::as_object) else {
+        return false;
+    };
+    if function.len() != 2 {
+        return false;
+    }
+    let (Some(name), Some(arguments)) = (
+        function.get("name").and_then(Value::as_str),
+        function.get("arguments").and_then(Value::as_str),
+    ) else {
+        return false;
+    };
+    if name.len() > 64 || arguments.len() > 4096 {
+        return false;
+    }
+    let projection = json!({"choices":[{"index":0,"finish_reason":"tool_calls",
+        "message":{"role":"assistant","content":null,"tool_calls":[{"id":"discard-only",
+            "type":"function","function":{"name":name,"arguments":arguments}}]}}]});
+    matches!(completion::parse_completion(&projection), Ok(ModelReply::Tool(call))
+        if request.music_actions.contains(&call.action().tool()))
+}
+
 impl fmt::Display for ThinkingError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "{self:?}")

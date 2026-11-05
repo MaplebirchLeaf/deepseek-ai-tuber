@@ -149,6 +149,59 @@ def app_running(prefix):
             continue
     return False
 
+
+def display_environment(prefix, *, proc_root=Path('/proc')):
+    """Use the unique current main application's display, never a saved boot cookie."""
+    require(isinstance(prefix, str) and Path(prefix).is_absolute(), 'Invalid companion prefix.')
+    matches = []
+    def started(process):
+        fields = (process / 'stat').read_text().rsplit(')', 1)[1].split()
+        require(len(fields) > 19 and fields[0] not in ('Z', 'X') and fields[19].isdigit(),
+                'Companion process identity unavailable.')
+        return fields[19]
+    for process in Path(proc_root).iterdir():
+        if not process.name.isdigit():
+            continue
+        try:
+            if process.stat().st_uid != os.getuid():
+                continue
+            raw_args = (process / 'cmdline').read_bytes()
+            args = [value.decode() for value in raw_args.split(b'\0') if value]
+            if not args or any(value.startswith('--type=') for value in args):
+                continue
+            paths = [value.replace('\\', '/').casefold().removeprefix('z:') for value in args[:2]]
+            if not any(re.fullmatch(r'/[^\x00-\x1f\x7f]*/webcast_mate/[0-9]+(?:\.[0-9]+){1,4}/直播伴侣\.exe', value) for value in paths):
+                continue
+            before = started(process)
+            raw_env = dict(value.split(b'=', 1) for value in
+                           (process / 'environ').read_bytes().split(b'\0') if b'=' in value)
+            if raw_env.get(b'WINEPREFIX', b'').decode() != prefix:
+                continue
+            require(started(process) == before and process.stat().st_uid == os.getuid(),
+                    'Companion process changed during display lookup.')
+            display = {key: raw_env[key.encode()].decode() for key in
+                       ('DISPLAY', 'XAUTHORITY', 'WAYLAND_DISPLAY', 'XDG_RUNTIME_DIR')
+                       if raw_env.get(key.encode())}
+            matches.append((process, before, raw_args, display))
+        except (OSError, UnicodeError, IndexError):
+            continue
+    require(len(matches) == 1, 'Exactly one owned companion main process is required; no Wine process started.')
+    process, before, raw_args, display = matches[0]
+    require(all(len(value) <= 4096 and not any(ord(c) < 32 or ord(c) == 127 for c in value)
+                for value in display.values()), 'Invalid companion display environment.')
+    require('DISPLAY' not in display or re.fullmatch(r':[0-9]{1,5}(?:\.[0-9]{1,3})?', display['DISPLAY']),
+            'Only a local companion display is allowed.')
+    require('WAYLAND_DISPLAY' not in display or re.fullmatch(r'[A-Za-z0-9_-][A-Za-z0-9_.-]{0,127}', display['WAYLAND_DISPLAY']),
+            'Invalid local Wayland display.')
+    require(all(key not in display or Path(display[key]).is_absolute()
+                for key in ('XAUTHORITY', 'XDG_RUNTIME_DIR')), 'Invalid companion display path.')
+    require(bool(display.get('DISPLAY')) or bool(display.get('WAYLAND_DISPLAY') and display.get('XDG_RUNTIME_DIR')),
+            'Companion has no usable display; no Wine process started.')
+    require(started(process) == before and process.stat().st_uid == os.getuid()
+            and (process / 'cmdline').read_bytes() == raw_args,
+            'Companion process changed during display lookup.')
+    return display
+
 def audio_settings(data):
     require(isinstance(data, dict), 'Audio properties must be an object.')
     result = {}
@@ -213,11 +266,12 @@ def main():
     require(isinstance(prefix, str) and Path(prefix).is_absolute() and app_running(prefix), 'No running companion in the selected prefix; no Wine process started.')
     require(all(isinstance(settings.get(k),str) and Path(settings[k]).is_absolute() and Path(settings[k]).is_file()
                 for k in ('WINELOADER','WINESERVER')), 'Exact existing WINELOADER/WINESERVER paths required.')
-    env = os.environ.copy()
-    for key in ('WINEPREFIX','WINEARCH','WINELOADER','WINESERVER','WINEDLLPATH','LD_LIBRARY_PATH','WINEDEBUG','DISPLAY','WAYLAND_DISPLAY','XDG_RUNTIME_DIR','PULSE_SINK','PULSE_SOURCE'):
+    env = {key: os.environ[key] for key in ('PATH','HOME','USER','LOGNAME','LANG','LC_ALL','TMPDIR','DBUS_SESSION_BUS_ADDRESS') if key in os.environ}
+    for key in ('WINEPREFIX','WINEARCH','WINELOADER','WINESERVER','WINEDLLPATH','LD_LIBRARY_PATH','PULSE_SINK','PULSE_SOURCE'):
         if key in settings:
             require(isinstance(settings[key],str), 'Runtime environment values must be strings.')
             env[key] = settings[key]
+    env.update(display_environment(prefix))
     env['WINEDEBUG'] = '-all'
     if method == 'updateSettings' and 'recordFolder' in args[0]:
         drive, tail = ntpath.splitdrive(args[0]['recordFolder'])

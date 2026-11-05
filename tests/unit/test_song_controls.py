@@ -92,7 +92,25 @@ def test_status_covers_all_song_stages_without_exposing_paths(audio):
     assert state == {"available": True, "mode": "overlap", "playing": True,
                      "stopping": False, "current_title": "正在播放",
                      "queued_titles": ["下一首", "待播放", "待调度"], "queued_count": 3,
+                     "current_source": "request", "queued_requests": 3,
                      "queue_limit": 5}
+
+
+def test_requested_song_only_replaces_recommendations_without_touching_speech(audio):
+    Audio.song_current = song('推荐', song_origin='recommendation')
+    Audio.song_playing = True
+    requested = song('观众点歌')
+    Audio.song_queue = [song('下一首推荐', song_origin='recommendation'), requested]
+    speech = {'type':'comment','voice_path':'chat.wav'}
+    Audio.voice_tmp_path_queue = [speech]
+    Audio.message_queue = [{'type':'comment','content':'等着回复'}]
+    Audio.mixer_normal.busy = True
+    audio.prioritize_requested_song()
+    assert Audio.song_queue == [requested]
+    assert Audio.voice_tmp_path_queue == [speech]
+    assert Audio.message_queue == [{'type':'comment','content':'等着回复'}]
+    assert Audio.mixer_normal.busy and Audio.mixer_normal.stops == 0
+    assert Audio.mixer_song.fades == [300]
 
 
 @pytest.mark.parametrize("overlap", [True, False])
@@ -105,13 +123,15 @@ def test_song_dispatch_does_not_wait_for_busy_speech_when_overlap_enabled(audio,
     Audio.voice_tmp_path_queue = [speech]
     Audio.message_queue = [pending]
 
-    result = audio.audio_synthesis(song("现在播放", song_title="歌曲 - 歌手"))
+    result = audio.audio_synthesis(song("现在播放", song_title="歌曲 - 歌手", song_origin="recommendation"))
 
     assert result["code"] == 200
     assert Audio.mixer_normal.busy is True and Audio.mixer_normal.stops == 0
     assert Audio.voice_tmp_path_queue == [speech]
     if overlap:
         assert [item["song_title"] for item in Audio.song_queue] == ["歌曲 - 歌手"]
+        assert Audio.song_queue[0]['song_origin'] == 'recommendation'
+        assert audio.song_status()['queued_requests'] == 0
         assert Audio.message_queue == [pending]
     else:
         assert Audio.song_queue == []
@@ -323,7 +343,9 @@ def test_prepare_failure_releases_song_state_and_temporary_clip(audio, tmp_path,
             raise OSError("mock decoding failed")
         return None
     Audio.mixer_song.prepare = prepare
-    current = song("预加载失败", voice_path=str(temp), temp_file=True)
+    results = []
+    audio.song_playback_result = lambda message, started: results.append(started)
+    current = song("预加载失败", voice_path=str(temp), temp_file=True, song_origin='recommendation')
     if failure == "decode_error":
         with pytest.raises(OSError, match="decoding"):
             audio._play_song(current)
@@ -332,6 +354,14 @@ def test_prepare_failure_releases_song_state_and_temporary_clip(audio, tmp_path,
     assert Audio.song_current is None and Audio.song_playing is False
     assert Audio.mixer_song.played == [] and Audio.mixer_normal.stops == 0
     assert not temp.exists()
+    assert results == [False]
+
+
+def test_recommendation_success_reports_actual_play_after_prepare(audio):
+    results = []
+    audio.song_playback_result = lambda message, started: results.append((started, list(Audio.mixer_song.played)))
+    audio._play_song(song('已解码推荐', song_origin='recommendation'))
+    assert results == [(True, ['/songs/已解码推荐.mp3'])]
 
 
 def test_skip_after_claim_before_play_preserves_next_song(audio, monkeypatch):
@@ -409,7 +439,30 @@ def test_song_title_and_volume_do_not_change_speech_settings(audio, monkeypatch)
     assert Audio.mixer_normal.volumes == []
 
 
-def test_skipping_another_song_keeps_a_previous_songs_background_resume(audio, monkeypatch):
+@pytest.mark.parametrize('origin', ['request', 'recommendation', None])
+def test_background_song_keeps_existing_speech_caption_and_legacy_song_still_displays(audio, monkeypatch, origin):
+    audio.config.config['choose_song'].update(show_title=True, show_lyrics=True)
+    audio.config.config['web_captions_printer'] = {'enable': True}
+    caption = {'text': '小鲸鱼正在回复观众', 'speaker': 'pet'}
+    lyric_workers = []
+    monkeypatch.setattr(Audio, 'speech_active', lambda: False)
+    monkeypatch.setattr(audio, '_publish_caption', lambda text, message=None, generation=None:
+        caption.update(text=text, speaker=(message or {}).get('speaker', 'main')))
+    monkeypatch.setattr('utils.audio.threading.Thread', lambda **fields: SimpleNamespace(
+        start=lambda: lyric_workers.append(fields['target'])))
+    item = song('背景歌曲', **({'song_origin': origin} if origin is not None else {}))
+    audio._play_song(item)
+    assert Audio.mixer_song.played == ['/songs/背景歌曲.mp3']
+    if origin is None:
+        assert caption == {'text': '♪ 背景歌曲', 'speaker': 'main'}
+        assert lyric_workers == [audio._run_lyric_display]
+    else:
+        assert caption == {'text': '小鲸鱼正在回复观众', 'speaker': 'pet'}
+        assert lyric_workers == []
+
+
+@pytest.mark.parametrize('origin', [None, 'request', 'recommendation'])
+def test_skipping_another_song_keeps_a_previous_songs_background_resume(audio, monkeypatch, origin):
     workers = []
     monkeypatch.setattr("utils.audio.threading.Thread", lambda **kwargs: SimpleNamespace(
         start=lambda: workers.append(kwargs["target"])))
@@ -422,9 +475,17 @@ def test_skipping_another_song_keeps_a_previous_songs_background_resume(audio, m
             from pathlib import Path
             Path(path).write_bytes(b"mock export")
     monkeypatch.setattr("utils.audio.AudioSegment.from_file", lambda path: Segment())
-    previous = song("之前限时切走的歌", song_title="应当保留", _song_queue_epoch=0, _song_stop_epoch=0)
+    previous = song("之前限时切走的歌", song_title="应当保留", _song_queue_epoch=0, _song_stop_epoch=0,
+                    **({'song_origin': origin} if origin is not None else {}))
     audio._schedule_song_resume("source.mp3", 2, previous)
     Audio.song_current = song("现在要跳过的另一首")
     audio.skip_song(fade_ms=0)
     workers[0]()
     assert audio.song_status()["queued_titles"] == ["应当保留"]
+    resumed = Audio.voice_tmp_path_queue[0]
+    assert ('song_origin' in resumed) is (origin is not None)
+    assert resumed.get('song_origin') == origin
+    assert audio._song_captions_enabled(resumed) is (origin is None)
+    assert audio.song_status()['queued_requests'] == (0 if origin == 'recommendation' else 1)
+    audio.prioritize_requested_song()
+    assert audio.song_status()['queued_titles'] == ([] if origin == 'recommendation' else ['应当保留'])

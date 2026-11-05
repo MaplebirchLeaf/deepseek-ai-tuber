@@ -10,8 +10,13 @@
 """
 
 import math
+import secrets
+import threading
 
 from utils.my_log import logger
+
+PCM_FIRST_CHUNK_TIMEOUT = 10
+PCM_STREAM_TIMEOUT = 60
 
 
 class MusicFacade:
@@ -24,7 +29,7 @@ class MusicFacade:
         self._stream.load(path)
 
     def play(self):
-        self._stream.play()
+        return self._stream.play()
 
     def stop(self):
         self._stream.stop()
@@ -59,6 +64,8 @@ class PlaybackStream:
         self._speaker = 'main'
         self._volume = 1.0
         self._gain = 1.0
+        self._pcm_lock = threading.RLock()
+        self.playback_id = None
         self.music = MusicFacade(self)
 
     def init(self):
@@ -100,6 +107,7 @@ class PlaybackStream:
         return self._load_sound()
 
     def play(self, prepared_sound=None):
+        self.playback_id = None
         if self._path is None:
             logger.error("播放前没有 load 音频路径")
             return
@@ -110,6 +118,9 @@ class PlaybackStream:
             return
 
         sound = prepared_sound if prepared_sound is not None else self._load_sound()
+        previous = getattr(self, '_lip_meter', None)
+        if previous:
+            previous.close()
         runtime = getattr(self, 'runtime_control', None)
         started = []
         def start():
@@ -117,6 +128,7 @@ class PlaybackStream:
             if alive is not None and not alive():
                 return
             self._channel.play(sound)
+            self.playback_id = secrets.token_hex(16)
             started.append(True)
         if runtime is not None:
             sound_epoch = getattr(self, '_runtime_sound_epoch', -1)
@@ -132,22 +144,28 @@ class PlaybackStream:
             start()
         if not started:
             return
+        self._start_meter(sound)
+        return self.playback_id
+
+    def _start_meter(self, sound, *, streaming=False):
         # Optional Linux diagnostic bridge; the existing channel remains the player.
         import os
         if os.environ.get("LUNA_LINUX_LIPSYNC") == "1" and self._channel_index == 0:
             try:
                 from utils.audio_handle.linux_lipsync import PlaybackMeter
-                previous = getattr(self, "_lip_meter", None)
-                if previous:
-                    previous.close()
-                self._lip_meter = PlaybackMeter(sound, self._channel, speaker=self._speaker)
+                self._lip_meter = PlaybackMeter(sound, self._channel, speaker=self._speaker,
+                                               streaming=streaming, playback_id=self.playback_id)
                 self._lip_meter.start()
             except Exception:
                 logger.exception("Linux 口型信号初始化失败；音频继续播放")
 
     def stop(self):
-        if self._channel is not None:
-            self._channel.stop()
+        with self._pcm_lock:
+            source = getattr(self, '_pcm_source', None)
+            if source:
+                source.close()
+            if self._channel is not None:
+                self._channel.stop()
         meter = getattr(self, "_lip_meter", None)
         if meter:
             meter.close()
@@ -171,9 +189,82 @@ class PlaybackStream:
                 runtime.guard_sound(getattr(self, '_runtime_sound_epoch', -1), self._channel.unpause)
 
     def get_busy(self):
+        if getattr(self, '_pcm_active', False):
+            return True
         if self._channel is None:
             return False
         return self._channel.get_busy()
+
+    def play_pcm_stream(self, source, current, start_guard, on_start):
+        """Consume approved speech on this same channel with bounded PCM chunks."""
+        import time
+        import pygame
+        self.init()
+        rate, sample_format, channels = pygame.mixer.get_init()
+        if rate != source.rate or sample_format != -16 or channels not in (1, 2):
+            raise ValueError('speech_pcm_mixer_format_unsupported')
+        self._pcm_active, self._pcm_source = True, source
+        self.playback_id = None
+        started = False
+        underruns = 0
+        try:
+            previous = getattr(self, '_lip_meter', None)
+            if previous:
+                previous.close()
+            source.start()
+            began = time.monotonic()
+            while current() and not source.stopped:
+                elapsed = time.monotonic()-began
+                if elapsed > PCM_STREAM_TIMEOUT or (not started and elapsed > PCM_FIRST_CHUNK_TIMEOUT):
+                    raise ValueError('speech_pcm_playback_timeout')
+                if self._channel.get_queue() is not None:
+                    time.sleep(.005)
+                    continue
+                chunk = source.take()
+                if chunk is None:
+                    continue
+                if not chunk:
+                    break
+                if channels == 2:
+                    import numpy as np
+                    chunk = np.repeat(np.frombuffer(chunk, dtype='<i2'), 2).tobytes()
+                sound = pygame.mixer.Sound(buffer=chunk)
+                delivered = []
+                def append():
+                    nonlocal started, underruns
+                    with self._pcm_lock:
+                        if source.stopped:
+                            return
+                        if self._channel.get_busy():
+                            self._channel.queue(sound)
+                        else:
+                            if started: underruns += 1
+                            self._channel.play(sound)
+                        delivered.append(True)
+                if not started:
+                    if not start_guard(append) or not delivered:
+                        break
+                    started = True
+                    self.playback_id = secrets.token_hex(16)
+                    self._start_meter(None, streaming=True)
+                    on_start()
+                else:
+                    runtime = getattr(self, 'runtime_control', None)
+                    if runtime is None:
+                        if not current(): break
+                        append()
+                    elif not runtime.guard_playback(self.runtime_playback_epoch, append):
+                        break
+            while current() and not source.stopped and self._channel.get_busy():
+                time.sleep(.005)
+            return {'started': started, 'underruns': underruns, **source.timing}
+        finally:
+            source.close()
+            self._channel.stop()
+            meter = getattr(self, '_lip_meter', None)
+            if meter:
+                meter.close()
+            self._pcm_active, self._pcm_source = False, None
 
     def fadeout(self, ms):
         if self._channel is None:

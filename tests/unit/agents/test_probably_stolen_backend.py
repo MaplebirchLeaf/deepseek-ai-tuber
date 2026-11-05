@@ -1,5 +1,7 @@
 """The real adapter uses local fixtures and a fake completion, never a network model."""
 import json
+import hashlib
+from pathlib import Path
 import struct
 import threading
 import zlib
@@ -47,6 +49,19 @@ def test_real_frame_is_attached_to_user_only_and_only_latest_is_kept(backend):
               for part in m['content'] if part['type'] == 'image_url']
     assert len(images) == 1 and images[0][0] == 'user'
     assert images[0][1]['image_url']['url'].startswith('data:image/png;base64,')
+
+
+def test_fixed_right_click_targets_only_the_owned_gamescope_backend(backend):
+    backend.state['backend'] = 'isolated_gamescope'
+    result = backend.execute('game_right_click', {'x': 4, 'y': 5})
+    assert backend.requests[-1] == ('right_click', {'state_dir': None, 'x': 4, 'y': 5})
+    assert result['operation'] == 'game_right_click' and result['game_result'] == 'unverified'
+    backend.state['backend'] = 'isolated_xephyr'
+    with pytest.raises(RuntimeError, match='Gamescope'):
+        backend.execute('game_right_click', {'x': 4, 'y': 5})
+    assert [op for op, _ in backend.requests].count('right_click') == 1
+    with pytest.raises(ValueError):
+        backend.execute('game_right_click', {'x': 4, 'y': 5, 'button': 'left'})
 
 
 def test_inspection_is_read_only_and_retains_global_coordinate_origin(backend):
@@ -235,3 +250,29 @@ def test_shared_budget_is_retained_across_agent_reset_and_own_cap_still_applies(
     agent.MAX_MODEL_REQUESTS = 1
     agent.respond('主人', '达到工具侧上限后也别再请求')
     assert adapter.requests == 1 and adapter.reservations == 2
+
+
+def test_validated_game_frames_get_private_hash_sequence_without_changing_action_arguments(backend):
+    backend.execute('game_observe', {})
+    expected = hashlib.sha256((Path(backend.state['state_dir'])/'view-0.png').read_bytes()).hexdigest()
+    assert backend.frame_sha256 == expected and backend.frame_sequence == 1
+    arguments = {'fromX': 1, 'fromY': 2, 'toX': 7, 'toY': 8}
+    backend.execute('game_drag', arguments)
+    assert backend.frame_sha256 == expected and backend.frame_sequence == 2
+    assert backend.requests[-1] == ('drag', {'state_dir': None, **arguments})
+    assert arguments == {'fromX': 1, 'fromY': 2, 'toX': 7, 'toY': 8}
+    with pytest.raises(ValueError):
+        backend.execute('game_click', {'x': 16, 'y': 0})
+    assert backend.frame_sequence == 2  # Invalid coordinates never authorize a new action/frame.
+
+
+def test_replaced_game_session_cannot_receive_an_action_planned_from_the_previous_frame(backend,tmp_path):
+    backend.execute('game_observe',{})
+    previous=backend.frame_session_id
+    backend.state['state_dir']=str(tmp_path/'new-private-session')
+    assert module.game_session_id(backend.state)!=previous
+    operations=len(backend.requests)
+    with pytest.raises(RuntimeError,match='会话已更换'):
+        backend.execute('game_click',{'x':4,'y':5})
+    assert backend.requests[operations:]==[('status',{'state_dir':None})]
+    assert backend.frame_session_id==previous and backend.frame_sequence==1

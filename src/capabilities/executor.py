@@ -225,12 +225,16 @@ class CapabilityExecutor:
         with self._lock:
             self._current(boot_id, epoch)
 
-    def claim(self, envelope, *, require_running=True):
+    def claim(self, envelope, *, require_running=True, allow_paused=False):
         """Typed worker operations use this lease; no caller-supplied code executes."""
         with self._lock:
             binding = self._admit(envelope)
             mode = self._runtime_state()[0]
-            if require_running and mode != 'running':
+            if require_running and mode != 'running' and not (allow_paused and mode == 'paused'):
+                raise CapabilityRejected('not_running')
+            # Music has its own sound generation. A chat pause leaves it usable,
+            # but an emergency stop (including its muted reset state) never does.
+            if allow_paused and self._runtime.status().get('audio_muted') is not False:
                 raise CapabilityRejected('not_running')
         def current():
             with self._lock:
@@ -239,7 +243,7 @@ class CapabilityExecutor:
         return ExecutionLease(current, *binding)
 
     def enqueue_speech(self, envelope: CommandEnvelope, text: str, *, priority='normal', gesture=None):
-        if type(priority) is not str or priority not in ('normal', 'high'):
+        if type(priority) is not str or priority not in ('normal', 'high', 'background'):
             raise CapabilityRejected('invalid_priority')
         self.validate_text(text)
         if gesture is not None:

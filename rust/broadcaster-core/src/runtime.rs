@@ -287,8 +287,12 @@ impl<T> Runtime<T> {
             ticket: self.next_ticket,
             epoch: self.epoch,
         };
+        // Autonomous work has its own due clock. Scheduling it must not
+        // postpone a viewer/operator input that arrives just afterwards.
+        if event.kind != EventKind::Autonomous {
+            self.last_input = Some(now);
+        }
         self.scheduler.queue.push(Pending { lease, event });
-        self.last_input = Some(now);
         Ok(lease)
     }
 

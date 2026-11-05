@@ -1,9 +1,10 @@
 //! Native owner of the production loopback API and the sole conversation loop.
 pub mod config;
 pub mod game;
+mod game_state;
 mod http;
 mod runner;
-use crate::{broadcast, history_search, knowledge, vector_store};
+use crate::{broadcast, game_experience, history_search, knowledge, vector_store};
 use config::HostConfig;
 use rusqlite::{Connection, OpenFlags};
 use std::{
@@ -63,6 +64,7 @@ pub fn migrate_memory(config: &HostConfig) -> Result<PathBuf, Box<dyn std::error
     history_search::install_schema(&config.database)?;
     vector_store::install_schema(&config.database)?;
     broadcast::install_schema(&config.database)?;
+    game_experience::install_schema(&config.database)?;
     let proof = Connection::open_with_flags(
         &config.database,
         OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW,

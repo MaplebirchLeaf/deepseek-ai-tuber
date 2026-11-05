@@ -41,6 +41,7 @@ pub struct FeedEvent {
     pub(super) username: String,
     pub(super) text: String,
     pub(super) quantity: u32,
+    pub(super) gift_unit_price: Option<u64>,
     pub(super) received_at: u64,
     pub(super) viewer: Option<String>,
     pub(super) combo: Option<String>,
@@ -145,7 +146,7 @@ impl FeedBatch {
             if required.iter().any(|key| !object.contains_key(*key))
                 || object.keys().any(|key| {
                     !required.contains(&key.as_str())
-                        && !["viewer_key", "combo_key"].contains(&key.as_str())
+                        && !["viewer_key", "combo_key", "gift_unit_price"].contains(&key.as_str())
                 })
             {
                 return Err(invalid());
@@ -166,6 +167,18 @@ impl FeedBatch {
                     *n > 0 && *n <= now.saturating_add(2) && now.saturating_sub(*n) <= 86400
                 })
                 .ok_or_else(invalid)?;
+            let gift_unit_price = match value.get("gift_unit_price") {
+                None => None,
+                Some(price) => Some(
+                    price
+                        .as_u64()
+                        .filter(|n| (1..=1_000_000_000).contains(n))
+                        .ok_or_else(invalid)?,
+                ),
+            };
+            if kind != InteractionKind::Gift && gift_unit_price.is_some() {
+                return Err(invalid());
+            }
             let combo = hash(value.get("combo_key"))?;
             if !matches!(kind, InteractionKind::Gift) && (quantity != 1 || combo.is_some()) {
                 return Err(invalid());
@@ -176,6 +189,7 @@ impl FeedBatch {
                 username: field(value, "username", 80, false, false)?,
                 text: field(value, "text", 4000, true, true)?,
                 quantity,
+                gift_unit_price,
                 received_at,
                 viewer: hash(value.get("viewer_key"))?,
                 combo,
@@ -194,6 +208,9 @@ impl FeedBatch {
     }
     pub fn heartbeat(&self) -> u64 {
         self.heartbeat
+    }
+    pub fn room_key(&self) -> Option<&str> {
+        self.room.as_deref()
     }
     pub fn batch_id(&self) -> &str {
         &self.batch_id

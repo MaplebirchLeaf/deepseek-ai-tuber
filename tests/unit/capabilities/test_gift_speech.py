@@ -28,8 +28,9 @@ def test_real_worker_dispatches_typed_gift_and_keeps_normal_speech_unchanged():
         ports.executor.register_boot('gift-boot'); ports.executor.control('gift-boot', 1, 'resume')
         await worker.handle(envelope(1, op='speech.gift', text='谢谢星河的小心心。', gesture='nod'))
         assert replies[-1]['ok'] and ports.audio.messages[0]['stage_gesture'] == 'nod'
-        assert ports.audio.messages[0]['type'] == 'reread'
+        assert ports.audio.messages[0]['type'] == 'reread_top_priority'
         await worker.handle(envelope(2, op='speech.enqueue', text='普通聊天'))
+        assert ports.audio.messages[1]['type'] == 'reread'
         assert 'stage_gesture' not in ports.audio.messages[1]
         for sequence, value in enumerate([None, 'clap', 'gift:gesture:nod', {}, 'nod;evil'], 3):
             await worker.handle(envelope(sequence, op='speech.gift', text='不要派发', gesture=value))

@@ -73,6 +73,9 @@ def build_playback(message, voice_path):
     if 'song_title' in message:
         data_json['song_title'] = message['song_title']
 
+    if message['type'] == 'song' and message.get('song_origin') in ('request', 'recommendation'):
+        data_json['song_origin'] = message['song_origin']
+
     if 'stage_gesture' in message:
         data_json['stage_gesture'] = message['stage_gesture']
 

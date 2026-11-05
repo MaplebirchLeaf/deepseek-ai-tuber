@@ -28,6 +28,12 @@ pub enum RpcError {
     InvalidFrame,
     Io,
     WorkerRejected,
+    WorkerProviderFailed,
+    WorkerProviderPreempted,
+    WorkerProviderUnconfigured,
+    WorkerInvalidProviderRequest,
+    WorkerGameFailed,
+    WorkerSynthesisFailed,
 }
 impl RpcError {
     pub fn code(self) -> &'static str {
@@ -43,6 +49,12 @@ impl RpcError {
             Self::InvalidFrame => "rpc_invalid_frame",
             Self::Io => "rpc_io_failed",
             Self::WorkerRejected => "rpc_worker_rejected",
+            Self::WorkerProviderFailed => "rpc_provider_failed",
+            Self::WorkerProviderPreempted => "rpc_provider_preempted",
+            Self::WorkerProviderUnconfigured => "rpc_provider_unconfigured",
+            Self::WorkerInvalidProviderRequest => "rpc_invalid_provider_request",
+            Self::WorkerGameFailed => "rpc_game_failed",
+            Self::WorkerSynthesisFailed => "rpc_synthesis_failed",
         }
     }
 }
@@ -120,6 +132,20 @@ impl RpcClient {
     /// A top-level command_id:null is filled by the single writer as cmd-N, with
     /// the same N as rpc_id:rN. Nested body fields are never rewritten.
     pub fn call(&self, op: &str, payload: Value, timeout: Duration) -> Reply {
+        self.call_with_queued(op, payload, timeout, || {})
+    }
+
+    /// Runs a short synchronous notification after the task enters the writer's
+    /// FIFO, with the sender lock released, before waiting for its response.
+    /// This is not proof of a successful pipe write or remote operation. A later
+    /// encoding/write failure keeps its original result and timeout semantics.
+    pub fn call_with_queued(
+        &self,
+        op: &str,
+        payload: Value,
+        timeout: Duration,
+        on_queued: impl FnOnce(),
+    ) -> Reply {
         let deadline = Instant::now()
             .checked_add(timeout)
             .filter(|_| !timeout.is_zero())
@@ -174,9 +200,13 @@ impl RpcClient {
                     self.shared.reject(ticket, RpcError::PendingLimit);
                     return Err(RpcError::PendingLimit);
                 }
-                mpsc::TrySendError::Disconnected(_) => self.shared.stop(RpcError::Io, true),
+                mpsc::TrySendError::Disconnected(_) => {
+                    self.shared.stop(RpcError::Io, true);
+                    return Err(RpcError::Io);
+                }
             }
         }
+        on_queued();
         let remaining = deadline.saturating_duration_since(Instant::now());
         match receiver.recv_timeout(remaining) {
             Ok(result) => result,
@@ -463,7 +493,17 @@ fn dispatch(line: &[u8], shared: &Shared) -> Result<(), RpcError> {
             {
                 return Err(RpcError::InvalidFrame);
             }
-            Err(RpcError::WorkerRejected)
+            // Only fixed capability categories are exposed to status/logging.
+            // Unknown worker text is never echoed, even if syntactically valid.
+            Err(match error {
+                "provider_failed" => RpcError::WorkerProviderFailed,
+                "provider_preempted" => RpcError::WorkerProviderPreempted,
+                "provider_unconfigured" => RpcError::WorkerProviderUnconfigured,
+                "invalid_provider_request" => RpcError::WorkerInvalidProviderRequest,
+                "game_failed" => RpcError::WorkerGameFailed,
+                "synthesis_failed" => RpcError::WorkerSynthesisFailed,
+                _ => RpcError::WorkerRejected,
+            })
         }
         None => return Err(RpcError::InvalidFrame),
     };
@@ -526,5 +566,64 @@ fn reader_loop(mut stdout: File, shared: Arc<Shared>) {
                 return;
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod queued_tests {
+    use super::*;
+    use serde_json::json;
+
+    fn client(sender: mpsc::SyncSender<Task>) -> RpcClient {
+        RpcClient {
+            shared: Arc::new(Shared {
+                state: Mutex::new(State {
+                    healthy: true,
+                    next_ticket: 1,
+                    waiting: HashMap::new(),
+                    wire: HashMap::new(),
+                }),
+                sender: Mutex::new(Some(sender)),
+                child: Mutex::new(None),
+            }),
+        }
+    }
+
+    #[test]
+    fn failed_enqueue_does_not_publish_a_notification_or_leave_a_waiter() {
+        for disconnected in [false, true] {
+            let (sender, receiver) = mpsc::sync_channel(0);
+            let mut receiver = Some(receiver);
+            if disconnected {
+                drop(receiver.take());
+            }
+            let client = client(sender);
+            let mut notified = false;
+            let result = client.call_with_queued("plan", json!({}), Duration::from_secs(1), || {
+                notified = true
+            });
+            assert_eq!(
+                result,
+                Err(if disconnected {
+                    RpcError::Io
+                } else {
+                    RpcError::PendingLimit
+                })
+            );
+            assert!(!notified);
+            assert!(lock(&client.shared.state).waiting.is_empty());
+            assert_eq!(client.is_healthy(), !disconnected);
+        }
+    }
+
+    #[test]
+    fn queued_callback_runs_outside_the_sender_lock() {
+        let (sender, _receiver) = mpsc::sync_channel(1);
+        let client = client(sender);
+        let result = client.call_with_queued("plan", json!({}), Duration::from_secs(1), || {
+            assert!(client.shared.sender.try_lock().is_ok());
+            client.shared.reject(1, RpcError::WorkerRejected);
+        });
+        assert_eq!(result, Err(RpcError::WorkerRejected));
     }
 }

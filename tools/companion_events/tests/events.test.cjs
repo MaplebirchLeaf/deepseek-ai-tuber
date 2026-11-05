@@ -171,3 +171,14 @@ test('160 short comments split by count as well as bytes without losing events',
  const seen=[];for(let i=0;i<10;i++){const r=await s.q.poll(token);assert.equal(r.degraded,false);if(!r.events.length)break;seen.push(...r.events.map(e=>e.event_id));s.q.ack(token,r.batch_id);}
  assert.deepEqual(seen,input.map(e=>project(e,'42',1800000000).event_id));
 });
+
+test('gift unit price uses diamondCount only and retains unknown prices without guessing',async()=>{
+ const m={method:'WebcastGiftMessage',msgIdStr:'priced',payload:{common:{roomId:'42'},giftId:'8',groupCount:1,comboCount:1,user:{id:'7',nickname:'甲'},gift:{name:'合成礼物',diamondCount:12}}};
+ const e=project(m,'42',1800000000);assert.equal(e.gift_unit_price,12);
+ const s=setup();assert.equal(s.q.receive(s.event,packet([e])),true);assert.equal((await s.q.poll(token)).events[0].gift_unit_price,12);
+ for(const value of [undefined,0,-1,1.5,1000000001,'wrong']) {
+  m.payload.gift.diamondCount=value;assert.equal(project(m,'42',1800000000).gift_unit_price,undefined);
+ }
+ m.payload.gift={name:'合成礼物',diamond_count:12,price:12};assert.equal(project(m,'42',1800000000).gift_unit_price,undefined);
+ const chatPrice={...p(),gift_unit_price:12},s2=setup();assert.equal(s2.q.receive(s2.event,packet([chatPrice])),false);
+});

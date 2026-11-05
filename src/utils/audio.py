@@ -143,6 +143,7 @@ class Audio:
             Audio.mixer_copywriting = PlaybackStream(1)
             # channel 2 给 BGM，channel 3 给点歌：歌和人声不共用通道，才能同时响
             Audio.mixer_song = PlaybackStream(3)
+            self._apply_initial_mix()
             self._start_media_thread(self._song_loop, 'song-player', daemon=True)
 
             # 空闲 BGM：人声来了只把音量压低，点歌的歌在放时完全让开（暂停）。
@@ -260,10 +261,13 @@ class Audio:
             texts = [message.get('content', '')]
         return all(self._broadcast_text_allowed(text) for text in texts)
 
-    def _publish_caption(self, text, message=None, generation=None):
+    def _publish_caption(self, text, message=None, generation=None, playback_id=None):
         """Publish or erase through the original file and stage endpoints."""
         with self._caption_lock:
             if generation is not None and generation != self._caption_generation:
+                return False
+            if playback_id is not None and (type(playback_id) is not str
+                    or re.fullmatch(r'[0-9a-f]{32}', playback_id) is None):
                 return False
             if text:
                 runtime = getattr(self, 'runtime_control', None)
@@ -286,8 +290,11 @@ class Audio:
                     success = False
             if config.get('web_captions_printer', 'enable'):
                 try:
+                    payload = {'content': text, 'speaker': (message or {}).get('speaker', 'main')}
+                    if text and playback_id is not None:
+                        payload['playback_id'] = playback_id
                     result = self.common.notify_stage(config.get('web_captions_printer', 'api_ip_port'),
-                        '/send_message', {'content': text, 'speaker': (message or {}).get('speaker', 'main')})
+                        '/send_message', payload)
                     success = result is not False and success
                 except Exception:
                     success = False
@@ -321,6 +328,9 @@ class Audio:
         return runtime.accepts(message.get('runtime_epoch', runtime.epoch))
 
     def game_message_is_current(self, message):
+        if (message.get('_speech_background') is True
+                and message.get('_commentary_epoch') != getattr(self, '_commentary_epoch', 0)):
+            return False
         if 'game_epoch' not in message:
             return True
         valid = getattr(self, 'game_epoch_valid', None)
@@ -972,6 +982,19 @@ class Audio:
         Audio.voice_tmp_path_queue_prebuffer_timer = timer
         timer.start()
 
+    def _prepare_speech_priority(self, message):
+        """Discard waiting game narration, never stop speech already playing."""
+        if not getattr(self, 'capability_mode', False):
+            return
+        with Audio.message_queue_lock, Audio.voice_tmp_path_queue_lock:
+            if message.get('type') == 'reread_top_priority':
+                self._commentary_epoch = getattr(self, '_commentary_epoch', 0) + 1
+                for queue in (Audio.message_queue, Audio.voice_tmp_path_queue):
+                    queue[:] = [item for item in queue if item.get('_speech_background') is not True]
+            elif message.get('_speech_background') is True:
+                message['_commentary_epoch'] = getattr(self, '_commentary_epoch', 0)
+            message['_speech_enqueued_at'] = time.monotonic()
+
     # 音频合成（edge-tts / vits_fast等）并播放
     def audio_synthesis(self, message):
         if not self._broadcast_message_allowed(message):
@@ -986,6 +1009,9 @@ class Audio:
                         message.setdefault('runtime_epoch', runtime.epoch)
                     if not self.runtime_message_is_current(message):
                         return {'code': 1, 'msg': '暂停或急停期间未派发声音。'}
+                    self._prepare_speech_priority(message)
+            else:
+                self._prepare_speech_priority(message)
             logger.debug(log_summary(message))
 
             # TTS类型为 none 时不合成音频
@@ -1024,7 +1050,7 @@ class Audio:
 
                 # 是否开启了音频播放
                 if self.config.get("play_audio", "enable"):
-                    self.data_priority_insert("等待合成消息", data_json)
+                    return self.data_priority_insert("等待合成消息", data_json)
                 return
             # 是否为助播-本地问答音频
             elif message['type'] == "assistant_anchor_audio":
@@ -1057,22 +1083,26 @@ class Audio:
                 return
 
             # 是否语句切分
-            if self.config.get("play_audio", "text_split_enable") and 'stage_gesture' not in message:
+            if (self.config.get("play_audio", "text_split_enable") and 'stage_gesture' not in message
+                    and not self._speech_pcm_wanted(message)):
                 sentences = self.common.split_sentences(message['content'])
+                receipt = {'code': 1, 'msg': '没有可加入队列的语音内容。'}
                 for s in sentences:
                     message_copy = deepcopy(message)  # 创建 message 的副本
                     message_copy["content"] = s  # 修改副本的 content
                     logger.debug(f"s={s}")
                     if not self.common.is_all_space_and_punct(s):
-                        self.data_priority_insert("等待合成消息", message_copy)  # 将副本放入队列中
+                        receipt = self.data_priority_insert("等待合成消息", message_copy)
+                        if receipt is False or (isinstance(receipt, dict)
+                                and 'code' in receipt and receipt['code'] != 200):
+                            return receipt
+                return receipt
             else:
-                self.data_priority_insert("等待合成消息", message)
-            
-
-            # 单独开线程播放
-            # threading.Thread(target=self.my_play_voice, args=(type, data, config, content,)).start()
+                return self.data_priority_insert("等待合成消息", message)
         except Exception as e:
             logger.error(traceback.format_exc())
+            if getattr(self, 'capability_mode', False):
+                return {'code': 1, 'msg': '语音未加入播放队列。'}
             return
 
 
@@ -1298,6 +1328,7 @@ class Audio:
                     "api_key": message.get("data", {}).get("api_key", ""),
                     "reference_id": message.get("data", {}).get("reference_id", ""),
                     "model": message.get("data", {}).get("model", "s2.1-pro-free"),
+                    "latency": message.get("data", {}).get("latency", "normal"),
                     "speed": message.get("data", {}).get("speed", 1.0),
                     "content": message["content"]
                 }
@@ -1475,6 +1506,28 @@ class Audio:
 
 
     # 合成音频并插入待播放队列
+    def _speech_pcm_wanted(self, message):
+        data = message.get('data')
+        return (getattr(self, 'capability_mode', False) and message.get('tts_type') in ('fish_audio', 'edge-tts')
+                and isinstance(data, dict) and data.get('streaming') is True
+                and message.get('type') != 'song' and self.config.get('play_audio', 'enable')
+                and self.config.get('play_audio', 'player') == 'pygame'
+                and not self.config.get('ddsp_svc', 'enable')
+                and not self.config.get('so_vits_svc', 'enable')
+                and not self.config.get('audio_random_speed', 'normal', 'enable')
+                and self.config.get('visual_body') not in ('xuniren', 'EasyAIVtuber', 'digital_human_video_player', 'live2d_TTS_LLM_GPT_SoVITS_Vtuber'))
+
+    def _speech_pcm_source(self, message):
+        if not self._speech_pcm_wanted(message):
+            return None
+        if message['tts_type'] == 'fish_audio':
+            from utils.audio_handle.fish_pcm_stream import FishPCMSource
+            source = FishPCMSource
+        else:
+            from utils.audio_handle.edge_pcm_stream import EdgePCMSource
+            source = EdgePCMSource
+        return source(message['data'], message['content'])
+
     async def my_play_voice(self, message):
         """合成音频并插入待播放队列
 
@@ -1538,6 +1591,9 @@ class Audio:
 
             if 'stage_gesture' in message:
                 data_json['stage_gesture'] = message['stage_gesture']
+            for key in ('_speech_background', '_commentary_epoch', '_speech_enqueued_at'):
+                if key in message:
+                    data_json[key] = message[key]
 
             # 区分消息类型是否是 回复xxx 并且 关闭了变声
             if message["type"] == "reply":
@@ -1563,6 +1619,16 @@ class Audio:
 
             return True
 
+
+        pcm_source = self._speech_pcm_source(message)
+        if pcm_source is not None:
+            data_json = build_playback(message, None)
+            for key in ('_speech_background', '_commentary_epoch', '_speech_enqueued_at'):
+                if key in message:
+                    data_json[key] = message[key]
+            data_json['_speech_pcm_stream'] = pcm_source
+            # Lazy descriptor only: networking begins at the original consumer.
+            return self.data_priority_insert('待播放音频列表', data_json).get('code') == 200
 
         resp_json = await self.tts_handle(message)
         if resp_json["result"]["code"] == 200:
@@ -1700,12 +1766,18 @@ class Audio:
                         song_stem = data_json.get("lyric_stem") or self._song_display_title(data_json)
                         data_json["lyric_stem"] = song_stem
                         caption_text = None
-                        if (self.config.get("choose_song") or {}).get("show_title", True) and not data_json.get("resumed"):
+                        if (self._song_captions_enabled(data_json)
+                                and (self.config.get("choose_song") or {}).get("show_title", True)
+                                and not data_json.get("resumed")):
                             caption_text = f"♪ {self._song_display_title(data_json)}"
                     else:
                         caption_text = data_json["content"]
 
-                    if caption_text:
+                    caption_on_play = (data_json.get('type') != 'song'
+                        and self.config.get('play_audio', 'player') == 'pygame'
+                        and self.config.get('visual_body') not in ('xuniren', 'EasyAIVtuber',
+                            'digital_human_video_player', 'live2d_TTS_LLM_GPT_SoVITS_Vtuber'))
+                    if caption_text and '_speech_pcm_stream' not in data_json and not caption_on_play:
                         self._publish_caption(caption_text, data_json, caption_generation)
 
                     # 洛曦 直播弹幕助手
@@ -1755,6 +1827,32 @@ class Audio:
                     if (not self.game_message_is_current(data_json)
                             or not self.runtime_message_is_current(data_json, playback=True)
                             or not self._broadcast_message_allowed(data_json)):
+                        continue
+
+                    if '_speech_pcm_stream' in data_json:
+                        Audio.normal_playing_song = False
+                        from utils.audio_handle.pcm_stream import PCMSource
+                        source = data_json['_speech_pcm_stream']
+                        if not isinstance(source, PCMSource):
+                            raise ValueError('invalid_speech_pcm_source')
+                        stream = Audio.mixer_normal
+                        stream.set_speaker(data_json.get('speaker', 'main'))
+                        stream.runtime_playback_epoch = data_json.get('runtime_playback_epoch')
+                        def start_pcm(action):
+                            runtime = getattr(self, 'runtime_control', None)
+                            with runtime.lock if runtime is not None else nullcontext():
+                                if not self.game_message_is_current(data_json) or not self.runtime_message_is_current(data_json):
+                                    return False
+                                if runtime is None:
+                                    action(); return True
+                                return runtime.guard_playback(data_json.get('runtime_playback_epoch'), action)
+                        result = stream.play_pcm_stream(source,
+                            lambda: not self._closing() and self.runtime_message_is_current(data_json, playback=True),
+                            start_pcm, lambda: self._publish_caption(caption_text, data_json, caption_generation,
+                                                                   getattr(stream, 'playback_id', None)))
+                        logger.info('speech_pcm_finished actor={} started={} underruns={} first_pcm_ms={}',
+                            data_json.get('speaker', 'main'), result['started'], result['underruns'], result.get('first_pcm_ms'))
+                        await self.send_audio_play_info_to_callback()
                         continue
 
                     # 根据接入的虚拟身体类型执行不同逻辑
@@ -1811,17 +1909,32 @@ class Audio:
                                 Audio.mixer_normal.set_speaker(data_json.get("speaker", "main"))
                                 Audio.mixer_normal.runtime_playback_epoch = data_json.get('runtime_playback_epoch')
                                 Audio.mixer_normal.music.load(voice_tmp_path)
+                                playback_id = None
+                                def play_clip():
+                                    nonlocal playback_id
+                                    playback_id = Audio.mixer_normal.music.play()
                                 if 'game_epoch' in data_json:
                                     guard = getattr(self, 'game_playback_guard', None)
-                                    if guard is None or not guard(data_json['game_epoch'], Audio.mixer_normal.music.play):
+                                    if guard is None or not guard(data_json['game_epoch'], play_clip):
                                         continue
                                 else:
-                                    Audio.mixer_normal.music.play()
+                                    play_clip()
+                                if caption_on_play and caption_text and playback_id is not None:
+                                    self._publish_caption(caption_text, data_json, caption_generation, playback_id)
+
+                                if getattr(self, 'capability_mode', False):
+                                    origin = ('game' if data_json.get('_speech_background') is True
+                                              else 'audience' if data_json.get('type') == 'reread_top_priority' else 'normal')
+                                    actor = data_json.get('speaker') if data_json.get('speaker') in ('main', 'pet') else 'other'
+                                    now = time.monotonic()
+                                    queued_ms = max(0, int((now - data_json.get('_speech_enqueued_at', now)) * 1000))
+                                    logger.info('speech_playback_started origin={} actor={} queue_ms={}', origin, actor, queued_ms)
 
                                 # 点歌歌词：后台按播放进度逐句发字幕，切歌/播完时停。不阻塞播放
                                 lyric_stop = None
                                 if (
                                     data_json.get("type") == "song"
+                                    and self._song_captions_enabled(data_json)
                                     and (self.config.get("choose_song") or {}).get("show_lyrics", True)
                                     and self.config.get("web_captions_printer", "enable")
                                 ):
@@ -1910,7 +2023,35 @@ class Audio:
             logger.error(traceback.format_exc())
 
 
-    # ---------- 点歌独立通道：说话时压低音量，不再排队等歌放完 ----------
+    # ---------- 点歌独立通道：可选人声避让，不再排队等歌放完 ----------
+
+    def _apply_initial_mix(self):
+        """Apply the saved per-lane trim in the Rust media worker too."""
+        initial = self.config.get('game_agent', 'broadcast_tools', 'initial_mix') or {}
+        if not isinstance(initial, dict):
+            raise ValueError('初始直播音量配置无效。')
+        levels = {name: initial.get(name, 100) for name in ('speech', 'music')}
+        if any(type(value) is not int or not 0 <= value <= 100 for value in levels.values()):
+            raise ValueError('初始直播音量须为0–100的整数。')
+        for name, stream in (('speech', Audio.mixer_normal), ('music', Audio.mixer_song)):
+            if stream is not None:
+                if name == 'music':
+                    stream.set_volume(clamp_ratio(self.config.get('choose_song', 'volume'), 0.35))
+                stream.set_gain(levels[name] / 100)
+
+    def mix_status(self):
+        """Live lane levels only; no system outputs, provider settings or paths."""
+        def level(stream):
+            if stream is None or not callable(getattr(stream, 'gain_status', None)):
+                return None
+            state = stream.gain_status()
+            return {'gain_percent': state['percent'], 'effective_percent': state['effective_percent']}
+        cfg = self.config.get('choose_song') or {}
+        music = level(Audio.mixer_song)
+        if music is not None:
+            music.update(base_percent=round(clamp_ratio(cfg.get('volume'), 0.35) * 100),
+                         duck_ratio_percent=round(clamp_ratio(cfg.get('duck_ratio'), 0.25) * 100))
+        return {'speech': level(Audio.mixer_normal), 'music': music}
 
     def _song_overlap_wanted(self, data_json):
         """这条点歌是否走独立通道。任何条件不满足都走原来的排队播放。"""
@@ -1983,8 +2124,25 @@ class Audio:
                     "playing": bool(Audio.song_current or Audio.song_playing or Audio.normal_playing_song),
                     "stopping": bool(Audio.song_current and Audio.song_current.get("_song_cancelled")),
                     "current_title": self._song_display_title(Audio.song_current),
+                    "current_source": (Audio.song_current or {}).get("song_origin", "request"),
                     "queued_titles": titles, "queued_count": len(titles),
+                    "queued_requests": sum(item.get("song_origin") != "recommendation" for item in self._pending_songs()),
                     "queue_limit": self._song_queue_limit()}
+
+    def prioritize_requested_song(self):
+        """Only replace automatic recommendations; spoken replies and requested songs stay."""
+        with Audio.song_queue_lock:
+            self._require_song_channel()
+            dropped = []
+            with Audio.message_queue_lock, Audio.voice_tmp_path_queue_lock:
+                for queue in (Audio.song_queue, Audio.message_queue, Audio.voice_tmp_path_queue):
+                    dropped.extend(item for item in queue if item.get("type") == "song" and item.get("song_origin") == "recommendation")
+                    queue[:] = [item for item in queue if not (item.get("type") == "song" and item.get("song_origin") == "recommendation")]
+            for item in dropped:
+                item['_song_cancelled'] = True
+            if (Audio.song_current or {}).get("song_origin") == "recommendation":
+                self._cancel_current_song(300)
+        self._drop_temp_files(dropped)
 
     def _require_song_channel(self):
         if not self.song_status()["available"]:
@@ -2094,7 +2252,7 @@ class Audio:
     def _play_song(self, data_json):
         """在点歌通道里放一首歌，直到放完 / 被取消 / 被限时切走。
 
-        放的过程中：她在说话就把音量压到 duck_ratio，说完再慢慢抬回来；
+        duck_ratio 小于1时说话会压低音乐再恢复；等于1时始终保持基础音量。
         歌词字幕跟着进度走，她说话时把字幕让给她。
         """
         caption_generation = self._caption_generation
@@ -2126,13 +2284,14 @@ class Audio:
         Audio.song_playing = True   # 先置位：加载整首歌要几百毫秒，BGM 不该在这段时间里继续响
         try:
             # 标题字幕（不带目录）
-            if cfg.get("show_title", True) and not resumed:
+            if self._song_captions_enabled(data_json) and cfg.get("show_title", True) and not resumed:
                 self._send_song_caption(f"♪ {self._song_display_title(data_json)}", data_json, caption_generation)
 
             stream.load(path)
             # Sound/FFmpeg 解码可能很慢，必须在取消锁外完成，之后再决定是否开声。
             prepared_sound = stream.prepare()
             if prepared_sound is None:
+                self._song_playback_result(data_json, False)
                 return
             runtime = getattr(self, 'runtime_control', None)
             with runtime.lock if runtime is not None else nullcontext():
@@ -2144,9 +2303,11 @@ class Audio:
                     stream.init()
                     stream.set_volume(volume)
                     stream.play(prepared_sound=prepared_sound)
+            self._song_playback_result(data_json, True)
             started = time.monotonic()
 
-            if cfg.get("show_lyrics", True) and self.config.get("web_captions_printer", "enable"):
+            if (self._song_captions_enabled(data_json) and cfg.get("show_lyrics", True)
+                    and self.config.get("web_captions_printer", "enable")):
                 threading.Thread(
                     target=self._run_lyric_display,
                     args=(stem, path, float(data_json.get("song_offset", 0.0)), resumed, lyric_stop, started,
@@ -2169,7 +2330,7 @@ class Audio:
                 speech = Audio.speech_active()
                 if speech:
                     Audio.last_speech_at = now
-                want_duck = speech or (now - Audio.last_speech_at < release_seconds)
+                want_duck = duck_ratio < 1 and (speech or now - Audio.last_speech_at < release_seconds)
                 if want_duck != ducked:
                     ducked = want_duck
                     logger.info(f"[点歌] {'她在说话，音乐压到 %d%%' % int(duck_ratio * 100) if ducked else '说完了，音乐恢复'}")
@@ -2187,6 +2348,9 @@ class Audio:
                         cut_at_seconds = played + 0.8
                         lyric_stop.set()
             play_finished = True
+        except Exception:
+            self._song_playback_result(data_json, False)
+            raise
         finally:
             lyric_stop.set()
             try:
@@ -2215,6 +2379,21 @@ class Audio:
             asyncio.run(self.send_audio_play_info_to_callback())
         except Exception:
             logger.error(traceback.format_exc())
+
+    def _song_playback_result(self, item, started):
+        """Report real recommendation playback, outside runtime/song locks."""
+        callback = getattr(self, 'song_playback_result', None)
+        if callback is not None and self._song_item_is_current(item) and self.runtime_message_is_current(item):
+            try:
+                callback(item, started)
+            except Exception:
+                logger.warning('Recommendation playback feedback unavailable.')
+
+    @staticmethod
+    def _song_captions_enabled(message):
+        # Background requests/recommendations have their own song card. Keep the
+        # speech lane intact while preserving legacy songs without this origin.
+        return message.get('song_origin') not in ('request', 'recommendation')
 
     def _send_song_caption(self, text, message=None, generation=None):
         """把一句字幕发给字幕服务（以及文件字幕），她正在说话时不发。"""
@@ -2354,6 +2533,7 @@ class Audio:
                     # 歌词继续跟着原歌的时间轴：续播段的起点 = 上一段起点 + 本段切掉的秒数
                     "lyric_stem": data_json.get("lyric_stem"),
                     "song_title": data_json.get("song_title"),
+                    **({"song_origin": data_json["song_origin"]} if "song_origin" in data_json else {}),
                     "song_offset": float(data_json.get("song_offset", 0.0)) + start_ms / 1000.0,
                 }
                 with Audio.song_queue_lock:

@@ -61,13 +61,13 @@ impl GiftQueue {
         self.prune(epoch, now);
         if self
             .last_success
-            .is_some_and(|last| now < last || now - last < Duration::from_secs(8))
+            .is_some_and(|last| now < last || now - last < Duration::from_secs(2))
         {
             return None;
         }
         self.pending
             .front()
-            .filter(|batch| now - batch.first_seen >= Duration::from_secs(2))
+            .filter(|batch| now - batch.first_seen >= Duration::from_millis(200))
             .map(|batch| &batch.event)
     }
     pub(super) fn pop(&mut self) -> Option<AcceptedInteraction> {
@@ -105,15 +105,51 @@ mod tests {
     fn rate_limit_retry_retains_the_same_batch_until_success() {
         let mut queue = GiftQueue::default();
         assert!(queue.push(event("companion:room:a", "小心心", 1), 1, at(0)));
-        assert!(queue.ready(1, at(1)).is_none());
-        assert_eq!(queue.ready(1, at(2)).unwrap().quantity, 1);
-        assert_eq!(queue.ready(1, at(3)).unwrap().quantity, 1);
+        assert!(queue.ready(1, Duration::from_millis(199)).is_none());
+        assert_eq!(
+            queue.ready(1, Duration::from_millis(200)).unwrap().quantity,
+            1
+        );
+        assert_eq!(
+            queue.ready(1, Duration::from_millis(201)).unwrap().quantity,
+            1
+        );
         assert_eq!(queue.len(), 1);
         assert!(queue.pop().is_some());
-        queue.delivered(at(3));
-        queue.push(event("companion:room:b", "鲜花", 1), 1, at(3));
-        assert!(queue.ready(1, at(10)).is_none());
-        assert!(queue.ready(1, at(11)).is_some());
+        queue.delivered(Duration::from_millis(201));
+        queue.push(
+            event("companion:room:b", "鲜花", 1),
+            1,
+            Duration::from_millis(201),
+        );
+        assert!(queue.ready(1, Duration::from_millis(2200)).is_none());
+        assert!(queue.ready(1, Duration::from_millis(2201)).is_some());
+        assert!(queue.pop().is_some());
+        assert!(queue.ready(1, at(3)).is_none());
+    }
+    #[test]
+    fn rapid_combo_merges_before_first_admission_without_renewing_the_dwell() {
+        let mut queue = GiftQueue::default();
+        queue.push(event("companion:room:a", "小心心", 1), 1, Duration::ZERO);
+        queue.push(
+            event("companion:room:a", "小心心", 2),
+            1,
+            Duration::from_millis(150),
+        );
+        assert!(queue.ready(1, Duration::from_millis(199)).is_none());
+        assert_eq!(
+            queue.ready(1, Duration::from_millis(200)).unwrap().quantity,
+            3
+        );
+        // Rejected admission is only inspected again, never popped or re-added.
+        assert_eq!(
+            queue.ready(1, Duration::from_millis(400)).unwrap().quantity,
+            3
+        );
+        assert_eq!(queue.len(), 1);
+        assert_eq!(queue.pop().unwrap().quantity, 3);
+        queue.delivered(Duration::from_millis(400));
+        assert!(queue.ready(1, Duration::from_secs(3)).is_none());
     }
     #[test]
     fn cumulative_delta_gifts_merge_without_extending_initial_dwell() {

@@ -4,7 +4,8 @@ use deepseek_broadcaster_core::conversation::*;
 use deepseek_broadcaster_core::memory::{MemoryScope, MemoryStore};
 use deepseek_broadcaster_core::runtime::{Character, EventKind, RuntimeConfig};
 use deepseek_broadcaster_core::thinking::{
-    TaskKind, ThinkingLevel, ThinkingPolicy, ThinkingSession,
+    TaskKind, ThinkingError, ThinkingLevel, ThinkingPolicy, ThinkingSession,
+    recoverable_empty_final, recoverable_initial_invalid_tool_reply, rejection_diagnostic,
 };
 use rusqlite::Connection;
 use serde_json::{Value, json};
@@ -105,6 +106,242 @@ fn task_policy_defaults_are_explicit_and_max_requires_an_explicit_choice() {
         ..Default::default()
     };
     assert_eq!(policy.level(TaskKind::GamePlanning), ThinkingLevel::Max);
+}
+
+#[test]
+fn rejection_diagnostics_use_only_fixed_codes_and_finish_categories() {
+    for (reason, expected) in [
+        (json!("stop"), "stop"),
+        (json!("tool_calls"), "tool_calls"),
+        (json!("length"), "length"),
+        (json!("content_filter"), "content_filter"),
+        (json!("function_call"), "function_call"),
+        (json!("PRIVATE_UNKNOWN_FINISH"), "other"),
+        (json!({"PRIVATE":"SECRET"}), "invalid"),
+        (Value::Null, "missing"),
+    ] {
+        let response = json!({"choices":[{"finish_reason":reason,"message":{"content":"PRIVATE_RESPONSE","reasoning_content":"PRIVATE_CHAIN"}}],"PRIVATE":"SECRET"});
+        let diagnostic = rejection_diagnostic(ThinkingError::InvalidReasoning, &response);
+        assert_eq!(
+            diagnostic,
+            json!({"schema_version":2,"code":"thinking_invalid_reasoning","finish_reason":expected,
+                "message":{"object":true,"role":"other","content_type":"string","content_blank":false,"content_invalid_controls":false,"tool_calls_present":false,"tool_calls_count":null,"tool_calls_count_capped":false},
+                "usage":{"prompt_tokens":null,"completion_tokens":null,"reasoning_tokens":null}})
+        );
+        assert!(!diagnostic.to_string().contains("PRIVATE"));
+    }
+    for response in [json!({}), json!({"choices":[]}), json!({"choices":[{},{}]})] {
+        assert_eq!(
+            rejection_diagnostic(
+                ThinkingError::Codec(completion::CodecError::InvalidChoice),
+                &response
+            )["finish_reason"],
+            "invalid_choices"
+        );
+    }
+    assert_ne!(
+        ThinkingError::InvalidReasoning.code(),
+        ThinkingError::InvalidPreface.code()
+    );
+    assert_ne!(
+        ThinkingError::UnauthorizedTool.code(),
+        ThinkingError::Codec(completion::CodecError::UnknownTool).code()
+    );
+}
+
+#[test]
+fn rejection_shape_reports_final_message_predicates_without_copying_any_provider_text() {
+    for (content, content_type, blank, controls) in [
+        (None, "missing", Value::Null, Value::Null),
+        (Some(Value::Null), "null", Value::Null, Value::Null),
+        (Some(json!(" \n\t")), "string", json!(true), json!(false)),
+        (
+            Some(json!("PRIVATE_TEXT\n")),
+            "string",
+            json!(false),
+            json!(false),
+        ),
+        (
+            Some(json!("PRIVATE_TEXT\0")),
+            "string",
+            json!(false),
+            json!(true),
+        ),
+        (
+            Some(json!([{"PRIVATE":"SECRET"}])),
+            "array",
+            Value::Null,
+            Value::Null,
+        ),
+        (
+            Some(json!({"PRIVATE":"SECRET"})),
+            "other",
+            Value::Null,
+            Value::Null,
+        ),
+        (Some(json!(true)), "other", Value::Null, Value::Null),
+    ] {
+        let mut message = json!({"role":"assistant","reasoning_content":"PRIVATE_CHAIN","tool_calls":[{"PRIVATE":"SECRET"}]});
+        if let Some(content) = content {
+            message["content"] = content;
+        }
+        let response = json!({"choices":[{"finish_reason":"stop","message":message}],"usage":{"prompt_tokens":123,"completion_tokens":8192,"completion_tokens_details":{"reasoning_tokens":99}}});
+        let diagnostic = rejection_diagnostic(
+            ThinkingError::Codec(completion::CodecError::InvalidMessage),
+            &response,
+        );
+        assert_eq!(diagnostic["schema_version"], 2);
+        assert_eq!(
+            diagnostic["message"],
+            json!({"object":true,"role":"assistant","content_type":content_type,"content_blank":blank,"content_invalid_controls":controls,"tool_calls_present":true,"tool_calls_count":1,"tool_calls_count_capped":false})
+        );
+        assert_eq!(
+            diagnostic["usage"],
+            json!({"prompt_tokens":123,"completion_tokens":8192,"reasoning_tokens":99})
+        );
+        assert_eq!(diagnostic.as_object().unwrap().len(), 5);
+        assert!(!diagnostic.to_string().contains("PRIVATE"));
+    }
+    let response = json!({"choices":[{"finish_reason":"stop","message":{"role":"PRIVATE_ROLE","content":"","tool_calls":vec![Value::Null;33]}}],"usage":{"prompt_tokens":true,"completion_tokens":1.5,"completion_tokens_details":{"reasoning_tokens":10_000_001}}});
+    let diagnostic = rejection_diagnostic(
+        ThinkingError::Codec(completion::CodecError::InvalidMessage),
+        &response,
+    );
+    assert_eq!(diagnostic["message"]["role"], "other");
+    assert_eq!(diagnostic["message"]["tool_calls_count"], 32);
+    assert_eq!(diagnostic["message"]["tool_calls_count_capped"], true);
+    assert_eq!(
+        diagnostic["usage"],
+        json!({"prompt_tokens":null,"completion_tokens":null,"reasoning_tokens":null})
+    );
+    assert!(!diagnostic.to_string().contains("PRIVATE"));
+    for message in [Value::Null, json!("PRIVATE_MESSAGE"), json!([])] {
+        let diagnostic = rejection_diagnostic(
+            ThinkingError::Codec(completion::CodecError::InvalidMessage),
+            &json!({"choices":[{"finish_reason":"stop","message":message}]}),
+        );
+        assert_eq!(diagnostic["message"]["object"], false);
+        assert_eq!(diagnostic["message"]["content_type"], "missing");
+        assert_eq!(diagnostic["message"]["tool_calls_count"], Value::Null);
+        assert_eq!(
+            diagnostic["usage"],
+            json!({"prompt_tokens":null,"completion_tokens":null,"reasoning_tokens":null})
+        );
+    }
+}
+
+#[test]
+fn only_an_empty_assistant_final_without_tools_refusal_or_unsafe_controls_is_recoverable() {
+    let error = ThinkingError::Codec(completion::CodecError::InvalidMessage);
+    for content in [Value::Null, json!(""), json!(" \n\t")] {
+        let base = json!({"choices":[{"index":0,"finish_reason":"stop","message":{"role":"assistant","content":content}}]});
+        assert!(recoverable_empty_final(error, &base));
+        for (key, value) in [
+            ("role", json!("other")),
+            ("content", json!([])),
+            ("content", json!("\0")),
+            ("content", json!("真实非空文本")),
+            ("refusal", json!(false)),
+            ("function_call", json!({})),
+            ("tool_calls", json!([{}])),
+        ] {
+            let mut response = base.clone();
+            response["choices"][0]["message"][key] = value;
+            assert!(!recoverable_empty_final(error, &response), "{key}");
+        }
+        let mut response = base.clone();
+        response["choices"][0]["finish_reason"] = json!("length");
+        assert!(!recoverable_empty_final(error, &response));
+        assert!(!recoverable_empty_final(
+            ThinkingError::InvalidReasoning,
+            &base
+        ));
+    }
+}
+
+#[test]
+fn malformed_initial_tool_recovery_requires_current_authority_and_bounded_safe_shape() {
+    let fixture = Fixture::new();
+    let mut core = fixture.core();
+    let request = start(&mut core, "测试格式异常");
+    let mut response = tool("call-1", Value::Null, Value::Null);
+    response["choices"][0]["message"]["tool_calls"][0]["index"] = json!(0);
+    let error = ThinkingError::Codec(completion::CodecError::InvalidToolCall);
+    let mut session = ThinkingSession::new(&request, ThinkingLevel::Off).unwrap();
+    session.encode_request(&request).unwrap();
+    assert_eq!(
+        session.parse_completion(request.id, &response).err(),
+        Some(error)
+    );
+    assert!(recoverable_initial_invalid_tool_reply(
+        &request, error, &response
+    ));
+    for (pointer, value) in [
+        ("/choices/0/finish_reason", json!("length")),
+        ("/choices/0/message/role", json!("tool")),
+        ("/choices/0/message/content", json!([])),
+        ("/choices/0/message/content", json!("x".repeat(4001))),
+        ("/choices/0/message/content", json!("\0")),
+        (
+            "/choices/0/message/tool_calls/0/function/name",
+            json!("shell"),
+        ),
+        (
+            "/choices/0/message/tool_calls/0/function/name",
+            json!("music_pause"),
+        ),
+        (
+            "/choices/0/message/tool_calls/0/function/arguments",
+            json!("x".repeat(4097)),
+        ),
+        (
+            "/choices/0/message/tool_calls/0/function/arguments",
+            json!("{broken"),
+        ),
+        ("/choices/0/message/tool_calls/0/id", json!("x".repeat(97))),
+        ("/choices/0/message/tool_calls/0/index", json!("PRIVATE")),
+    ] {
+        let mut invalid = response.clone();
+        *invalid.pointer_mut(pointer).unwrap() = value;
+        assert!(
+            !recoverable_initial_invalid_tool_reply(&request, error, &invalid),
+            "{pointer}"
+        );
+    }
+    for key in ["refusal", "function_call"] {
+        let mut invalid = response.clone();
+        invalid["choices"][0]["message"][key] = json!({});
+        assert!(!recoverable_initial_invalid_tool_reply(
+            &request, error, &invalid
+        ));
+    }
+    let mut disabled = request.clone();
+    disabled.music_tools = false;
+    assert!(!recoverable_initial_invalid_tool_reply(
+        &disabled, error, &response
+    ));
+    disabled.music_tools = true;
+    disabled.music_actions.clear();
+    assert!(!recoverable_initial_invalid_tool_reply(
+        &disabled, error, &response
+    ));
+    assert!(!recoverable_initial_invalid_tool_reply(
+        &request,
+        ThinkingError::UnauthorizedTool,
+        &response
+    ));
+    response["choices"][0]["message"]["tool_calls"][0]
+        .as_object_mut()
+        .unwrap()
+        .remove("index");
+    let mut session = ThinkingSession::new(&request, ThinkingLevel::Off).unwrap();
+    session.encode_request(&request).unwrap();
+    let reply = session.parse_completion(request.id, &response).unwrap();
+    let followup = advance(&mut core, &request, reply);
+    response["choices"][0]["message"]["tool_calls"][0]["index"] = json!(0);
+    assert!(!recoverable_initial_invalid_tool_reply(
+        &followup, error, &response
+    ));
 }
 
 #[test]

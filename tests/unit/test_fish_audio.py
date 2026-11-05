@@ -45,6 +45,32 @@ def test_default_free_model_uses_original_reference_and_returns_audio(fish, monk
     assert body['prosody']['speed'] == 1
 
 
+@pytest.mark.parametrize('latency', ['normal', 'balanced', 'low'])
+def test_latency_mode_is_forwarded_without_changing_voice_or_bitrate(fish, monkeypatch, latency):
+    requests = []
+    def request(req, **kwargs):
+        requests.append(req)
+        return io.BytesIO(b'ID3-local-test')
+    monkeypatch.setattr('urllib.request.urlopen', request)
+    path = fish[0].fish_audio_api({'api_key':'FAKE_FISH_KEY','content':'测试',
+        'reference_id':'original-voice','latency':latency})
+    assert Path(path).read_bytes() == b'ID3-local-test'
+    body = json.loads(requests[0].data)
+    assert body['latency'] == latency and body['reference_id'] == 'original-voice'
+    assert body['format'] == 'mp3' and body['mp3_bitrate'] == 192
+    assert requests[0].get_header('Model') == 's2.1-pro-free'
+    assert fish[0].last_fish_timing['bytes'] == 14
+    assert set(fish[0].last_fish_timing) == {'latency','headers_ms','first_byte_ms','complete_ms','bytes'}
+
+
+@pytest.mark.parametrize('latency', [None, '', 'fast', 'LOW', True, {'latency':'low'}])
+def test_invalid_latency_fails_before_sending_or_reusing_old_timing(fish, monkeypatch, latency):
+    fish[0].last_fish_timing = {'old':True}
+    monkeypatch.setattr('urllib.request.urlopen', lambda *_args,**_kwargs: pytest.fail('invalid mode must not send'))
+    assert fish[0].fish_audio_api({'api_key':'FAKE_FISH_KEY','content':'测试','latency':latency}) is None
+    assert fish[0].last_fish_timing is None
+
+
 @pytest.mark.parametrize('error', [HTTPError('https://api.fish.audio/v1/tts', 401, 'FAKE_FISH_KEY', {}, None),
                                  RuntimeError('FAKE_FISH_KEY')])
 def test_errors_never_log_server_echoed_credentials(fish, monkeypatch, error):

@@ -94,6 +94,21 @@ def test_release_latches_session_and_never_replays_a_late_action(session):
         session.environment()
 
 
+def test_right_click_is_forwarded_only_for_a_gamescope_session(session, monkeypatch):
+    import io
+    from types import SimpleNamespace
+    stream = io.BytesIO()
+    session._driver, session.ready = SimpleNamespace(stdin=stream), {'ready': True}
+    monkeypatch.setattr(session, 'status', lambda: {'backend': 'xephyr'})
+    with pytest.raises(RuntimeError, match='Gamescope'):
+        session.request('right_click', x=10, y=10)
+    assert stream.getvalue() == b''
+    monkeypatch.setattr(session, 'status', lambda: {'backend': 'gamescope'})
+    monkeypatch.setattr(session, '_reply', lambda sequence, timeout: {'ready': True})
+    assert session.request('right_click', x=10, y=10)['ready']
+    assert json.loads(stream.getvalue()) == {'id': 1, 'op': 'right_click', 'x': 10, 'y': 10}
+
+
 def test_close_stops_only_children_started_by_this_adapter(session):
     unrelated = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(20)'], start_new_session=True)
     try:

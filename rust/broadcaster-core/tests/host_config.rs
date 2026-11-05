@@ -519,3 +519,31 @@ fn stage_and_operator_origins_cannot_share_a_port() {
         assert!(matches!(f.load(), Err(ConfigError::InvalidField)));
     }
 }
+
+#[test]
+fn gift_tier_thresholds_are_optional_strict_and_configurable() {
+    let f = Fixture::new();
+    assert_eq!(
+        f.load().unwrap().gift_tiers.definitions()[1]["min_price"],
+        10
+    );
+    let mut value = f.base();
+    value["broadcast_interactions"] = json!({"gift_tier_thresholds":[5,50,500]});
+    f.write(&value);
+    assert_eq!(
+        f.load().unwrap().gift_tiers.definitions()[1]["min_price"],
+        5
+    );
+    for invalid in [
+        json!([1, 10, 100]),
+        json!([10, 10, 100]),
+        json!([100, 10, 1000]),
+        json!([10, 100]),
+        json!([10, 100, "1000"]),
+        json!([10, 100, 1_000_000_001_u64]),
+    ] {
+        value["broadcast_interactions"]["gift_tier_thresholds"] = invalid;
+        f.write(&value);
+        assert!(f.load().is_err());
+    }
+}

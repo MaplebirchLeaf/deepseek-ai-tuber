@@ -33,6 +33,11 @@ INTERACTIONS = deque(maxlen=12)
 INTERACTION_SEQ = 0
 
 
+def valid_playback_id(value):
+    return (type(value) is str and len(value) == 32
+            and all(c in '0123456789abcdef' for c in value))
+
+
 def emit(event):
     """运行日志。日志写不进去（编码、文件被占用……）不能让请求处理线程崩掉。
 
@@ -69,8 +74,15 @@ class Handler(BaseHTTPRequestHandler):
 
         if parsed.path == '/send_message':
             text = query.get('content', [''])[0][:1000]
+            playback_id = query.get('playback_id', [None])[0]
+            if playback_id is not None and not valid_playback_id(playback_id):
+                self.send_error(400, 'Invalid playback identity')
+                return
             with LOCK:
+                STATE.pop('playback_id', None)
                 STATE.update(id=STATE['id'] + 1, text=text, at=now, speaker=actor)
+                if playback_id is not None:
+                    STATE['playback_id'] = playback_id
                 value = dict(STATE)
             OUT.mkdir(parents=True, exist_ok=True)
             (OUT / 'caption-last.json').write_text(json.dumps(value, ensure_ascii=False), encoding='utf-8')

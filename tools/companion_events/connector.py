@@ -87,7 +87,7 @@ class CompanionEvents:
         transport = Path(owner['transport_path'])
         if not transport.is_absolute() or transport.name != 'pipe_client.exe' or not transport.is_file():
             raise ValueError('invalid_transport')
-        from tools.companion_local.client import app_running
+        from tools.companion_local.client import app_running, display_environment
         env_path = Path(owner['runtime_env_path'])
         if not env_path.is_absolute() or not env_path.is_file() or env_path.stat().st_size > 32768:
             raise ValueError('source_unavailable')
@@ -97,12 +97,13 @@ class CompanionEvents:
             raise ValueError('source_unavailable')
         if not all(isinstance(runtime.get(k), str) and Path(runtime[k]).is_absolute() and Path(runtime[k]).is_file() for k in ('WINELOADER', 'WINESERVER')):
             raise ValueError('source_unavailable')
-        env = {key: os.environ[key] for key in ('PATH', 'HOME', 'USER', 'LOGNAME', 'LANG', 'LC_ALL', 'TMPDIR', 'XDG_RUNTIME_DIR', 'DBUS_SESSION_BUS_ADDRESS') if key in os.environ}
-        for key in ('WINEPREFIX', 'WINEARCH', 'WINELOADER', 'WINESERVER', 'WINEDLLPATH', 'LD_LIBRARY_PATH', 'DISPLAY', 'WAYLAND_DISPLAY', 'XDG_RUNTIME_DIR'):
+        env = {key: os.environ[key] for key in ('PATH', 'HOME', 'USER', 'LOGNAME', 'LANG', 'LC_ALL', 'TMPDIR', 'DBUS_SESSION_BUS_ADDRESS') if key in os.environ}
+        for key in ('WINEPREFIX', 'WINEARCH', 'WINELOADER', 'WINESERVER', 'WINEDLLPATH', 'LD_LIBRARY_PATH', 'PULSE_SINK', 'PULSE_SOURCE'):
             if key in runtime:
                 if not isinstance(runtime[key], str):
                     raise ValueError('source_unavailable')
                 env[key] = runtime[key]
+        env.update(display_environment(prefix))
         env['WINEDEBUG'] = '-all'
         # An old unpatched SDK gets only this credential-free probe, never the token.
         probe = self._invoke(transport, env, 'DFY_PUBLIC_EVENTS_PROBE', [], deadline)

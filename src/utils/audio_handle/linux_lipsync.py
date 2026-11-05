@@ -15,27 +15,39 @@ import pygame
 
 
 class PlaybackMeter(threading.Thread):
-    def __init__(self, sound, channel, output=None, speaker='main'):
+    def __init__(self, sound, channel, output=None, speaker='main', streaming=False, playback_id=None):
         super().__init__(daemon=True)
         if speaker not in ('main', 'pet'):
             raise ValueError('Unknown playback speaker')
+        if playback_id is not None and (type(playback_id) is not str or len(playback_id) != 32
+                or any(c not in '0123456789abcdef' for c in playback_id)):
+            raise ValueError('Invalid playback identity')
         self.speaker = speaker
+        self.playback_id = playback_id
         self.channel = channel
         self.output = Path(output) if output is not None else stage_signal_dir() / 'mouth.json'
         self.output.parent.mkdir(parents=True, exist_ok=True)
-        pcm = pygame.sndarray.array(sound)
         self.rate, sample_format, _ = pygame.mixer.get_init()
-        self.samples = pcm.astype(np.float32)
-        if sample_format > 0:
-            self.samples -= 2 ** (sample_format - 1)
-        self.samples /= 2 ** (abs(sample_format) - 1)
+        self.sample_format = sample_format
+        self.streaming = streaming
+        self.sound = sound
+        self._set_sound(sound)
         self.done = threading.Event()
         self.paused = False
+
+    def _set_sound(self, sound):
+        pcm = pygame.sndarray.array(sound) if sound is not None else np.empty(0)
+        self.samples = pcm.astype(np.float32)
+        if self.sample_format > 0:
+            self.samples -= 2 ** (self.sample_format - 1)
+        self.samples /= 2 ** (abs(self.sample_format) - 1)
 
     def publish(self, peak, active):
         state = {"updated_at": time.time(), "peak": float(peak),
                  "source_pid": os.getpid(), "session_count": int(active),
                  "source": "linux-pygame-pcm-estimate", "speaker": self.speaker}
+        if self.playback_id is not None:
+            state['playback_id'] = self.playback_id
         temporary = self.output.with_suffix(f".{os.getpid()}.tmp")
         temporary.write_text(json.dumps(state), encoding="utf-8")
         os.replace(temporary, self.output)
@@ -49,15 +61,26 @@ class PlaybackMeter(threading.Thread):
         cursor = 0.0
         last = time.monotonic()
         try:
-            while not self.done.is_set() and self.channel.get_busy():
+            while not self.done.is_set() and (self.streaming or self.channel.get_busy()):
                 now = time.monotonic()
+                if self.streaming:
+                    sound = self.channel.get_sound() if self.channel.get_busy() else None
+                    if sound is not self.sound:
+                        self.sound = sound
+                        self._set_sound(sound)
+                        cursor = 0.0
+                        last = now
                 if not self.paused:
                     cursor += now - last
                 last = now
                 start = int(cursor * self.rate)
                 window = self.samples[start:start + max(1, int(self.rate * .04))]
                 peak = 0 if self.paused or not window.size else np.max(np.abs(window)) * self.channel.get_volume()
-                self.publish(peak, not self.paused)
+                # An identified session survives a pause or temporary PCM gap;
+                # only finally publishes its terminal active=0 signal.
+                active = (True if self.playback_id is not None else
+                          not self.paused and (not self.streaming or self.sound is not None))
+                self.publish(peak, active)
                 self.done.wait(.04)
         finally:
             self.publish(0, False)

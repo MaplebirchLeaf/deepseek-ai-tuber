@@ -30,6 +30,22 @@ def test_priority_is_a_dedicated_fixed_audio_type_and_never_accepts_a_caller_mes
         await worker.close()
     asyncio.run(run())
 
+def test_background_speech_is_a_fixed_owned_game_type_and_cannot_change_its_origin():
+    async def run():
+        replies=[]; ports=MediaPorts(mock=True); worker=Worker(ports,lambda line:replies.append(json.loads(line)))
+        ports.executor.register_boot('operator-boot'); ports.executor.control('operator-boot',1,'resume')
+        await worker.handle(envelope(1,epoch=1,op='speech.background',text='游戏旁白'))
+        assert replies[-1]['ok']
+        assert ports.audio.messages[-1]['type']=='idle_time_task'
+        assert ports.audio.messages[-1]['content_type']=='reread'
+        assert ports.audio.messages[-1]['_speech_background'] is True
+        await worker.handle(envelope(2,epoch=1,op='speech.background',text='伪造',priority='high'))
+        assert replies[-1]['error']=='invalid_request'
+        await worker.handle(envelope(3,epoch=1,op='speech.background',text='错误角色',actor='pet'))
+        assert replies[-1]['error']=='invalid_actor'
+        await worker.close()
+    asyncio.run(run())
+
 
 def test_synthesis_while_paused_uses_role_voice_but_never_enqueues_or_echoes_private_fields(tmp_path):
     async def run():

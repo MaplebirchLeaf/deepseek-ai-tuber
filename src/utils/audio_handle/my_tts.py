@@ -910,11 +910,16 @@ class MY_TTS:
 
     # 请求Fish Audio官方API
     def fish_audio_api(self, data):
+        self.last_fish_timing = None
         try:
-            import json, urllib.request, urllib.error, uuid
+            import json, urllib.request, urllib.error, uuid, time
             model = data.get("model", "s2.1-pro-free")
             if model != "s2.1-pro-free":
                 logger.error("Fish Audio 当前仅允许 s2.1-pro-free；未发送请求。")
+                return None
+            latency = data.get("latency", "normal")
+            if latency not in ("normal", "balanced", "low"):
+                logger.error("Fish Audio latency须为normal、balanced或low；未发送请求。")
                 return None
             api_key = data.get("api_key") or os.environ.get("FISH_API_KEY", "")
             if not api_key:
@@ -926,7 +931,7 @@ class MY_TTS:
                 "text": data["content"],
                 "format": "mp3",
                 "mp3_bitrate": 192,
-                "latency": "normal",
+                "latency": latency,
                 "normalize": True,
                 "prosody": {"speed": float(data.get("speed", 1.0)), "volume": 0, "normalize_loudness": True}
             }
@@ -947,9 +952,25 @@ class MY_TTS:
             file_name = 'fish_audio_' + uuid.uuid4().hex + '.mp3'
             voice_tmp_path = self.common.get_new_audio_path(self.audio_out_path, file_name)
 
+            started = time.monotonic()
             with urllib.request.urlopen(req, timeout=120) as r:
+                headers_at = time.monotonic()
+                first = r.read(1)
+                first_at = time.monotonic()
+                received = len(first)
                 with open(voice_tmp_path, "xb") as f:
-                    f.write(r.read())
+                    f.write(first)
+                    while chunk := r.read(65536):
+                        f.write(chunk)
+                        received += len(chunk)
+            self.last_fish_timing = {
+                "latency": latency,
+                "headers_ms": max(0, round((headers_at-started)*1000)),
+                "first_byte_ms": max(0, round((first_at-started)*1000)),
+                "complete_ms": max(0, round((time.monotonic()-started)*1000)),
+                "bytes": received,
+            }
+            logger.info("FISH_TIMING {}", json.dumps(self.last_fish_timing, separators=(',', ':')))
 
             logger.info(f"Fish Audio 合成成功，保存至: {voice_tmp_path}")
             return voice_tmp_path

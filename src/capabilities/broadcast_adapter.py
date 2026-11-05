@@ -32,14 +32,15 @@ def validate(value):
             or bool(value['batch_id'])!=bool(value['events'])):
         raise CapabilityRejected('invalid_broadcast_feed')
     for event in value['events']:
-        if (type(event) is not dict or not EVENT<=set(event) or set(event)-EVENT-{'viewer_key','combo_key'}
+        if (type(event) is not dict or not EVENT<=set(event) or set(event)-EVENT-{'viewer_key','combo_key','gift_unit_price'}
                 or event['kind'] not in ('comment','gift','entrance')
                 or not text(event['event_id'],128) or not text(event['username'],80)
                 or not text(event['text'],4000,True,True)
                 or type(event['quantity']) is not int or not 1<=event['quantity']<=10000
                 or type(event['received_at']) is not int or not 0<event['received_at']<2**63
                 or not digest(event.get('viewer_key')) or not digest(event.get('combo_key'))
-                or event['kind']!='gift' and (event['quantity']!=1 or event.get('combo_key') is not None)):
+                or 'gift_unit_price' in event and (type(event['gift_unit_price']) is not int or not 1<=event['gift_unit_price']<=1_000_000_000)
+                or event['kind']!='gift' and (event['quantity']!=1 or event.get('combo_key') is not None or 'gift_unit_price' in event)):
             raise CapabilityRejected('invalid_broadcast_feed')
     return value
 
@@ -52,8 +53,16 @@ class BroadcastAdapter:
             settings = config.get('companion_events') or {}
             if type(settings) is dict and settings.get('enabled') is True:
                 try:
-                    from tools.companion_events.connector import CompanionEvents
-                    self._source = CompanionEvents(root, config)
+                    backend = settings.get('backend','visible_ui')
+                    if backend == 'visible_ui':
+                        from tools.companion_events.visible_native import NativeSnapshot
+                        from tools.companion_events.visible_feed import VisibleFeed
+                        self._source = VisibleFeed(NativeSnapshot(root,settings.get('reader_manifest')))
+                    elif backend == 'legacy_13_2_3':
+                        from tools.companion_events.connector import CompanionEvents
+                        self._source = CompanionEvents(root, config)
+                    else:
+                        raise ValueError('unsupported_companion_backend')
                 except Exception:
                     self._unavailable = True
 

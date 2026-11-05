@@ -205,3 +205,16 @@ def test_legacy_bad_encoding_is_a_safe_configuration_error():
     with pytest.raises(music.NeteaseError) as error:
         music.credential_status()
     assert 'private' not in str(error.value)
+
+
+@pytest.mark.parametrize('response,track_only', [
+    ({'code':200,'data':[{'id':1,'code':404}]},True),
+    ({'code':200,'data':[{'id':1,'freeTrialInfo':{'start':0},'url':'https://m7.music.126.net/song.mp3'}]},True),
+    ({'code':200,'data':[{'id':1,'url':None}]},True),
+    ({'code':301,'data':[]},False),
+])
+def test_track_restriction_is_distinct_from_account_or_service_failure(monkeypatch,response,track_only):
+    music.save_music_u('fake-session')
+    monkeypatch.setattr(music,'_http_get',lambda *_a,**_kw:(json.dumps(response).encode(),'application/json'))
+    with pytest.raises(music.NeteaseError) as error:music._account_url(1,{})
+    assert isinstance(error.value,music.NeteaseTrackUnavailable) is track_only

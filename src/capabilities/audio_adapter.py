@@ -15,8 +15,8 @@ def require_media_dispatch(receipt):
 
 
 def build_speech_message(builder, actor, text, markers, *, priority='normal', gesture=None):
-    """Only the trusted owner selects one of the two established queue types."""
-    if type(priority) is not str or priority not in ('normal', 'high'):
+    """Only the trusted owner selects an established queue type."""
+    if type(priority) is not str or priority not in ('normal', 'high', 'background'):
         raise CapabilityRejected('invalid_priority')
     built = builder(actor, text)
     allowed = {'type', 'tts_type', 'data', 'config', 'username', 'content', 'speaker',
@@ -24,8 +24,11 @@ def build_speech_message(builder, actor, text, markers, *, priority='normal', ge
     if type(built) is not dict or built.keys() - allowed:
         raise CapabilityRejected('invalid_speech_message')
     message = dict(built)
-    message.update(type='reread_top_priority' if priority == 'high' else 'reread',
+    queue_type = {'high': 'reread_top_priority', 'background': 'idle_time_task', 'normal': 'reread'}[priority]
+    message.update(type=queue_type,
                    speaker=actor, content=text, **markers)
+    if priority == 'background':
+        message.update(content_type='reread', _speech_background=True)
     if gesture is not None:
         message['stage_gesture'] = gift_gesture(gesture)
     return message

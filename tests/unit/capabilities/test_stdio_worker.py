@@ -148,13 +148,38 @@ def test_raw_provider_uses_one_private_configured_model_without_history_or_retry
     body = {'messages': [{'role': 'user', 'content': 'hi'}], 'max_tokens': 64,
             'thinking': {'type': 'enabled'}, 'reasoning_effort': 'high'}
     provider = RawProvider(Config(), factory)
-    assert asyncio.run(provider.complete(body, 'main')) == {'choices': []}
+    async def run():
+        try:
+            return await provider.complete(body, 'main')
+        finally:
+            await provider.aclose()
+    assert asyncio.run(run()) == {'choices': []}
     assert len(calls) == 1 and calls[0]['model'] == 'unchanged-model'
     assert calls[0]['messages'] == body['messages'] and calls[0]['extra_body']['reasoning_effort'] == 'high'
     assert options[0]['max_retries'] == 0 and options[0]['timeout'] <= 60 and closed == [True]
     with pytest.raises(ValueError, match='invalid_provider_request'):
         asyncio.run(provider.complete(dict(body, model='override'), 'main'))
     assert len(calls) == 1
+
+
+@pytest.mark.parametrize('close_fails', [False, True])
+def test_worker_closes_provider_pool_once_without_skipping_media_cleanup(close_fails, caplog):
+    async def run():
+        events = []
+        class Provider:
+            async def aclose(self):
+                events.append('provider')
+                if close_fails: raise RuntimeError('PRIVATE_CLOSE_DETAILS')
+        ports = MediaPorts(mock=True, provider=Provider())
+        close_media = ports.close
+        def cleanup():
+            events.append('media'); close_media()
+        ports.close = cleanup
+        worker = Worker(ports, lambda _: None)
+        await worker.close(); await worker.close()
+        assert events == ['provider', 'media']
+    asyncio.run(run())
+    assert 'PRIVATE_CLOSE_DETAILS' not in caplog.text
 
 
 def test_header_duplicate_fields_and_unknown_protocol_are_not_accepted():
@@ -188,6 +213,65 @@ def test_late_provider_that_suppresses_cancellation_cannot_publish_or_overlap_ne
     asyncio.run(run())
 
 
+def test_game_plan_preemption_is_exact_and_late_success_cannot_publish_or_overlap_pet():
+    async def run():
+        started, release = asyncio.Event(), asyncio.Event()
+        pet_started, pet_release = asyncio.Event(), asyncio.Event()
+        class Provider:
+            async def complete(self, body, actor):
+                if actor == 'main':
+                    started.set()
+                    try: await release.wait()
+                    except asyncio.CancelledError: await release.wait()
+                else:
+                    pet_started.set();await pet_release.wait()
+                return {'choices':[{'message':{'content':'LATE_PLAN_MUST_NOT_ESCAPE'}}]}
+        replies=[];ports=MediaPorts(mock=True,provider=Provider())
+        worker=Worker(ports,lambda line:replies.append(json.loads(line)))
+        ports.executor.register_boot('test-boot');ports.executor.control('test-boot',1,'resume')
+        ports.game_control('resume',1)
+        async def send(n,op,**fields):
+            envelope=command(n);envelope.update(fields)
+            await worker.handle(dict(protocol=1,rpc_id=f'r{n}',op=op,**envelope))
+        await send(1,'provider.complete',body={'response_format':{'type':'json_object'}},planning_id='plan-1',game_generation=1)
+        await started.wait()
+        await send(2,'provider.cancel_plan',planning_id='old-plan',game_generation=1)
+        assert replies[-1]['result']=={'requested':False} and not worker.provider_task.done()
+        await send(3,'provider.cancel_plan',planning_id='plan-1',game_generation=1)
+        assert replies[-1]['result']=={'requested':True}
+        await asyncio.sleep(0)
+        await send(4,'provider.complete',body={},actor='pet')
+        assert replies[-1]['error']=='provider_busy'
+        release.set();await worker.provider_task
+        assert next(r for r in replies if r['rpc_id']=='r1')['error']=='provider_preempted'
+        assert 'LATE_PLAN_MUST_NOT_ESCAPE' not in json.dumps(replies)
+        assert ports.game_mode=='auto' and ports.game_generation==1
+        await send(5,'provider.complete',body={},actor='pet');await pet_started.wait()
+        await send(6,'provider.cancel_plan',planning_id='plan-1',game_generation=1)
+        assert replies[-1]['result']=={'requested':False} and not worker.provider_task.done()
+        pet_release.set();await worker.provider_task
+        assert replies[-1]['rpc_id']=='r5' and replies[-1]['ok']
+        await send(7,'provider.cancel_plan',planning_id='plan-1',game_generation=1,actor='pet')
+        assert replies[-1]['error']=='invalid_actor'
+        await worker.close()
+    asyncio.run(run())
+
+
+def test_game_plan_cancel_before_provider_task_started_still_completes_original_rpc():
+    async def run():
+        class Provider:
+            async def complete(self,*_): pytest.fail('pre-cancelled plan must never send a model request')
+        ports=MediaPorts(mock=True,provider=Provider());replies=[]
+        worker=Worker(ports,lambda line:replies.append(json.loads(line)))
+        ports.executor.register_boot('test-boot');ports.executor.control('test-boot',1,'resume');ports.game_control('resume',1)
+        await worker.handle(dict(protocol=1,rpc_id='r1',op='provider.complete',**command(1,body={'response_format':{'type':'json_object'}},planning_id='p1',game_generation=1)))
+        await worker.handle(dict(protocol=1,rpc_id='r2',op='provider.cancel_plan',**command(2,planning_id='p1',game_generation=1)))
+        await worker.provider_task
+        assert next(r for r in replies if r['rpc_id']=='r1')['error']=='provider_preempted'
+        await worker.close()
+    asyncio.run(run())
+
+
 def test_invalid_frame_closes_stdio_without_a_fallback_listener_or_remote_request():
     env = dict(os.environ, PYTHONPATH=str(ROOT/'src'))
     child = subprocess.run([sys.executable, '-m', 'capabilities', '--mode', 'mock'], cwd=ROOT, env=env,
@@ -212,5 +296,34 @@ def test_estopped_owner_can_still_stop_game_and_music_without_reenabling_output(
         await worker.handle(dict(protocol=1, rpc_id='r5', op='speech.enqueue', **dict(command(5, text='不能发声'), epoch=2)))
         assert replies[-1]['error'] == 'not_running'
         assert ports.runtime.status()['mode'] == 'estopped' and ports.game_mode == 'manual'
+        await worker.close()
+    asyncio.run(run())
+
+
+def test_paused_music_play_and_skip_remain_independent_from_speech_and_estop():
+    async def run():
+        replies = []; ports = MediaPorts(mock=True)
+        worker = Worker(ports, lambda line: replies.append(json.loads(line)))
+        ports.executor.register_boot('test-boot')
+        async def request(op, sequence, epoch=0, **fields):
+            await worker.handle(dict(protocol=1, rpc_id=f'r{sequence}', op=op,
+                **dict(command(sequence), epoch=epoch, **fields)))
+            return replies[-1]
+        for actor in ('main', 'pet'):
+            assert (await request('music.play', len(replies)+1, query='已知歌曲', actor=actor))['result']['status'] == 'queued'
+            assert (await request('music.skip', len(replies)+1, actor=actor))['result']['status'] == 'skipped'
+        assert (await request('speech.enqueue', 5, text='暂停不说话'))['error'] == 'not_running'
+        assert (await request('provider.complete', 6, body={'messages': []}))['error'] == 'not_running'
+        assert ports.runtime.status()['mode'] == 'paused' and not ports.audio.messages
+        ports.executor.control('test-boot', 1, 'estop')
+        for sequence, op in enumerate(('music.play', 'music.skip'), 7):
+            fields = {'query': '不得恢复声音'} if op == 'music.play' else {}
+            assert (await request(op, sequence, 1, **fields))['error'] == 'not_running'
+        assert (await request('music.stop', 9, 1))['ok']
+        assert (await request('music.volume', 10, 1, percent=25))['ok']
+        ports.executor.control('test-boot', 2, 'reset')
+        assert (await request('music.play', 11, 2, query='仍然静音'))['error'] == 'not_running'
+        assert (await request('music.skip', 12, 2))['error'] == 'not_running'
+        assert ports.runtime.status()['audio_muted'] and not ports.audio.messages
         await worker.close()
     asyncio.run(run())

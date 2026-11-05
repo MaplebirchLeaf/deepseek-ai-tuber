@@ -2,6 +2,7 @@
 import asyncio
 from dataclasses import asdict
 import json
+import logging
 from pathlib import Path
 import re
 import secrets
@@ -16,16 +17,19 @@ GAME_GENERATION = {'game_generation'}
 PARAMETERS = {
     'hello': set(), 'owner.register': {'boot_id', 'epoch'}, 'control': {'boot_id', 'epoch', 'action'},
     'provider.complete': ENVELOPE | {'body'}, 'speech.enqueue': ENVELOPE | {'text'},
+    'provider.cancel_plan': ENVELOPE | GAME_GENERATION | {'planning_id'},
     'speech.gift': ENVELOPE | {'text', 'gesture'},
-    'speech.priority': ENVELOPE | {'text'}, 'speech.synthesize': ENVELOPE | {'text'},
+    'speech.priority': ENVELOPE | {'text'}, 'speech.background': ENVELOPE | {'text'}, 'speech.synthesize': ENVELOPE | {'text'},
     'speech.cancel': ENVELOPE, 'speech.register_asset': ENVELOPE | {'file_path'},
     'speech.replay': ENVELOPE | {'asset_id', 'content'},
     'music.play': ENVELOPE | {'query'}, 'music.skip': ENVELOPE, 'music.stop': ENVELOPE,
     'music.volume': ENVELOPE | {'percent'}, 'music.status': OWNER, 'game.status': OWNER,
+    'game.state': OWNER,
     'speech.status': OWNER,
     'broadcast.poll': OWNER, 'broadcast.ack': OWNER | {'batch_id'},
     'game.control': ENVELOPE | GAME_GENERATION | {'action'}, 'game.observe': ENVELOPE | GAME_GENERATION,
     'game.move': ENVELOPE | GAME_GENERATION | {'x', 'y'}, 'game.click': ENVELOPE | GAME_GENERATION | {'x', 'y'},
+    'game.right_click': ENVELOPE | GAME_GENERATION | {'x', 'y'},
     'game.drag': ENVELOPE | GAME_GENERATION | {'fromX', 'fromY', 'toX', 'toY'},
 }
 
@@ -52,9 +56,31 @@ class Worker:
         self._output = asyncio.Lock()
         self.provider_task = self.game_task = self.synthesis_task = None
         self.broadcast_task = None
+        self.state_task = None
+        self.state_thread = None
         self.assets = {}
         self.closed = False
         self._registered_boot = None
+        self._thinking = None
+        self.provider_plan = None
+
+    def begin_thinking(self, lease, actor):
+        if not lease.is_current(): raise CapabilityRejected('cancelled')
+        token = object()
+        self._thinking = (token, actor, lease)
+        self.notify_thinking(True, actor)
+        return token
+
+    def end_thinking(self, token=None):
+        current = self._thinking
+        if current is None or (token is not None and token is not current[0]): return
+        self._thinking = None
+        self.notify_thinking(False, current[1])
+
+    def notify_thinking(self, on, actor):
+        # Presentation failure must never change a provider result or expose it.
+        try: self.ports.notify_thinking(on, actor)
+        except Exception: pass
 
     async def reply(self, rpc_id, *, result=None, error=None):
         if self.closed: return
@@ -71,11 +97,20 @@ class Worker:
     def envelope(self, data):
         return CommandEnvelope(data['boot_id'], data['epoch'], data['command_id'], data['actor'])
 
-    async def background(self, rpc_id, lease, operation, *args):
+    async def background(self, rpc_id, lease, operation, *args, plan=None):
+        if plan is not None:
+            plan['started'] = True
         try:
             if not lease.is_current(): raise CapabilityRejected('cancelled')
+            if plan is not None and plan['preempted']:
+                raise CapabilityRejected('provider_preempted')
             if operation == 'provider':
-                value = {'completion': await self.ports.provider.complete(*args)}
+                token = self.begin_thinking(lease, args[1])
+                try:
+                    if not lease.is_current(): raise CapabilityRejected('cancelled')
+                    value = {'completion': await self.ports.provider.complete(*args)}
+                finally:
+                    self.end_thinking(token)
             else:
                 # A bounded, daemon executor avoids asyncio.run waiting for an
                 # uninterruptible Unix RPC after stdin EOF. No game is killed.
@@ -94,20 +129,52 @@ class Worker:
                 threading.Thread(target=execute, name=f'bounded-{operation}-command', daemon=True).start()
                 value = await future
             if not lease.is_current(): raise CapabilityRejected('cancelled')
+            if plan is not None and plan['preempted']:
+                raise CapabilityRejected('provider_preempted')
             await self.reply(rpc_id, result=value)
         except asyncio.CancelledError:
-            await self.reply(rpc_id, error='cancelled')
+            await self.reply(rpc_id, error='provider_preempted' if plan is not None and plan['preempted'] and lease.is_current() else 'cancelled')
         except CapabilityRejected as error:
             await self.reply(rpc_id, error=error.code)
         except Exception:
-            await self.reply(rpc_id, error={'provider': 'provider_failed', 'game': 'game_failed',
-                                           'synthesis': 'synthesis_failed'}[operation])
+            error = ('provider_preempted' if plan is not None and plan['preempted'] and lease.is_current()
+                     else {'provider':'provider_failed','game':'game_failed','synthesis':'synthesis_failed'}[operation])
+            await self.reply(rpc_id, error=error)
+        finally:
+            if plan is not None and self.provider_plan is plan:
+                self.provider_plan = None
 
     def revoke_background(self):
-        for task in (self.provider_task, self.game_task, self.synthesis_task, self.broadcast_task):
+        self.end_thinking()
+        self.provider_plan = None
+        for task in (self.provider_task, self.game_task, self.synthesis_task, self.broadcast_task, self.state_task):
             if task is not None and not task.done(): task.cancel()
         self.ports.game_mode = 'manual'
         self.ports.game_epoch += 1
+
+    async def game_state_query(self, rpc, data):
+        # This read may need bounded cold discovery. Keep control/estop on the
+        # event loop responsive and discard a late sample after owner changes.
+        try:
+            loop = asyncio.get_running_loop(); future = loop.create_future()
+            def execute():
+                try: value, error = self.ports.game_state(), None
+                except Exception as caught: value, error = None, caught
+                def finish():
+                    if future.done(): return
+                    if error is None: future.set_result(value)
+                    else: future.set_exception(error)
+                try: loop.call_soon_threadsafe(finish)
+                except RuntimeError: pass
+            self.state_thread = threading.Thread(target=execute, name='bounded-game-state', daemon=True)
+            self.state_thread.start()
+            value = await future
+            self.ports.executor.check_owner(data['boot_id'], data['epoch'], data['actor'])
+            await self.reply(rpc, result=value)
+        except asyncio.CancelledError:
+            await self.reply(rpc, error='cancelled')
+        except Exception:
+            await self.reply(rpc, error='game_state_unavailable')
 
     async def broadcast_query(self, rpc, data):
         try:
@@ -150,7 +217,8 @@ class Worker:
     async def handle(self, data):
         rpc, op = data['rpc_id'], data.get('op')
         try:
-            if type(op) is not str or op not in PARAMETERS or set(data) != BASE | PARAMETERS[op]:
+            plan_fields = op == 'provider.complete' and set(data) == BASE | PARAMETERS['provider.complete'] | {'planning_id','game_generation'}
+            if type(op) is not str or op not in PARAMETERS or (set(data) != BASE | PARAMETERS[op] and not plan_fields):
                 raise CapabilityRejected('invalid_request')
             executor = self.ports.executor
             if op == 'hello':
@@ -165,11 +233,20 @@ class Worker:
             elif op == 'control':
                 result = executor.control(data['boot_id'], data['epoch'], data['action'])
                 if data['action'] != 'resume': self.revoke_background()
+                elif self._thinking is not None and not self._thinking[2].is_current(): self.end_thinking()
                 if data['action'] == 'estop' and self.ports.songs is not None: self.ports.songs.control('stop')
             elif op in ('music.status', 'game.status', 'speech.status'):
                 executor.check_owner(data['boot_id'], data['epoch'], data['actor'])
                 if op == 'speech.status': result = self.ports.speech_status()
                 else: result = self.ports.music('status', {}) if op == 'music.status' else self.ports.game_status()
+            elif op == 'game.state':
+                executor.check_owner(data['boot_id'], data['epoch'], data['actor'])
+                if data['actor'] != 'main': raise CapabilityRejected('invalid_actor')
+                if ((self.state_task is not None and not self.state_task.done())
+                        or (self.state_thread is not None and self.state_thread.is_alive())):
+                    raise CapabilityRejected('game_state_busy')
+                self.state_task = asyncio.create_task(self.game_state_query(rpc, data))
+                return
             elif op in ('broadcast.poll','broadcast.ack'):
                 executor.check_owner(data['boot_id'],data['epoch'],data['actor'])
                 if data['actor']!='main': raise CapabilityRejected('invalid_actor')
@@ -178,12 +255,28 @@ class Worker:
                     raise CapabilityRejected('invalid_broadcast_batch')
                 self.broadcast_task=asyncio.create_task(self.broadcast_query(rpc,data))
                 return
-            elif op in ('speech.enqueue', 'speech.priority', 'speech.gift'):
+            elif op in ('speech.enqueue', 'speech.priority', 'speech.gift', 'speech.background'):
+                if op == 'speech.background' and data['actor'] != 'main': raise CapabilityRejected('invalid_actor')
                 result = asdict(executor.enqueue_speech(self.envelope(data), data['text'],
-                    priority='high' if op == 'speech.priority' else 'normal',
+                    priority='high' if op in ('speech.priority','speech.gift') else 'background' if op == 'speech.background' else 'normal',
                     gesture=gift_gesture(data['gesture']) if op == 'speech.gift' else None))
             elif op == 'speech.cancel':
                 result = asdict(executor.cancel_speech(self.envelope(data))); self.revoke_background()
+            elif op == 'provider.cancel_plan':
+                if data['actor'] != 'main': raise CapabilityRejected('invalid_actor')
+                executor.check_owner(data['boot_id'],data['epoch'],data['actor'])
+                self.ports.check_game_generation(data['game_generation'])
+                lease = executor.claim(self.envelope(data))
+                if type(data['planning_id']) is not str or not re.fullmatch(r'[A-Za-z0-9:._-]{1,128}',data['planning_id']):
+                    raise CapabilityRejected('invalid_planning_id')
+                plan = self.provider_plan
+                matched = (plan is not None and plan['identity'] == (data['boot_id'],data['epoch'],data['game_generation'],data['planning_id'])
+                    and plan['lease'].is_current() and lease.is_current() and self.provider_task is not None and not self.provider_task.done())
+                if matched:
+                    plan['preempted'] = True
+                    if plan['started']:
+                        self.provider_task.cancel()
+                result = {'requested':matched}
             else:
                 if op.startswith('game.'):
                     executor.check_owner(data['boot_id'], data['epoch'], data['actor'])
@@ -197,21 +290,35 @@ class Worker:
                         raise CapabilityRejected('not_running')
                     if self.synthesis_task is not None and not self.synthesis_task.done():
                         raise CapabilityRejected('synthesis_busy')
-                if op in ('game.observe', 'game.move', 'game.click', 'game.drag'):
+                if op in ('game.observe', 'game.move', 'game.click', 'game.right_click', 'game.drag'):
                     for key in PARAMETERS[op]-ENVELOPE-GAME_GENERATION:
                         if type(data[key]) is not int or not 0 <= data[key] < 4096:
                             raise CapabilityRejected('invalid_coordinates')
                     if self.game_task is not None and not self.game_task.done(): raise CapabilityRejected('game_busy')
                 cleanup = op in ('speech.register_asset', 'speech.synthesize', 'music.stop', 'music.volume') or (
                     op == 'game.control' and data['action'] in ('pause', 'takeover', 'estop'))
-                lease = executor.claim(self.envelope(data), require_running=not cleanup)
+                lease = executor.claim(self.envelope(data), require_running=not cleanup,
+                    allow_paused=op in ('music.play', 'music.skip'))
                 if op == 'provider.complete':
-                    self.provider_task = asyncio.create_task(self.background(rpc, lease, 'provider', data['body'], data['actor']))
+                    plan = None
+                    if plan_fields:
+                        if (data['actor'] != 'main' or type(data['body']) is not dict
+                                or data['body'].get('response_format') != {'type':'json_object'}
+                                or any(key in data['body'] for key in ('tools','tool_choice','functions','function_call'))
+                                or self.ports.game_mode != 'auto'
+                                or type(data['planning_id']) is not str
+                                or not re.fullmatch(r'[A-Za-z0-9:._-]{1,128}',data['planning_id'])):
+                            raise CapabilityRejected('invalid_game_plan')
+                        self.ports.check_game_generation(data['game_generation'])
+                        plan = {'identity':(data['boot_id'],data['epoch'],data['game_generation'],data['planning_id']),
+                                'lease':lease,'preempted':False,'started':False}
+                    self.provider_plan = plan
+                    self.provider_task = asyncio.create_task(self.background(rpc, lease, 'provider', data['body'], data['actor'], plan=plan))
                     return
                 if op == 'speech.synthesize':
                     self.synthesis_task = asyncio.create_task(self.background(rpc, lease, 'synthesis', data['text'], data['actor']))
                     return
-                if op in ('game.observe', 'game.move', 'game.click', 'game.drag'):
+                if op in ('game.observe', 'game.move', 'game.click', 'game.right_click', 'game.drag'):
                     self.game_task = asyncio.create_task(self.background(rpc, lease, 'game', op.split('.')[1],
                         {key: data[key] for key in PARAMETERS[op]-ENVELOPE-GAME_GENERATION}, data['game_generation']))
                     return
@@ -233,13 +340,22 @@ class Worker:
             await self.reply(rpc, error='execution_failed')
 
     async def close(self):
+        if self.closed:
+            return
         self.closed = True
         self.revoke_background()
         self.ports.broadcast.close()
-        await asyncio.gather(*(task for task in (self.provider_task, self.game_task, self.synthesis_task, self.broadcast_task)
+        await asyncio.gather(*(task for task in (self.provider_task, self.game_task, self.synthesis_task, self.broadcast_task, self.state_task)
                                if task is not None), return_exceptions=True)
         self.assets.clear()
-        self.ports.close()
+        try:
+            close_provider = getattr(self.ports.provider, 'aclose', None)
+            if close_provider is not None:
+                await close_provider()
+        except Exception:
+            logging.getLogger(__name__).warning('provider_shutdown_failed')
+        finally:
+            self.ports.close()
 
 
 async def serve(reader, write, ports):
