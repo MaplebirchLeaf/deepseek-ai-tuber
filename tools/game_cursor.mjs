@@ -11,12 +11,12 @@ import {pathToFileURL, fileURLToPath} from 'node:url';
 
 export function validateAction(value, width, height) {
   if (!value || typeof value !== 'object' || Array.isArray(value) || !Number.isSafeInteger(value.id) || value.id < 1) throw Error('无效动作编号。');
-  const fields = {observe: [], move: ['x', 'y'], click: ['x', 'y'], drag: ['fromX', 'fromY', 'toX', 'toY', 'duration_ms']}[value.op];
+  const fields = {observe: [], move: ['x', 'y'], click: ['x', 'y'], right_click: ['x', 'y'], drag: ['fromX', 'fromY', 'toX', 'toY', 'duration_ms']}[value.op];
   if (!fields || Object.keys(value).some(key => !['id', 'op', ...fields].includes(key))) throw Error('隔离动作或字段无效。');
   const point = (x, y) => {
-    if (typeof x !== 'number' || typeof y !== 'number' || !Number.isFinite(x) || !Number.isFinite(y) || x < 0 || y < 0 || x >= width || y >= height) throw Error('坐标超出隔离显示。');
+    if (!Number.isSafeInteger(x) || !Number.isSafeInteger(y) || x < 0 || y < 0 || x >= width || y >= height) throw Error('坐标超出隔离显示。');
   };
-  if (value.op === 'move' || value.op === 'click') point(value.x, value.y);
+  if (['move', 'click', 'right_click'].includes(value.op)) point(value.x, value.y);
   if (value.op === 'drag') {
     point(value.fromX, value.fromY); point(value.toX, value.toY);
     if (value.duration_ms !== undefined && (!Number.isInteger(value.duration_ms) || value.duration_ms < 100 || value.duration_ms > 1200)) throw Error('拖拽时长须为100至1200毫秒。');
@@ -163,6 +163,35 @@ function validateScreenSize(result, width, height) {
   throw Error('隔离SDK显示尺寸不匹配。');
 }
 
+// SDK 0.28 listWindows has no session field and uses the implicit lifecycle;
+// getWindowState uses our explicit label. Keep both private-display scopes live.
+// https://github.com/trycua/cua/blob/cua-driver-rs-v0.28.0/libs/cua-driver/rust/crates/cua-driver-core/src/tool.rs
+export async function probeSdkSessions(driver, S, session, width, height, options) {
+  for (const input of [{}, {session}]) {
+    validateScreenSize(await driver.getScreenSize(S.GetScreenSizeInput.new(input), options), width, height);
+  }
+}
+
+/** One pending stdin read, with cheap session-bound health checks while idle.
+ * Probes cannot race input, take screenshots, restart an ended session, or send
+ * keys/mouse actions. A failed probe closes the driver and keeps the game alive.
+ */
+export async function* sessionLines(lines, health, idleMs = 60_000) {
+  const iterator = lines[Symbol.asyncIterator]();
+  let pending = iterator.next();
+  while (true) {
+    let timer;
+    const tick = new Promise(resolve => {timer = setTimeout(() => resolve(null), idleMs);});
+    let item;
+    try {item = await Promise.race([pending, tick]);}
+    finally {clearTimeout(timer);}
+    if (item === null) {await health(); continue;}
+    if (item.done) return;
+    yield item.value;
+    pending = iterator.next();
+  }
+}
+
 export async function main(configFile) {
   privatePath(configFile); const config = JSON.parse(fs.readFileSync(configFile, 'utf8'));
   privatePath(config.state_dir, true); privatePath(config.authority); privatePath(path.join(config.state_dir, 'runtime'), true);
@@ -218,19 +247,30 @@ export async function main(configFile) {
     await driver.startSession(S.StartSessionInput.new({session}), {signal: AbortSignal.timeout(2000)});
     let initial;
     if (gamescope) {
-      validateScreenSize(await driver.getScreenSize(S.GetScreenSizeInput.new({session}), {signal: AbortSignal.timeout(2000)}), config.width, config.height);
+      await probeSdkSessions(driver, S, session, config.width, config.height, {signal: AbortSignal.timeout(2000)});
       initial = {ready: false, session_ready: true, reason: 'game_window_missing', width: config.width, height: config.height};
     } else {
       initial = (await observe({signal: AbortSignal.timeout(2000)})).result;
       check(await driver.setAgentCursorEnabled(S.SetAgentCursorEnabledInput.new({session, enabled: true}), {signal: AbortSignal.timeout(2000)}));
     }
     reply({id: 0, ok: true, result: initial});
-    for await (const line of lines) {
+    // A staged game can sit idle during account/stream setup for hours. Keep
+    // its existing SDK session healthy using metadata only, never new input.
+    // SDK 0.28 session-bound dispatch refreshes the lifecycle idle clock:
+    // https://github.com/trycua/cua/blob/cua-driver-rs-v0.28.0/libs/cua-driver/rust/crates/cua-driver-core/src/session.rs
+    const health = async () => {
+      if (stopping) return;
+      await probeSdkSessions(driver, S, session, config.width, config.height, {signal: AbortSignal.timeout(2000)});
+    };
+    const ttl = Number(process.env.CUA_DRIVER_RS_SESSION_IDLE_TTL_SECS || 7200);
+    const idleMs = Number.isFinite(ttl) && ttl > 0 ? Math.min(60_000, Math.max(100, ttl * 1000 / 3)) : 60_000;
+    for await (const line of sessionLines(lines, health, idleMs)) {
       if (stopping) break;
       let id = null;
       try {
         if (Buffer.byteLength(line) > 4096) throw Error('动作参数过大。');
         const action = validateAction(JSON.parse(line), config.width, config.height); id = action.id;
+        if (action.op === 'right_click' && !gamescope) throw Error('固定右击只允许已验证的Gamescope EIS会话。');
         current = new AbortController(); const options = {signal: AbortSignal.any([current.signal, AbortSignal.timeout(gamescope ? 4000 : 3000)])};
         const before = gamescope ? await observe(options) : null;
         if (gamescope && (!before.result.ready || action.op === 'observe')) {reply({id, ok: true, result: before.result}); continue;}

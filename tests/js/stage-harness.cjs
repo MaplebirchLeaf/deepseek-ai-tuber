@@ -2,8 +2,8 @@
 const fs=require('node:fs');
 const vm=require('node:vm');
 const flush=async()=>{for(let i=0;i<8;i++) await Promise.resolve();};
-function harness({search='',fetch:fetcher,dom=false,reduced=false}={}) {
-  let now=1800000000000,next=0;
+function harness({search='',fetch:fetcher,dom=false,reduced=false,startAt=1800000000000}={}) {
+  let now=startAt,next=0;
   const tasks=new Map(),events=new Map(),errors=[];
   const timer=(fn,ms=0)=>{const id=++next;tasks.set(id,{at:now+Number(ms),fn});return id;};
   const clear=id=>tasks.delete(id);
@@ -25,7 +25,9 @@ function harness({search='',fetch:fetcher,dom=false,reduced=false}={}) {
     set id(value){this._id=value;nodes.set(value,this);} get id(){return this._id||'';}
     set textContent(value){this._text=String(value);this.writes.push(this._text);this.children=[];}
     get textContent(){return this._text;}
-    appendChild(node){this.children.push(node);node.parent=this;return node;}
+    appendChild(node){node.remove();this.children.push(node);node.parent=this;return node;}
+    insertBefore(node,before){if(node===before)return node;node.remove();const index=this.children.indexOf(before);
+      this.children.splice(index<0?this.children.length:index,0,node);node.parent=this;return node;}
     append(...nodes){nodes.forEach(node=>this.appendChild(node));}
     remove(){if(this.parent)this.parent.children=this.parent.children.filter(node=>node!==this);}
     setAttribute(key,value){this.attrs[key]=String(value);} getAttribute(key){return this.attrs[key]??null;}
@@ -54,7 +56,7 @@ function harness({search='',fetch:fetcher,dom=false,reduced=false}={}) {
   scope.window=scope;
   document.visibilityState='visible';
   document.addEventListener=scope.addEventListener;
-  const stateListeners=[],musicListeners=[];
+  const stateListeners=[],musicListeners=[],mouthListeners=[];
   if(dom) {
     const make=(id,tag='div',parent)=>{const node=new Element(tag);node.id=id;if(parent)parent.appendChild(node);return node;};
     const stage=make('stage');stage.dataset.layout='clean-portrait';stage.dataset.cast='both';stage.offsetWidth=1080;stage.offsetHeight=1920;
@@ -68,13 +70,15 @@ function harness({search='',fetch:fetcher,dom=false,reduced=false}={}) {
     const toast=make('interaction-toast','aside',stage);toast.hidden=true;
     const music=make('music-card','aside',stage);music.hidden=true;make('music-label','small',music);make('music-title','p',music);make('music-subtitle','p',music);
     scope.StageClient={stats:{stateRequests:0,mouthRequests:0,mouthSource:'signals'},
-      subscribe(fn){stateListeners.push(fn);return()=>{};},subscribeMusic(fn){musicListeners.push(fn);return()=>{};}};
+      subscribe(fn){stateListeners.push(fn);return()=>{};},subscribeMusic(fn){musicListeners.push(fn);return()=>{};},
+      subscribeMouth(fn){mouthListeners.push(fn);return()=>{};}};
   }
   vm.createContext(scope);
   return {scope,clock,nodes,errors,flush,
     run(name){vm.runInContext(fs.readFileSync(`Live2D/js/${name}.js`,'utf8'),scope);},
     emit(state={},interactions=[],effect=null,connected=true){stateListeners.forEach(fn=>fn({state,interactions,effect,connected}));},
     emitMusic(state){musicListeners.forEach(fn=>fn(state));},
+    emitMouth(state){mouthListeners.forEach(fn=>fn(state));},
     event(type){scope.dispatchEvent(new Event(type));},
     get subscriberCount(){return stateListeners.length;},
   };

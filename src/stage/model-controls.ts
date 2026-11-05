@@ -24,8 +24,7 @@
   type GestureState=NonNullable<Window['__songroomGesture']> & {automatic?:boolean};
   let catalog:ModelControlCatalog|undefined, connected=false, state:StageState={};
   let lastToken:string|undefined, lastReply:string|undefined, pending:Command|null|undefined;
-  const seenInteractions=new Set<string>();
-  let transportPaused=false, transportGeneration=0, baseline=true;
+  let transportPaused=false, transportGeneration=0;
   let pollTimer:ReturnType<typeof setTimeout>|undefined, unsubscribe:(()=>void)|undefined;
   let manualUntil=0, lastMood=0, active:ActiveCommand|undefined;
   let motion:MotionSequence|null=null, restore:Map<number,number>|null=null, gesture:GestureState|null=null;
@@ -161,14 +160,8 @@
     const match=/^live2d:(reset|clear|expression|motion|performance)(?::(.+))?$/.exec(data.effect || '');
     if(match) pending={kind:match[1] as CommandKind,name:match[2] || '恢复默认',token};
   }
-  function automatic(data:StageState, first=false):void {
+  function automatic(data:StageState):void {
     const reply=`${data.id}:${data.at}`;
-    const interactions=(data.interactions || []).filter(item=>!seenInteractions.has(`${item.id}:${item.at}`));
-    for(const item of data.interactions || []) seenInteractions.add(`${item.id}:${item.at}`);
-    while(seenInteractions.size>128) {
-      const oldest=seenInteractions.values().next().value;
-      if(oldest!==undefined) seenInteractions.delete(oldest);
-    }
     if(enabled() && Date.now()>manualUntil && !motion) {
       if(lastReply!==undefined && reply!==lastReply && Date.now()/1000-Number(data.at)<10) {
         if((data.speaker || 'main')===actor) {
@@ -177,14 +170,13 @@
           else gesture={name:'nod',at:Date.now()};
         } else gesture={name:'look',at:Date.now()+350};
       }
-      for(const item of first ? [] : interactions) {
-        if(item.kind==='gift' && Date.now()/1000-item.at<8) pending={kind:'performance',name:'happy',automatic:true};
-      }
+      // Legacy /state interactions mix operator/demo input with no provenance.
+      // Gift speech already emits its owned gift:gesture effect on publication.
     }
     lastReply=reply;
   }
-  function accept(data:StageState, interactions=data.interactions || []):void {
-    state=data; automatic({...state,interactions},baseline); receive(state); connected=true; baseline=false;
+  function accept(data:StageState):void {
+    state=data; automatic(state); receive(state); connected=true;
   }
   async function poll(own=transportGeneration):Promise<void> {
     if(transportPaused || own!==transportGeneration) return;
@@ -197,13 +189,13 @@
     finally {if(!transportPaused && own===transportGeneration) pollTimer=setTimeout(()=>poll(own),200);}
   }
   function connect():void {
-    transportPaused=false; transportGeneration++; baseline=true; lastToken=lastReply=undefined;
+    transportPaused=false; transportGeneration++; lastToken=lastReply=undefined;
     try {
       const parent=window.parent;
       if(parent && parent!==window && parent.StageClient?.subscribe) {
         unsubscribe=parent.StageClient.subscribe(snapshot=>{
           if(transportPaused) return;
-          if(snapshot.connected) accept(snapshot.state,snapshot.interactions);
+          if(snapshot.connected) accept(snapshot.state);
           else {connected=false;state={};}
         });
         return;

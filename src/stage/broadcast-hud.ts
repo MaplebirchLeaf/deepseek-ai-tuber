@@ -1,84 +1,176 @@
-/* Factual broadcast counters. No commands, animation loops, audio or model I/O. */
+/* Factual counters and bounded visual acknowledgments; no audio or model I/O. */
 (() => {
   const root=document.getElementById('broadcast-hud');
   if (!root) return;
   const node=root;
+  const params=new URLSearchParams(location.search), showDemo=params.get('hud_demo')==='1';
   type Fields=Record<string,unknown>;
   const record=(v:unknown):Fields=>v!==null && typeof v==='object' && !Array.isArray(v) ? v as Fields : {};
   const text=(v:unknown,max:number):string=>typeof v==='string' ? v.slice(0,max) : '';
   const count=(v:unknown):number|null=>typeof v==='number' && Number.isSafeInteger(v) && v>=0 ? v : null;
+  const write=(node:HTMLElement,value:string):void=>{if (node.textContent!==value) node.textContent=value;};
   function element(tag:string,cls:string,value=''):HTMLElement {
     const el=document.createElement(tag); el.className=cls; el.textContent=value; return el;
   }
   function metric(title:string,description:string):{card:HTMLElement,value:HTMLElement,simulation:HTMLElement} {
     const card=element('section','bh-metric'), row=element('div','bh-metric-row');
-    const heading=element('h2','bh-title',title), value=element('strong','bh-value','待接入');
+    const heading=element('h2','bh-title',title), value=element('strong','bh-value','—');
     const simulation=element('p','bh-simulation'); simulation.hidden=true;
     row.append(heading,value); card.append(row,element('p','bh-description',description),simulation);
     return {card,value,simulation};
   }
   const metrics=element('div','bh-metrics');
-  const food=metric('今日鱼干','互动积分，1份礼物=1鱼干');
-  const entries=metric('今日进场','人次，非当前在线');
+  const food=metric('今日鱼干','1钻=1鱼干，心意慢慢攒');
+  const pendingGifts=element('p','bh-pending'); pendingGifts.hidden=true; food.card.append(pendingGifts);
+  const entries=metric('今日进场','今天来过的小伙伴（人次）');
   metrics.append(food.card,entries.card);
+  const tokenCard=element('section','bh-token');
+  const tokenValue=element('strong','bh-token-value','—');
+  tokenCard.append(element('h2','bh-title bh-token-title','今日消耗Token'),tokenValue);
   const moments=element('section','bh-moments'), header=element('div','bh-moments-header');
-  const connection=element('span','bh-connection','待接入');
+  const connection=element('span','bh-connection','等消息');
   header.append(element('h2','bh-title','互动时刻'),connection);
-  const day=element('p','bh-day','每日累计');
-  const description=element('p','bh-description','礼物、进场与聊天的互动回执');
-  const rules=element('ul','bh-rules'), recent=element('ol','bh-recent');
-  const simulated=element('p','bh-simulation-note','本地模拟 · 不计入今日'); simulated.hidden=true;
-  moments.append(header,day,description,rules,simulated,recent); node.append(metrics,moments);
-  const statuses:Record<string,string>={received:'已收到',triggered:'已触发',cooldown:'冷却中',failed:'失败',simulated:'模拟'};
-  const kinds:Record<string,string>={gift:'礼物互动',entrance:'进场欢迎',comment:'聊天互动'};
+  const day=element('p','bh-day','今天的小热闹');
+  const description=element('p','bh-description','每份心意，都在这里留下小泡泡');
+  const recent=element('ol','bh-recent');
+  const simulated=element('p','bh-simulation-note',showDemo ? '演练画面 · 不计入今日' : ''); simulated.hidden=true;
+  moments.append(header,day,description,simulated,recent); node.append(metrics,tokenCard,moments);
+  // Dispatch is a receipt, never evidence that either host has spoken a reply.
+  const statuses:Record<string,string>={received:'收到啦',triggered:'收到啦',cooldown:'先留在这里',failed:'刚才没接住',simulated:'演练'};
+  const kinds:Record<string,string>={gift:'小小心意',entrance:'新朋友来啦',comment:'聊聊天'};
   function numberLabel(value:number):string {
     return value>99999 ? new Intl.NumberFormat('zh-CN',{notation:'compact',maximumFractionDigits:1}).format(value) : value.toLocaleString('zh-CN');
   }
-  function render(raw:unknown):void {
-    const envelope=record(raw), data=envelope.code===200 ? record(envelope.data) : {};
-    const connected=data.connection==='connected', today=record(data.today), simulation=record(data.simulation);
-    const source=text(data.source_state,24), waiting=source==='attached' || source==='waiting_live';
-    const pending=waiting ? '待开播' : '待接入';
-    connection.textContent=connected ? '已连接' : source==='attached' ? '已加载' : pending; moments.dataset.connection=connected ? 'connected' : 'disconnected';
-    const date=text(data.date,10);
-    day.textContent=/^\d{4}-\d{2}-\d{2}$/.test(date) && data.timezone==='Asia/Shanghai' ? `${date.slice(5).replace('-','/')} · 每日累计` : '每日累计';
-    for (const [view,key] of [[food,'fish_food'],[entries,'entries']] as const) {
-      const actual=count(today[key]), test=count(simulation[key]);
-      view.value.textContent=connected && actual!==null ? numberLabel(actual) : pending;
-      view.simulation.hidden=test===null || test===0;
-      view.simulation.textContent=test!==null && test>0 ? `本地模拟 ${numberLabel(test)}` : '';
+  let receiptBaseline=true, lastAcknowledgment=0;
+  const receiptSeen=new Set<number>();
+  function acknowledge(data:Fields,connected:boolean):void {
+    if (!connected || data.source_state!=='live') {receiptBaseline=true; return;}
+    const items:{id:number,at:number,kind:string}[]=[];
+    if (Array.isArray(data.recent)) for (const raw of data.recent.slice(0,32)) {
+      const event=record(raw), id=count(event.id), at=count(event.at), kind=text(event.kind,20);
+      if (id===null || id<1 || at===null || at<1 || event.simulated!==false || event.status!=='received'
+          || event.source!=='official_companion' || event.channel!=='public_live'
+          || !['comment','gift','entrance'].includes(kind)) continue;
+      items.push({id,at,kind});
     }
-    rules.textContent='';
-    if (Array.isArray(data.rules)) for (const rawRule of data.rules.slice(0,3)) {
-      const rule=record(rawRule), kind=text(rule.kind,20);
-      if (!Object.prototype.hasOwnProperty.call(kinds,kind)) continue;
-      const row=element('li','bh-rule');
-      row.append(element('span','bh-rule-label',text(rule.label,16) || kinds[kind]),
-        element('span','bh-rule-description',text(rule.description,100)));
-      if (rule.enabled!==true) row.append(element('small','bh-rule-off','未启用'));
-      rules.append(row);
+    const fresh=receiptBaseline ? [] : items.filter(item=>!receiptSeen.has(item.id)
+      && Date.now()/1000-item.at>=-2 && Date.now()/1000-item.at<12);
+    if (receiptBaseline) receiptSeen.clear();
+    for (const item of items) receiptSeen.add(item.id);
+    while (receiptSeen.size>128) receiptSeen.delete(receiptSeen.values().next().value as number);
+    receiptBaseline=false;
+    if (!fresh.length || window.__stageReactionsEnabled!==true || Date.now()-lastAcknowledgment<2500) return;
+    fresh.sort((a,b)=>b.at-a.at || b.id-a.id);
+    const event=fresh.find(item=>item.kind==='gift') || fresh[0];
+    const cast=document.getElementById('stage')?.dataset.cast;
+    const recipient=cast==='main' ? 'main' : cast==='both' || cast==='pet' ? 'pet' : null;
+    let applied=false;
+    for (const frame of document.querySelectorAll<HTMLIFrameElement>('.model-frame')) {
+      const actor=frame.id==='corner-pet' ? 'pet' : 'main';
+      if (actor!==recipient || frame.getAttribute('src')==='about:blank') continue;
+      try {
+        const view=frame.contentWindow, previous=view?.__songroomGesture;
+        if (!view || view.__stageReactionsEnabled===false
+            || (previous && previous.automatic!==true && Date.now()-previous.at<2500)) continue;
+        // Existing Cubism controls respect manual takeover and motion priority.
+        // This acknowledges receipt only; speech/tool completion is unchanged.
+        view.__songroomGesture={name:event.kind==='comment' ? 'look' : 'nod',at:Date.now(),automatic:true};
+        applied=true;
+      } catch { /* A model frame may be reloading or unavailable. */ }
     }
-    recent.textContent=''; let hasSimulation=(count(simulation.fish_food) || 0)>0 || (count(simulation.entries) || 0)>0;
-    if (Array.isArray(data.recent)) for (const rawEvent of data.recent.slice(0,2)) {
+    if (applied) lastAcknowledgment=Date.now();
+  }
+  type Card={key:string;status:string;local:boolean;name:string;body:string;tier?:string;value?:string};
+  type Totals={fish_food:number|null;entries:number|null;unpriced_gifts:number|null};
+  type Facts={day:string;at:number;today:Totals;simulation:Totals;tokens:number|null;partial:boolean;priced:boolean;cards:Card[]};
+  const totals=(value:unknown):Totals=>{const v=record(value);return {fish_food:count(v.fish_food),entries:count(v.entries),unpriced_gifts:count(v.unpriced_gifts)};};
+  const shanghaiDay=():string=>new Date(Date.now()+8*3600000).toISOString().slice(0,10);
+  let facts:Facts|undefined, expiryTimer:number|undefined;
+  const cards=new Map<string,{node:HTMLElement;signature:string}>(), empty=element('li','bh-empty');
+  function visibleCards(data:Fields,date:string):Card[] {
+    const selected:Card[]=[], keys=new Set<string>();
+    if (Array.isArray(data.recent)) for (const rawEvent of data.recent) {
+      if (selected.length>=2) break;
       const event=record(rawEvent), kind=text(event.kind,20);
       if (!Object.prototype.hasOwnProperty.call(kinds,kind) || typeof event.simulated!=='boolean') continue;
-      const local=event.simulated===true, status=text(event.status,24);
-      const statusLabel=Object.prototype.hasOwnProperty.call(statuses,status) ? statuses[status] : '待确认';
-      // An unconnected source can only show explicitly simulated receipts.
-      if (!connected && !local) continue;
-      hasSimulation ||= local;
-      const row=element('li','bh-event'); row.dataset.status=Object.prototype.hasOwnProperty.call(statuses,status) ? status : 'unknown';
-      row.dataset.simulated=String(local);
-      const line=element('div','bh-event-line');
-      line.append(element('strong','bh-event-name',text(event.username,24) || '观众'),
-        element('span','bh-event-state',`${local ? '模拟 · ' : ''}${statusLabel}`));
-      row.append(line,element('p','bh-event-text',text(event.text,100) || kinds[kind])); recent.append(row);
+      const status=text(event.status,24), local=event.simulated===true || status==='simulated';
+      if (local && !showDemo) continue;
+      if (!local && (event.source!=='official_companion' || event.channel!=='public_live')) continue;
+      const name=text(event.username,24) || '观众', body=text(event.text,100) || kinds[kind], id=count(event.id);
+      const key=`${date}:${local?'demo':'public'}:${id!==null && id>0 ? id : JSON.stringify([kind,name,body])}`;
+      if (keys.has(key)) continue;
+      keys.add(key);
+      const card:Card={key,status:Object.prototype.hasOwnProperty.call(statuses,status)?status:'unknown',local,name,body};
+      if (kind==='gift') {
+        const gift=record(event.gift), price=count(gift.unit_price), quantity=count(gift.quantity);
+        const labels:Record<string,string>={bubble:'泡泡心意',starlight:'星光心意',tide:'海潮心意',whale:'鲸跃心意'};
+        const tier=text(gift.tier,16);
+        const priced=!local && gift.unit==='douyin_diamond' && price!==null && price>0 && price<=1000000000
+          && quantity!==null && quantity>0 && quantity<=10000 && count(gift.total)===price*quantity
+          && Object.prototype.hasOwnProperty.call(labels,tier);
+        card.tier=priced ? labels[tier] : '未标价';
+        card.value=priced ? `${numberLabel(price)}钻 ×${numberLabel(quantity)}` : '价格未提供';
+      }
+      selected.push(card);
     }
-    simulated.hidden=!hasSimulation;
-    if (!recent.children.length) recent.append(element('li','bh-empty',connected ? '等待下一条互动' : waiting ? '桥接已加载\n等待公开直播事件' : '互动通道待接入\n收到后在这里留下回执'));
+    return selected;
+  }
+  function renderCards(values:Card[],message:string):void {
+    const keep=new Set(values.map(card=>card.key));
+    for (const [key,value] of cards) if (!keep.has(key)) {value.node.remove();cards.delete(key);}
+    const desired=values.map(card=>{
+      const signature=JSON.stringify(card), previous=cards.get(card.key);
+      if (previous?.signature===signature) return previous.node;
+      const row=element('li','bh-event'), line=element('div','bh-event-line');
+      row.dataset.status=card.status;row.dataset.simulated=String(card.local);
+      line.append(element('strong','bh-event-name',card.name),element('span','bh-event-state',`${card.local?'演练 · ':''}${statuses[card.status] || '确认中'}`));
+      row.append(line,element('p','bh-event-text',card.body));
+      if (card.tier!==undefined) {
+        const details=element('div','bh-gift-details');
+        details.append(element('span','bh-gift-tier',card.tier),element('span','bh-gift-value',card.value));row.append(details);
+      }
+      previous?.node.remove();cards.set(card.key,{node:row,signature});return row;
+    });
+    if (!desired.length) {write(empty,message);desired.push(empty);}
+    for (const child of Array.from(recent.children)) if (!desired.includes(child as HTMLElement)) child.remove();
+    desired.forEach((row,index)=>{if (recent.children[index]!==row) recent.insertBefore(row,recent.children[index] || null);});
+  }
+  function render(raw:unknown):void {
+    const envelope=record(raw), data=envelope.code===200 ? record(envelope.data) : {}, date=shanghaiDay();
+    const current=data.date===date && data.timezone==='Asia/Shanghai';
+    if (current) {
+      const today=record(data.today);
+      facts={day:date,at:performance.now(),today:totals(today),simulation:totals(data.simulation),tokens:count(today.tokens),
+        partial:today.tokens_partial===true,priced:data.fish_food_basis==='platform_diamond',cards:visibleCards(data,date)};
+    }
+    // A transport failure cannot revoke durable receipts. Keep only the already
+    // audited display fields, for at most 60 seconds and never across midnight.
+    if (facts && (facts.day!==date || performance.now()-facts.at>=60000)) facts=undefined;
+    clearTimeout(expiryTimer);
+    if (facts) {
+      const midnight=(Math.floor((Date.now()+8*3600000)/86400000)+1)*86400000-8*3600000;
+      expiryTimer=window.setTimeout(()=>render(null),Math.max(1,Math.min(60000-(performance.now()-facts.at),midnight-Date.now())));
+    }
+    const connected=current && data.connection==='connected' && data.source_state==='live', waiting=current && data.source_state==='waiting_live';
+    acknowledge(current?data:{},connected);
+    write(connection,connected?'开场啦':waiting?'等开场':'留言有点延迟');moments.dataset.connection=connected?'connected':'disconnected';
+    moments.dataset.facts=facts ? current?'current':'cached' : 'unavailable';
+    write(day,`${date.slice(5).replace('-','/')} · 今天的小热闹`);
+    const tokens=facts?.tokens ?? null;
+    write(tokenValue,tokens===null?'—':`${facts?.partial?'≥ ':''}${tokens.toLocaleString('zh-CN')}`);
+    for (const [view,key] of [[food,'fish_food'],[entries,'entries']] as const) {
+      const actual=facts?.today[key] ?? null, test=showDemo ? facts?.simulation[key] ?? null : null;
+      write(view.value,actual===null?'—':key==='fish_food' && !facts?.priced?'待确认':numberLabel(actual));
+      view.simulation.hidden=test===null || test===0;write(view.simulation,test!==null && test>0?`演练 ${numberLabel(test)}`:'');
+    }
+    const unpriced=facts?.today.unpriced_gifts ?? null, simulatedUnpriced=showDemo ? facts?.simulation.unpriced_gifts ?? null : null;
+    pendingGifts.hidden=unpriced===null || unpriced===0;write(pendingGifts,unpriced!==null && unpriced>0?`${numberLabel(unpriced)}份礼物待确认`:'');
+    if (simulatedUnpriced!==null && simulatedUnpriced>0) {food.simulation.hidden=false;write(food.simulation,`演练心意 ${numberLabel(simulatedUnpriced)}份 · 价格待确认`);}
+    simulated.hidden=!showDemo || !facts || !(facts.cards.some(card=>card.local) || (facts.simulation.fish_food || 0)>0 || (facts.simulation.entries || 0)>0 || (simulatedUnpriced || 0)>0);
+    renderCards(facts?.cards || [],connected?'今天过得怎么样？\n留句话，陪我们聊聊吧。':waiting?'小屋准备好啦，等开场。':'这边暂时收不到留言，\n等我重新连上。');
   }
   render(null);
-  const port=new URLSearchParams(location.search).get('core_port') || '8082';
+  const port=params.get('core_port') || '8082';
   const endpoint=`http://127.0.0.1:${/^\d{1,5}$/.test(port) && Number(port)>0 && Number(port)<=65535 ? port : '8082'}/broadcast/status`;
   let running=false, generation=0, timer:number|undefined, request:AbortController|undefined, delay=3000;
   async function poll(own:number):Promise<void> {
@@ -101,10 +193,10 @@
       if (running && own===generation) timer=window.setTimeout(()=>void poll(own),delay);
     }
   }
-  function stop():void {running=false; generation++; clearTimeout(timer); timer=undefined; request?.abort();}
+  function stop():void {running=false; generation++; receiptBaseline=true; clearTimeout(timer); clearTimeout(expiryTimer); timer=undefined; request?.abort();}
   function start():void {
     if (running || document.visibilityState==='hidden') return;
-    running=true; generation++; delay=3000; void poll(generation);
+    running=true; generation++; delay=3000; render(null);void poll(generation);
   }
   document.addEventListener('visibilitychange',()=>{if (document.visibilityState==='hidden') stop(); else start();});
   window.addEventListener('pagehide',stop); window.addEventListener('pageshow',start); start();

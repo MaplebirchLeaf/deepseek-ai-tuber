@@ -85,12 +85,17 @@ export function speechSettings(ctx: Context): HTMLElement {
   root.append(grid(bound(ctx, '主讲语音服务', ['audio_synthesis_type'], {options: {'edge-tts': 'Edge 免费语音', fish_audio: 'Fish Audio', test_tone: '本地测试音', none: '不合成'}}),
     bound(ctx, 'Edge 音色', ['edge-tts', 'voice']),
     bound(ctx, '语速', ['edge-tts', 'rate']), bound(ctx, '音量', ['edge-tts', 'volume']),
-    bound(ctx, 'Edge 代理（可留空）', ['edge-tts', 'proxy'])));
+    bound(ctx, 'Edge 代理（可留空）', ['edge-tts', 'proxy']),
+    bound(ctx, 'Edge 边收边播', ['edge-tts', 'streaming'], {kind: 'checkbox', fallback: false})));
+  root.append(note('Edge 边收边播同时用于选择 Edge 的小鲸鱼，保留各自音色。需要当前锁定的 Edge 7.3.1 和 FFmpeg；保存后重新运行核心生效。'));
   const fish = el('details'); fish.append(el('summary', '', 'Fish Audio 设置'));
   fish.append(grid(bound(ctx, 'Fish Key', ['fish_audio', 'api_key'], {kind: 'secret'}),
     bound(ctx, '音色 reference_id', ['fish_audio', 'reference_id']),
     bound(ctx, 'Fish 模型', ['fish_audio', 'model'], {options: {'s2.1-pro-free': 's2.1-pro-free（免费开发型号）'}}),
-    bound(ctx, 'Fish 语速', ['fish_audio', 'speed'], {kind: 'number', min: .5, max: 2, step: '.05'})));
+    bound(ctx, 'Fish 语速', ['fish_audio', 'speed'], {kind: 'number', min: .5, max: 2, step: '.05'}),
+    bound(ctx, 'Fish 边收边播', ['fish_audio', 'streaming'], {kind: 'checkbox', fallback: false}),
+    bound(ctx, 'Fish 延迟模式', ['fish_audio', 'latency'], {options: {normal:'普通', balanced:'平衡', low:'低延迟'}, fallback:'normal'})));
+  fish.append(note('边收边播复用原播放器，适合直播短回复；整段台词审核后才播放。保存后重启能力链生效，关闭即可恢复完整文件播放。'));
   root.append(fish);
   const pet = el('details'); pet.append(el('summary', '', '小鲸鱼声音资料'));
   pet.append(grid(bound(ctx, '小角色语音服务', ['small_character', 'speech', 'provider']),

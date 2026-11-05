@@ -24,7 +24,7 @@
       dots.appendChild(document.createElement("i"));
     bubble.append(mind, bubbleText, dots);
     layer.appendChild(bubble);
-    const texts = ["让我想想…", "本鱼在翻了…", "稍等，正在组织语言", "这个问题有点意思", "嗯……容我想想"];
+    const texts = ["让我想想…", "嗯，我琢磨一下", "这个问题有点意思", "等一下，有点思路了"];
     const emoji = ["\uD83D\uDC4F", "✨", "\uD83D\uDC99", "\uD83D\uDC1F"];
     const effects = new Map;
     let thinkingActor = "main", thinking = false, stopped = false;

@@ -3,6 +3,57 @@ const assert=require('node:assert/strict');
 const {harness,flush}=require('./stage-harness.cjs');
 const response=data=>({ok:true,json:async()=>data});
 
+test('speech and shared mouth retain only the same strict opaque playback id',async()=>{
+  let playback_id='a'.repeat(32);
+  const states=[],mouths=[];
+  const h=harness({fetch:async url=>response(url.endsWith('mouth.json')
+    ? {updated_at:h.clock.now/1000,peak:.2,source_pid:8,session_count:1,speaker:'pet',playback_id}
+    : {id:1,at:h.clock.now/1000,text:'你好。',speaker:'pet',playback_id})});
+  h.run('stage-client');h.scope.StageClient.subscribe(value=>states.push(value.state));
+  h.scope.StageClient.subscribeMouth(value=>mouths.push(value));await flush();
+  assert.equal(states.at(-1).playback_id,playback_id);assert.equal(mouths.at(-1).playback_id,playback_id);
+  for(const invalid of ['b'.repeat(31),'B'.repeat(32),'<private-detail>',42,{},null]) {
+    playback_id=invalid;await h.clock.advance(250);
+    assert.equal(states.at(-1).playback_id,undefined);assert.equal(mouths.at(-1).playback_id,undefined);
+  }
+  h.scope.StageClient.stop();
+});
+
+test('thinking snapshots reject older orders and legacy overwrite without dropping captions',async()=>{
+  let state={thinking:true,thinking_actor:'main'};
+  const seen=[];
+  const h=harness({fetch:async()=>response(state)});h.run('stage-client');
+  h.scope.StageClient.subscribe(value=>seen.push(value));await flush();
+  assert.equal(seen.at(-1).state.thinking,true);
+  state={thinking:false,thinking_actor:'main',thinking_order:'9007199254740994'};
+  await h.clock.advance(250);assert.equal(seen.at(-1).state.thinking,false);
+  for(const old of ['9007199254740993',undefined,true,'18446744073709551616']) {
+    state={thinking:true,thinking_actor:'main',thinking_order:old,text:'新字幕'};
+    await h.clock.advance(250);assert.equal(seen.at(-1).state.thinking,false);
+    assert.equal(seen.at(-1).state.text,'新字幕');
+  }
+  state={thinking:true,thinking_actor:'pet',thinking_order:'9007199254740995'};
+  await h.clock.advance(250);
+  state={thinking:false,thinking_actor:'main',thinking_order:'9007199254740994'};
+  await h.clock.advance(250);
+  assert.equal(seen.at(-1).state.thinking_actor,'pet');
+  assert.equal(seen.at(-1).state.thinking,true);
+  state={thinking:false,thinking_actor:'pet',thinking_order:'9007199254740995'};
+  await h.clock.advance(250);assert.equal(seen.at(-1).state.thinking,false);
+  h.scope.StageClient.stop();
+});
+
+test('an ordered thinking snapshot cannot stay stuck after the stage server resets',async()=>{
+  let state={thinking:true,thinking_actor:'main',thinking_order:'123'};
+  const seen=[];
+  const h=harness({fetch:async()=>response(state)});h.run('stage-client');
+  h.scope.StageClient.subscribe(value=>seen.push(value));await flush();
+  state={thinking:false,thinking_actor:'main'};
+  await h.clock.advance(26000);
+  assert.equal(seen.at(-1).state.thinking,false);
+  h.scope.StageClient.stop();
+});
+
 test('one poll broadcasts every new same-frame event to all subscribers and accepts server id reset',async()=>{
   let state={interactions:[]};const urls=[];
   const h=harness({fetch:async url=>{urls.push(url);return response(state);}});h.run('stage-client');

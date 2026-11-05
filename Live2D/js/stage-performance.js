@@ -25,22 +25,28 @@
       }
     };
     function activity(state, lip, actor) {
+      if (lip.playing && lip.speaker === actor)
+        return "speaking";
       if (state.thinking && (state.thinking_actor || "main") === actor)
         return "thinking";
-      if (lip.playing)
-        return lip.speaker === actor ? "speaking" : "listening";
-      if (state.thinking)
+      if (lip.playing || state.thinking)
         return "listening";
       return "idle";
     }
     function emotion(text) {
-      if (/难过|失败|遗憾|抱歉|伤心/.test(text))
+      if (typeof text !== "string")
+        return "neutral";
+      if (/(?:还没|尚未|未能|没有|没能|并未|未|没)(?:成功|完成|成交)|没有反应|没反应|没变化|没点[上中]|卡住|出错/.test(text))
+        return "confused";
+      if (/难过|失败|遗憾|抱歉|伤心|不(?:太)?开心/.test(text))
         return "sad";
       if (/不明白|不太明白|疑惑|为什么|怎么回事|[？?]/.test(text))
         return "confused";
       if (/欢迎|你好|晚上好|大家好/.test(text))
         return "welcome";
-      if (/开心|太好了|哈哈|谢谢|感谢|成功/.test(text))
+      if (/开心|太好了|哈哈|谢谢|感谢/.test(text))
+        return "happy";
+      if (text.split(/[，。！？!?；;\n]/).some((clause) => /成功/.test(clause) && !/如果|要是|希望|争取|但愿|可能|不确定|能否|能不能/.test(clause)))
         return "happy";
       return "neutral";
     }

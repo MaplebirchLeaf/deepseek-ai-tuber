@@ -9,6 +9,9 @@
   let request:AbortController|undefined, musicRequest:AbortController|undefined;
   let stateRequests=0, stateSuccesses=0, stateFailures=0, musicRequests=0;
   let baseline=true, lastEffect='', latest:StageSnapshot|undefined;
+  const thinkingOrders:Partial<Record<Actor,bigint>>={};
+  let thinkingHighwater:bigint|undefined;
+  let thinkingAcceptedAt=0;
   let mouthTimer:number|undefined, mouthRequest:AbortController|undefined, mouthCycle=0, mouthDelay=65;
   let mouthRequests=0, mouthSuccesses=0, mouthSource:'stage'|'legacy'='stage';
   const legacyMouth=new URL('../out/songroom/mouth.json',window.location.href).href;
@@ -19,6 +22,9 @@
   const text=(value:unknown, max=1000):string => typeof value==='string' ? value.slice(0,max) : '';
   const number=(value:unknown):number => typeof value==='number' && Number.isFinite(value) ? value : 0;
   const actor=(value:unknown):Actor => value==='pet' ? 'pet' : 'main';
+  const playbackId=(value:unknown):string|undefined => typeof value==='string' && /^[0-9a-f]{32}$/.test(value) ? value : undefined;
+  const thinkingOrder=(value:unknown):string|undefined => typeof value==='string'
+    && /^(0|[1-9][0-9]{0,19})$/.test(value) && BigInt(value)<=18446744073709551615n ? value : undefined;
   const fresh=(at:number):boolean => Date.now()/1000-at>=-2 && Date.now()/1000-at<12;
   function normalize(raw:unknown):StageState {
     const data=record(raw);
@@ -33,8 +39,9 @@
     }
     interactions.sort((a,b)=>a.at-b.at || a.id-b.id);
     return {id:typeof data.id==='string' ? data.id.slice(0,80) : number(data.id),
-      at:number(data.at), text:text(data.text), speaker:actor(data.speaker),
+      at:number(data.at), text:text(data.text), speaker:actor(data.speaker),playback_id:playbackId(data.playback_id),
       thinking:data.thinking===true, thinking_actor:actor(data.thinking_actor),
+      thinking_order:thinkingOrder(data.thinking_order),
       effect:text(data.effect,96), effect_seq:number(data.effect_seq), effect_at:number(data.effect_at),
       effect_actor:data.effect_actor==='both' ? 'both' : actor(data.effect_actor), interactions};
   }
@@ -45,6 +52,18 @@
     }
   }
   function receive(state:StageState):void {
+    const who=state.thinking_actor || 'main';
+    const order=state.thinking_order===undefined ? undefined : BigInt(state.thinking_order);
+    if ((thinkingOrders[who]!==undefined && order===undefined)
+        || (order!==undefined && thinkingHighwater!==undefined && order<thinkingHighwater)) {
+      // Keep the latest thinking projection while accepting fresh captions and effects.
+      state={...state,thinking:Date.now()-thinkingAcceptedAt<25000 && latest?.state.thinking,
+        thinking_actor:latest?.state.thinking_actor,
+        thinking_order:latest?.state.thinking_order};
+    } else {
+      if (order===undefined || order!==thinkingHighwater) thinkingAcceptedAt=Date.now();
+      if (order!==undefined) {thinkingOrders[who]=order; thinkingHighwater=order;}
+    }
     const interactions:StageInteraction[]=[];
     for (const item of state.interactions || []) {
       const key=`${item.id}:${item.at}:${item.kind}`;
@@ -93,7 +112,9 @@
       const result=record(await response.json()), data=record(result.data);
       if (result.code!==200) throw new Error('Music unavailable');
       music={playing:data.playing===true,title:text(data.current_title,120),queued:Math.max(0,number(data.queued_count)),
-        pending:Array.isArray(data.pending_requests) ? data.pending_requests.length : 0,resolving:!!data.resolving};
+        pending:Array.isArray(data.pending_requests) ? data.pending_requests.length : 0,resolving:!!data.resolving,
+        source:data.current_source==='recommendation' ? 'recommendation' : 'request',
+        recommendationSource:data.recommendations_source==='popular' ? 'popular' : 'daily'};
     } catch { /* The optional card stays hidden when the core is offline. */ }
     finally {
       clearTimeout(timeout);
@@ -122,7 +143,7 @@
       const data=record(await response.json());
       if (!running || own!==generation || cycle!==mouthCycle) return;
       mouth={updated_at:number(data.updated_at),peak:Math.max(0,Math.min(1,number(data.peak))),
-        source_pid:number(data.source_pid),session_count:number(data.session_count),speaker:actor(data.speaker)};
+        source_pid:number(data.source_pid),session_count:number(data.session_count),speaker:actor(data.speaker),playback_id:playbackId(data.playback_id)};
       mouthSuccesses++; mouthDelay=65;
     } catch {mouthDelay=Math.min(2000,Math.max(130,mouthDelay*2));}
     finally {

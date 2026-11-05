@@ -16,8 +16,7 @@
     document.body.appendChild(output);
     let catalog, connected = false, state = {};
     let lastToken, lastReply, pending;
-    const seenInteractions = new Set;
-    let transportPaused = false, transportGeneration = 0, baseline = true;
+    let transportPaused = false, transportGeneration = 0;
     let pollTimer, unsubscribe;
     let manualUntil = 0, lastMood = 0, active;
     let motion = null, restore = null, gesture = null;
@@ -213,16 +212,8 @@
       if (match)
         pending = { kind: match[1], name: match[2] || "恢复默认", token };
     }
-    function automatic(data, first = false) {
+    function automatic(data) {
       const reply = `${data.id}:${data.at}`;
-      const interactions = (data.interactions || []).filter((item) => !seenInteractions.has(`${item.id}:${item.at}`));
-      for (const item of data.interactions || [])
-        seenInteractions.add(`${item.id}:${item.at}`);
-      while (seenInteractions.size > 128) {
-        const oldest = seenInteractions.values().next().value;
-        if (oldest !== undefined)
-          seenInteractions.delete(oldest);
-      }
       if (enabled() && Date.now() > manualUntil && !motion) {
         if (lastReply !== undefined && reply !== lastReply && Date.now() / 1000 - Number(data.at) < 10) {
           if ((data.speaker || "main") === actor) {
@@ -235,19 +226,14 @@
           } else
             gesture = { name: "look", at: Date.now() + 350 };
         }
-        for (const item of first ? [] : interactions) {
-          if (item.kind === "gift" && Date.now() / 1000 - item.at < 8)
-            pending = { kind: "performance", name: "happy", automatic: true };
-        }
       }
       lastReply = reply;
     }
-    function accept(data, interactions = data.interactions || []) {
+    function accept(data) {
       state = data;
-      automatic({ ...state, interactions }, baseline);
+      automatic(state);
       receive(state);
       connected = true;
-      baseline = false;
     }
     async function poll(own = transportGeneration) {
       if (transportPaused || own !== transportGeneration)
@@ -272,7 +258,6 @@
     function connect() {
       transportPaused = false;
       transportGeneration++;
-      baseline = true;
       lastToken = lastReply = undefined;
       try {
         const parent = window.parent;
@@ -281,7 +266,7 @@
             if (transportPaused)
               return;
             if (snapshot.connected)
-              accept(snapshot.state, snapshot.interactions);
+              accept(snapshot.state);
             else {
               connected = false;
               state = {};

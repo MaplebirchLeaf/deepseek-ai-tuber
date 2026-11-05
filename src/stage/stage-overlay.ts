@@ -11,7 +11,7 @@
   const dots=document.createElement('span'); dots.className='so-dots';
   for (let i=0;i<3;i++) dots.appendChild(document.createElement('i'));
   bubble.append(mind,bubbleText,dots); layer.appendChild(bubble);
-  const texts=['让我想想…','本鱼在翻了…','稍等，正在组织语言','这个问题有点意思','嗯……容我想想'];
+  const texts=['让我想想…','嗯，我琢磨一下','这个问题有点意思','等一下，有点思路了'];
   const emoji=['👏','✨','💙','🐟'];
   const effects=new Map<HTMLElement,number>();
   let thinkingActor:Actor='main', thinking=false, stopped=false;

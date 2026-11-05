@@ -16,7 +16,9 @@ function controls(ctx: Context): HTMLElement {
     }, action === 'estop' ? 'danger' : 'secondary');
     const update = () => {
       const mode = ctx.runtime?.mode;
-      setDisabled(item, !mode || ({resume: mode !== 'paused', pause: mode !== 'running', clear_chat: mode === 'estopped', estop: mode === 'estopped', reset: mode !== 'estopped'} as Record<string, boolean>)[action]);
+      const circuits = object(ctx.runtime?.provider_circuit_open);
+      const recoverable = mode === 'running' && (circuits.main === true || circuits.pet === true);
+      setDisabled(item, !mode || ({resume: mode !== 'paused' && !recoverable, pause: mode !== 'running', clear_chat: mode === 'estopped', estop: mode === 'estopped', reset: mode !== 'estopped'} as Record<string, boolean>)[action]);
     };
     update(); ctx.refreshers.push(async () => update()); node.append(item);
   }
@@ -25,11 +27,17 @@ function controls(ctx: Context): HTMLElement {
 
 export function overviewPage(ctx: Context): HTMLElement {
   const root = el('div', 'page-stack');
-  const overview = card('运行总览', 'Go 主控管理进程；原 Python 核心负责模型、语音和实际播放。');
+  const overview = card('运行总览', 'Rust 核心负责对话、调度和记忆；Go 管理进程，原媒体能力负责语音与播放。');
   const state = el('strong', 'large-status'); state.id = 'runtime-state';
   const pending = el('span', 'muted');
   const metrics = el('div', 'metrics');
-  overview.append(row(state, pending), controls(ctx), metrics);
+  const livePause = el('p', 'badge warning'); livePause.setAttribute('role', 'status'); livePause.hidden = true;
+  const providerHealth = el('p', 'badge warning'); providerHealth.setAttribute('role', 'status'); providerHealth.hidden = true;
+  overview.append(row(state, pending), livePause, providerHealth, controls(ctx), metrics);
+  const usageCard = card('Token 用量', '输入与输出详情保留在管理面板，直播画面显示今日合计。按接口实际回执统计。');
+  const usageMetrics = el('div', 'metrics');
+  const usageNote = el('p', 'muted');
+  usageCard.append(usageMetrics, usageNote);
   const processes = card('能力进程', '只有本主控拥有或已核验接管的进程才会被停止。');
   const processRows = el('div', 'process-list');
   processes.append(processRows, row(
@@ -46,19 +54,46 @@ export function overviewPage(ctx: Context): HTMLElement {
   const memory = card('记忆继续留在原数据库', '切换管理界面不会新建角色记忆库。完整成功问答、角色资料和媒体索引仍由原项目保存。');
   memory.append(row(button('查看记忆与备份', () => ctx.navigate('memory'))), note('换机先导出角色资料和数据库，模型、音频、视频原文件按原目录单独迁移。'));
   const boundary = card('当前接入状态');
-  boundary.append(el('p', '', '《深空当铺》正在本地验证鼠标控制；DSH、社区自主浏览和 QQ 尚未接入。'));
-  root.append(overview, processes, grid(memory, boundary));
+  boundary.append(el('p', '', '《深空当铺》已接入；真实弹幕与礼物反馈正在打磨。DSH、社区自主浏览和 QQ 尚未接入。'));
+  root.append(overview, usageCard, processes, grid(memory, boundary));
   const update = async () => {
     state.textContent = runtimeLabel(ctx.runtime);
     const runtime = ctx.runtime || {};
+    const circuits = object(runtime.provider_circuit_open);
+    const blocked = [['main', '大鲸鱼'], ['pet', '小鲸鱼']].filter(([key]) => circuits[key] === true).map(([, label]) => label);
+    providerHealth.hidden = blocked.length === 0;
+    providerHealth.textContent = blocked.length === 0 ? '' : `${blocked.join('、')}连续模型异常，已单独暂停调用。检查模型服务后点「恢复生成」重新启用；${blocked.length === 1 ? '另一位和点歌' : '点歌'}仍可继续运行。`;
+    livePause.hidden = runtime.public_source_state !== 'live' || runtime.mode === 'running';
+    livePause.textContent = runtime.mode === 'estopped'
+      ? '平台已开播，AI处于紧急停止。先排除问题，再复位并恢复生成。'
+      : '平台已开播，AI回复已暂停。恢复生成后才会说话、回复观众和处理点歌。';
     pending.textContent = ctx.runtime ? `待处理 ${runtime.pending ?? 0} / ${runtime.max_pending ?? '—'}` : '启动后可查看聊天队列';
     metrics.replaceChildren();
     for (const [label, value] of [['运行模式', runtimeLabel(ctx.runtime)], ['最小间隔', ctx.runtime ? `${runtime.min_interval_seconds ?? '—'} 秒` : '—'], ['拒绝请求', String(runtime.rejected_count ?? '—')]]) {
       const metric = el('div', 'metric'); metric.append(el('span', 'muted', label), el('strong', '', value)); metrics.append(metric);
     }
+    const usage = object(runtime.token_usage);
+    usageMetrics.replaceChildren();
+    const number = (value: unknown): string => typeof value === 'number' && Number.isSafeInteger(value) && value >= 0 ? value.toLocaleString('zh-CN') : '—';
+    for (const [label, key] of [['本次运行', 'session'], ['今日累计', 'today']]) {
+      const totals = object(usage[key]);
+      const unknown = typeof totals.unknown_responses === 'number' ? totals.unknown_responses : 0;
+      const measured = typeof totals.measured_responses === 'number' ? totals.measured_responses : 0;
+      const partial = unknown > 0 || (key === 'today' && usage.today_partial === true);
+      const metric = el('div', 'metric');
+      const reported = (value: unknown): string => usage.available !== true || (unknown > 0 && measured === 0) ? '—' : `${partial ? '≥ ' : ''}${number(value)}`;
+      const total = reported(totals.total_tokens);
+      metric.append(el('span', 'muted', label), el('strong', '', `${total} tokens`),
+        el('span', 'muted', `输入 ${reported(totals.input_tokens)} · 输出 ${reported(totals.output_tokens)}`),
+        el('span', 'muted', `已回报 ${number(totals.measured_responses)} 次 · 用量未回报 ${number(totals.unknown_responses)} 次`));
+      usageMetrics.append(metric);
+    }
+    usageNote.textContent = usage.available === true
+      ? '今日按北京时间累计并保存；本次随核心重启重新计数。仅包含启用统计后的接口回执，缺失部分不作零用量，金额以服务商账单为准。'
+      : '启动核心后查看用量；统计暂不可用时保留“—”，不显示为零消耗。';
     processRows.replaceChildren();
     const children = object(ctx.status.children);
-    for (const [key, label] of [['worker', '管理能力服务'], ['core', 'Python 主播核心'], ['stage', 'Live2D 画面服务']]) {
+    for (const [key, label] of [['worker', '管理能力服务'], ['core', 'Rust 主播核心'], ['stage', 'Live2D 画面服务']]) {
       const process = object(children[key]);
       const item = el('div', 'process-row');
       item.append(el('span', '', label), el('span', process.running === true ? 'badge good' : 'badge neutral', process.running === true ? `运行中 · PID ${process.pid ?? '—'}` : process.running === false ? '未运行' : '状态未取得'));

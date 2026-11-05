@@ -1,0 +1,28 @@
+{
+  "asset": "stream-room-v3.png",
+  "created_at_utc": "2026-11-03T14:45:00.787035+00:00",
+  "source_type": "AI-generated original background",
+  "generator": "OpenAI built-in image_gen.imagegen",
+  "tool_mode": "built-in; no project LLM or TTS API calls",
+  "generation_id": "01a1a1db-914d-7423-9049-d3fe84d26d89",
+  "prompt_file": "stream-room-v3.prompt.txt",
+  "sha256": "3458382e9006de25b70b811ae5f4680d818031e516c27a7a1a97d816161b1a81",
+  "bytes": 1898937,
+  "width": 1672,
+  "height": 941,
+  "format": "PNG",
+  "copied_without_reencoding": true,
+  "original_file_preserved": true,
+  "png_chunk_types": [
+    "IHDR",
+    "caBX",
+    "IDAT",
+    "IEND"
+  ],
+  "intended_canvas": [
+    1920,
+    1080
+  ],
+  "intended_usage": "Static room background below existing avatars and 1280x720 game at x304,y208. Original art contains no text or game capture.",
+  "external_reference_images": []
+}

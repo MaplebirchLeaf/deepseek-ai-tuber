@@ -5,6 +5,14 @@ const path = require('node:path');
 
 const adapter = import(pathToFileURL(path.resolve(__dirname, '../../tools/game_cursor.mjs')));
 
+test('right click accepts only one bounded point, never a caller-selected button or keys', async () => {
+  const {validateAction} = await adapter;
+  const action = {id: 1, op: 'right_click', x: 959, y: 539};
+  assert.deepEqual(validateAction(action, 960, 540), action);
+  for (const changed of [{x: 960}, {y: -1}, {x: true}, {x: 1.5}, {button: 273}, {keys: ['CTRL']},
+    {modifiers: []}, {duration_ms: 100}]) assert.throws(() => validateAction({...action, ...changed}, 960, 540));
+});
+
 test('cursor protocol rejects out-of-bounds input, held buttons, files and arbitrary tools', async () => {
   const {validateAction} = await adapter;
   for (const value of [
@@ -89,7 +97,7 @@ function fakeEISChild({duringHandshake, duringHover} = {}) {
     while (received.includes('\n')) {
       const split = received.indexOf('\n'), value = JSON.parse(received.slice(0, split)); received = received.slice(split + 1);
       if (!started) {
-        started = true; duringHandshake?.();
+        child.request = value; started = true; duringHandshake?.();
         child.stdout.write('{"checkpoint":"before_move","sequence":1}\n');
       } else {
         child.permits.push(value);
@@ -108,10 +116,10 @@ test('popup appearing during EIS handshake or hover blocks the pending button', 
   const {gamescopeInput, windowBeforeInput} = await adapter;
   const game = {pid: 20, windowId: 7n, appName: 'steam_app_4348910', title: 'Probably Stolen', bounds: {x: 0, y: 0, width: 960, height: 540}, isOnScreen: true, zIndex: 4n};
   const expected = {...game, processStart: '12345'}, popup = {...game, windowId: 8n, title: 'unknown popup', zIndex: 5n};
-  for (const phase of ['duringHandshake', 'duringHover']) {
+  for (const phase of ['duringHandshake', 'duringHover']) for (const op of ['click', 'right_click']) {
     let windows = [game];
     const child = fakeEISChild({[phase]: () => {windows = [game, popup];}});
-    const result = await gamescopeInput('/private/session.json', {id: 1, op: 'click', x: 809, y: 448}, {signal: AbortSignal.timeout(1000)}, () => windowBeforeInput(async () => windows, expected, 960, 540, () => '12345'), () => child);
+    const result = await gamescopeInput('/private/session.json', {id: 1, op, x: 809, y: 448}, {signal: AbortSignal.timeout(1000)}, () => windowBeforeInput(async () => windows, expected, 960, 540, () => '12345'), () => child);
     assert.equal(result.reason, 'window_occluded');
     assert.ok(!child.inputs.includes('press'));
     assert.equal(child.permits.at(-1).permit, false);
@@ -120,10 +128,13 @@ test('popup appearing during EIS handshake or hover blocks the pending button', 
 
 test('EIS transport needs both fresh guard permits and never accepts an extra checkpoint', async () => {
   const {gamescopeInput} = await adapter;
-  const child = fakeEISChild(); let guards = 0;
-  const value = await gamescopeInput('/private/session.json', {id: 1, op: 'click', x: 809, y: 448}, {signal: AbortSignal.timeout(1000)}, async () => {guards++; return {ready: true};}, () => child);
-  assert.equal(guards, 2); assert.deepEqual(child.inputs, ['move', 'press']);
-  assert.equal(value.transport, 'gamescope_eis');
+  for (const op of ['click', 'right_click']) {
+    const child = fakeEISChild(); let guards = 0;
+    const value = await gamescopeInput('/private/session.json', {id: 1, op, x: 809, y: 448}, {signal: AbortSignal.timeout(1000)}, async () => {guards++; return {ready: true};}, () => child);
+    assert.equal(guards, 2); assert.deepEqual(child.inputs, ['move', 'press']);
+    assert.deepEqual(child.request, {op, x: 809, y: 448});
+    assert.equal(value.transport, 'gamescope_eis');
+  }
   const broken = fakeEISChild();
   broken.stdin.removeAllListeners('data');
   broken.stdin.on('data', () => broken.stdout.write('{"checkpoint":"arbitrary_tool","sequence":1}\n'));
@@ -139,4 +150,57 @@ test('helper success emitted before receiving a permit is rejected', async () =>
     queueMicrotask(() => child.emit('close', 0));
   });
   await assert.rejects(gamescopeInput('/private/session.json', {id: 1, op: 'move', x: 100, y: 100}, {signal: AbortSignal.timeout(1000)}, () => new Promise(resolve => setImmediate(() => resolve({ready: true}))), () => child), /缺少窗口校验阶段/);
+});
+
+test('idle game session performs only serialized health probes and stops at EOF', async () => {
+  const {sessionLines} = await adapter;
+  let next, calls = 0, probes = 0, busy = false;
+  const source = {[Symbol.asyncIterator]() {return {next() {calls++; return new Promise(resolve => {next = resolve;});}};}};
+  const iterator = sessionLines(source, async () => {
+    assert.equal(busy, false); busy = true;
+    await new Promise(resolve => setTimeout(resolve, 2));
+    probes++; busy = false;
+    if (probes === 2) next({done: false, value: 'queued-input'});
+  }, 5);
+  assert.deepEqual(await iterator.next(), {done: false, value: 'queued-input'});
+  assert.equal(calls, 1); // A timeout must not consume/lose a pending input line.
+  const end = iterator.next();
+  await new Promise(resolve => setImmediate(resolve));
+  next({done: true});
+  assert.deepEqual(await end, {done: true, value: undefined});
+  const stoppedAt = probes;
+  await new Promise(resolve => setTimeout(resolve, 15));
+  assert.equal(probes, stoppedAt);
+});
+
+test('an expired game session fails closed without restarting or replaying input', async () => {
+  const {sessionLines} = await adapter;
+  let probes = 0;
+  const source = {[Symbol.asyncIterator]() {return {next: () => new Promise(() => {})};}};
+  const iterator = sessionLines(source, async () => {probes++; throw Error('session-ended');}, 1);
+  await assert.rejects(iterator.next(), /session-ended/);
+  assert.equal(probes, 1);
+  assert.deepEqual(await iterator.next(), {done: true, value: undefined});
+});
+
+test('idle SDK probes keep both implicit listing and explicit capture sessions active without input or revival', async () => {
+  const {probeSdkSessions} = await adapter;
+  const seen=[];
+  const driver=new Proxy({async getScreenSize(input) {
+    seen.push(input);return {isError:false,structuredJson:JSON.stringify({width:1280,height:720})};
+  }},{get(target,key){assert.equal(key,'getScreenSize','metadata health must not capture, start sessions or send input');return target[key];}});
+  const S={GetScreenSizeInput:{new:input=>input}};
+  await probeSdkSessions(driver,S,'owned-explicit',1280,720,{signal:AbortSignal.timeout(1000)});
+  assert.deepEqual(seen,[{}, {session:'owned-explicit'}]);
+});
+
+test('either SDK metadata scope failing closes health without restarting or retrying', async () => {
+  const {probeSdkSessions} = await adapter;
+  const S={GetScreenSizeInput:{new:input=>input}};
+  for (const failingScope of ['implicit','explicit']) {
+    let calls=0;
+    const driver={async getScreenSize(input){calls++;if((input.session?'explicit':'implicit')===failingScope)throw Error('session-ended');return {isError:false,text:'{"width":1280,"height":720}'};}};
+    await assert.rejects(probeSdkSessions(driver,S,'owned-explicit',1280,720,{}),/session-ended/);
+    assert.equal(calls,failingScope==='implicit'?1:2);
+  }
 });

@@ -12,6 +12,9 @@
     let request, musicRequest;
     let stateRequests = 0, stateSuccesses = 0, stateFailures = 0, musicRequests = 0;
     let baseline = true, lastEffect = "", latest;
+    const thinkingOrders = {};
+    let thinkingHighwater;
+    let thinkingAcceptedAt = 0;
     let mouthTimer, mouthRequest, mouthCycle = 0, mouthDelay = 65;
     let mouthRequests = 0, mouthSuccesses = 0, mouthSource = "stage";
     const legacyMouth = new URL("../out/songroom/mouth.json", window.location.href).href;
@@ -22,6 +25,8 @@
     const text = (value, max = 1000) => typeof value === "string" ? value.slice(0, max) : "";
     const number = (value) => typeof value === "number" && Number.isFinite(value) ? value : 0;
     const actor = (value) => value === "pet" ? "pet" : "main";
+    const playbackId = (value) => typeof value === "string" && /^[0-9a-f]{32}$/.test(value) ? value : undefined;
+    const thinkingOrder = (value) => typeof value === "string" && /^(0|[1-9][0-9]{0,19})$/.test(value) && BigInt(value) <= 18446744073709551615n ? value : undefined;
     const fresh = (at) => Date.now() / 1000 - at >= -2 && Date.now() / 1000 - at < 12;
     function normalize(raw) {
       const data = record(raw);
@@ -44,8 +49,10 @@
         at: number(data.at),
         text: text(data.text),
         speaker: actor(data.speaker),
+        playback_id: playbackId(data.playback_id),
         thinking: data.thinking === true,
         thinking_actor: actor(data.thinking_actor),
+        thinking_order: thinkingOrder(data.thinking_order),
         effect: text(data.effect, 96),
         effect_seq: number(data.effect_seq),
         effect_at: number(data.effect_at),
@@ -64,6 +71,23 @@
       }
     }
     function receive(state) {
+      const who = state.thinking_actor || "main";
+      const order = state.thinking_order === undefined ? undefined : BigInt(state.thinking_order);
+      if (thinkingOrders[who] !== undefined && order === undefined || order !== undefined && thinkingHighwater !== undefined && order < thinkingHighwater) {
+        state = {
+          ...state,
+          thinking: Date.now() - thinkingAcceptedAt < 25000 && latest?.state.thinking,
+          thinking_actor: latest?.state.thinking_actor,
+          thinking_order: latest?.state.thinking_order
+        };
+      } else {
+        if (order === undefined || order !== thinkingHighwater)
+          thinkingAcceptedAt = Date.now();
+        if (order !== undefined) {
+          thinkingOrders[who] = order;
+          thinkingHighwater = order;
+        }
+      }
       const interactions = [];
       for (const item of state.interactions || []) {
         const key = `${item.id}:${item.at}:${item.kind}`;
@@ -131,7 +155,9 @@
           title: text(data.current_title, 120),
           queued: Math.max(0, number(data.queued_count)),
           pending: Array.isArray(data.pending_requests) ? data.pending_requests.length : 0,
-          resolving: !!data.resolving
+          resolving: !!data.resolving,
+          source: data.current_source === "recommendation" ? "recommendation" : "request",
+          recommendationSource: data.recommendations_source === "popular" ? "popular" : "daily"
         };
       } catch {} finally {
         clearTimeout(timeout);
@@ -177,7 +203,8 @@
           peak: Math.max(0, Math.min(1, number(data.peak))),
           source_pid: number(data.source_pid),
           session_count: number(data.session_count),
-          speaker: actor(data.speaker)
+          speaker: actor(data.speaker),
+          playback_id: playbackId(data.playback_id)
         };
         mouthSuccesses++;
         mouthDelay = 65;

@@ -8,15 +8,19 @@
 </head>
 <body>
   <main id="stage" class="has-pet bh-enabled" data-layout="clean-portrait" aria-label="大鲸鱼与右下角小鲸鱼直播场景">
-    <p class="bh-ai-label">AI生成内容 · 人工监管</p>
     <aside id="broadcast-hud" aria-label="直播互动看板"></aside>
-    <aside id="announcement" aria-label="直播公告"><span>公告</span><p></p></aside>
-    <p id="stage-status" role="status">来聊聊今天的小事吧</p>
-    <aside id="music-card" hidden aria-label="当前歌曲">
-      <span class="music-mark" aria-hidden="true">♪</span>
-      <div><small>正在播放</small><p id="music-title"></p><p id="music-subtitle"></p></div>
+    <aside id="announcement" aria-label="直播公告"><span>小屋便笺</span><p></p></aside>
+    <aside id="stage-functions" aria-label="小屋频道">
+      <span><i aria-hidden="true">♡</i> 来聊聊</span>
+      <span><i aria-hidden="true">♪</i> 歌曲小站<small>点歌 『歌曲名』</small></span>
+      <span><i aria-hidden="true">✦</i> 一起玩游戏</span>
     </aside>
-    <aside id="recent-comment" hidden><small>最近一条留言</small><p></p></aside>
+    <p id="stage-status" role="status">来聊聊今天的小事吧</p>
+    <aside id="music-card" aria-label="当前歌曲">
+      <span class="music-mark" aria-hidden="true">♪</span>
+      <div><small>歌曲小站</small><p id="music-title">等一首喜欢的歌</p><p id="music-subtitle">点歌 『歌曲名』</p></div>
+    </aside>
+    <aside id="recent-comment" hidden><small>听你说说</small><p></p></aside>
     <aside id="interaction-toast" hidden role="status"></aside>
     <div id="model-surface">
       <iframe class="model-frame" src="./index.html?model=DeepSeekChan&amp;view=stage&amp;actor=main" title="大鲸鱼主角色"></iframe>
@@ -28,7 +32,7 @@
   <script src="./js/stage-performance.js?v=1"></script>
   <script src="./js/stage-client.js"></script>
   <script src="./js/stage-layout.js"></script>
-  <script src="./js/stage-captions.js?v=caption1"></script>
+  <script src="./js/stage-captions.js?v=caption2"></script>
   <script src="./js/stage-overlay.js?v=overlay1"></script>
   <script src="./js/broadcast-hud.js?v=hud1"></script>
 </body>

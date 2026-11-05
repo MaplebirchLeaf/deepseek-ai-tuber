@@ -1,15 +1,15 @@
 interface StageInteraction {id:number; at:number; kind:'comment'|'gift'|'entrance'|'status'; username:string; text:string}
 interface StageEffect {name:string; seq:number; at:number; actor:Actor|'both'}
 interface StageState {
-  id?:number|string; at?:number; text?:string; speaker?:Actor;
+  id?:number|string; at?:number; text?:string; speaker?:Actor; playback_id?:string;
   effect?:string; effect_seq?:number; effect_at?:number; effect_actor?:Actor|'both';
   interactions?:StageInteraction[];
 }
 interface StageSnapshot {
   state:StageState; connected:boolean; interactions:StageInteraction[]; effect:StageEffect|null;
 }
-interface StageMusic {playing:boolean; title:string; queued:number; pending:number; resolving:boolean}
-interface StageMouth {updated_at:number;peak:number;source_pid:number;session_count:number;speaker:Actor}
+interface StageMusic {playing:boolean; title:string; queued:number; pending:number; resolving:boolean; source?:'request'|'recommendation'; recommendationSource?:'daily'|'popular'}
+interface StageMouth {updated_at:number;peak:number;source_pid:number;session_count:number;speaker:Actor;playback_id?:string}
 interface StageClientAPI {
   subscribe(listener:(snapshot:StageSnapshot)=>void):()=>void;
   subscribeMusic(listener:(music:StageMusic|null)=>void):()=>void;
@@ -27,7 +27,7 @@ interface Window {
   __songroomMouthApplied?:{actual?:number;requested?:number};
   __songroomLipStatus?:LipState & {ready?:boolean;sourcePid?:number;sessionCount?:number;raw?:number;source?:'shared'|'local'};
   __songroomGesture?:{name:string;at:number;automatic?:boolean}|null;
-  __stageCaption?:{state:'idle'|'typing'|'holding';id?:string;text?:string};
+  __stageCaption?:{state:'idle'|'typing'|'holding';id?:string;text?:string;playback_id?:string};
 }
 
 /* The existing bundled Cubism wrapper exposes this indexed Core/motion surface. */

@@ -327,7 +327,9 @@
       }, action === "estop" ? "danger" : "secondary");
       const update = () => {
         const mode = ctx.runtime?.mode;
-        setDisabled(item, !mode || { resume: mode !== "paused", pause: mode !== "running", clear_chat: mode === "estopped", estop: mode === "estopped", reset: mode !== "estopped" }[action]);
+        const circuits = object(ctx.runtime?.provider_circuit_open);
+        const recoverable = mode === "running" && (circuits.main === true || circuits.pet === true);
+        setDisabled(item, !mode || { resume: mode !== "paused" && !recoverable, pause: mode !== "running", clear_chat: mode === "estopped", estop: mode === "estopped", reset: mode !== "estopped" }[action]);
       };
       update();
       ctx.refreshers.push(async () => update());
@@ -337,12 +339,22 @@
   }
   function overviewPage(ctx) {
     const root = el("div", "page-stack");
-    const overview = card("运行总览", "Go 主控管理进程；原 Python 核心负责模型、语音和实际播放。");
+    const overview = card("运行总览", "Rust 核心负责对话、调度和记忆；Go 管理进程，原媒体能力负责语音与播放。");
     const state = el("strong", "large-status");
     state.id = "runtime-state";
     const pending = el("span", "muted");
     const metrics = el("div", "metrics");
-    overview.append(row(state, pending), controls(ctx), metrics);
+    const livePause = el("p", "badge warning");
+    livePause.setAttribute("role", "status");
+    livePause.hidden = true;
+    const providerHealth = el("p", "badge warning");
+    providerHealth.setAttribute("role", "status");
+    providerHealth.hidden = true;
+    overview.append(row(state, pending), livePause, providerHealth, controls(ctx), metrics);
+    const usageCard = card("Token 用量", "输入与输出详情保留在管理面板，直播画面显示今日合计。按接口实际回执统计。");
+    const usageMetrics = el("div", "metrics");
+    const usageNote = el("p", "muted");
+    usageCard.append(usageMetrics, usageNote);
     const processes = card("能力进程", "只有本主控拥有或已核验接管的进程才会被停止。");
     const processRows = el("div", "process-list");
     processes.append(processRows, row(button("启动能力链", async () => {
@@ -366,11 +378,17 @@
     const memory = card("记忆继续留在原数据库", "切换管理界面不会新建角色记忆库。完整成功问答、角色资料和媒体索引仍由原项目保存。");
     memory.append(row(button("查看记忆与备份", () => ctx.navigate("memory"))), note("换机先导出角色资料和数据库，模型、音频、视频原文件按原目录单独迁移。"));
     const boundary = card("当前接入状态");
-    boundary.append(el("p", "", "《深空当铺》正在本地验证鼠标控制；DSH、社区自主浏览和 QQ 尚未接入。"));
-    root.append(overview, processes, grid(memory, boundary));
+    boundary.append(el("p", "", "《深空当铺》已接入；真实弹幕与礼物反馈正在打磨。DSH、社区自主浏览和 QQ 尚未接入。"));
+    root.append(overview, usageCard, processes, grid(memory, boundary));
     const update = async () => {
       state.textContent = runtimeLabel(ctx.runtime);
       const runtime = ctx.runtime || {};
+      const circuits = object(runtime.provider_circuit_open);
+      const blocked = [["main", "大鲸鱼"], ["pet", "小鲸鱼"]].filter(([key]) => circuits[key] === true).map(([, label]) => label);
+      providerHealth.hidden = blocked.length === 0;
+      providerHealth.textContent = blocked.length === 0 ? "" : `${blocked.join("、")}连续模型异常，已单独暂停调用。检查模型服务后点「恢复生成」重新启用；${blocked.length === 1 ? "另一位和点歌" : "点歌"}仍可继续运行。`;
+      livePause.hidden = runtime.public_source_state !== "live" || runtime.mode === "running";
+      livePause.textContent = runtime.mode === "estopped" ? "平台已开播，AI处于紧急停止。先排除问题，再复位并恢复生成。" : "平台已开播，AI回复已暂停。恢复生成后才会说话、回复观众和处理点歌。";
       pending.textContent = ctx.runtime ? `待处理 ${runtime.pending ?? 0} / ${runtime.max_pending ?? "—"}` : "启动后可查看聊天队列";
       metrics.replaceChildren();
       for (const [label, value] of [["运行模式", runtimeLabel(ctx.runtime)], ["最小间隔", ctx.runtime ? `${runtime.min_interval_seconds ?? "—"} 秒` : "—"], ["拒绝请求", String(runtime.rejected_count ?? "—")]]) {
@@ -378,9 +396,24 @@
         metric.append(el("span", "muted", label), el("strong", "", value));
         metrics.append(metric);
       }
+      const usage = object(runtime.token_usage);
+      usageMetrics.replaceChildren();
+      const number = (value) => typeof value === "number" && Number.isSafeInteger(value) && value >= 0 ? value.toLocaleString("zh-CN") : "—";
+      for (const [label, key] of [["本次运行", "session"], ["今日累计", "today"]]) {
+        const totals = object(usage[key]);
+        const unknown = typeof totals.unknown_responses === "number" ? totals.unknown_responses : 0;
+        const measured = typeof totals.measured_responses === "number" ? totals.measured_responses : 0;
+        const partial = unknown > 0 || key === "today" && usage.today_partial === true;
+        const metric = el("div", "metric");
+        const reported = (value) => usage.available !== true || unknown > 0 && measured === 0 ? "—" : `${partial ? "≥ " : ""}${number(value)}`;
+        const total = reported(totals.total_tokens);
+        metric.append(el("span", "muted", label), el("strong", "", `${total} tokens`), el("span", "muted", `输入 ${reported(totals.input_tokens)} · 输出 ${reported(totals.output_tokens)}`), el("span", "muted", `已回报 ${number(totals.measured_responses)} 次 · 用量未回报 ${number(totals.unknown_responses)} 次`));
+        usageMetrics.append(metric);
+      }
+      usageNote.textContent = usage.available === true ? "今日按北京时间累计并保存；本次随核心重启重新计数。仅包含启用统计后的接口回执，缺失部分不作零用量，金额以服务商账单为准。" : "启动核心后查看用量；统计暂不可用时保留“—”，不显示为零消耗。";
       processRows.replaceChildren();
       const children = object(ctx.status.children);
-      for (const [key, label] of [["worker", "管理能力服务"], ["core", "Python 主播核心"], ["stage", "Live2D 画面服务"]]) {
+      for (const [key, label] of [["worker", "管理能力服务"], ["core", "Rust 主播核心"], ["stage", "Live2D 画面服务"]]) {
         const process = object(children[key]);
         const item = el("div", "process-row");
         item.append(el("span", "", label), el("span", process.running === true ? "badge good" : "badge neutral", process.running === true ? `运行中 · PID ${process.pid ?? "—"}` : process.running === false ? "未运行" : "状态未取得"));
@@ -567,10 +600,12 @@
   }
   function speechSettings(ctx) {
     const root = card("声音服务", "由原 Python TTS 和播放器处理，管理界面不创建另一套声音队列。");
-    root.append(grid(bound(ctx, "主讲语音服务", ["audio_synthesis_type"], { options: { "edge-tts": "Edge 免费语音", fish_audio: "Fish Audio", test_tone: "本地测试音", none: "不合成" } }), bound(ctx, "Edge 音色", ["edge-tts", "voice"]), bound(ctx, "语速", ["edge-tts", "rate"]), bound(ctx, "音量", ["edge-tts", "volume"]), bound(ctx, "Edge 代理（可留空）", ["edge-tts", "proxy"])));
+    root.append(grid(bound(ctx, "主讲语音服务", ["audio_synthesis_type"], { options: { "edge-tts": "Edge 免费语音", fish_audio: "Fish Audio", test_tone: "本地测试音", none: "不合成" } }), bound(ctx, "Edge 音色", ["edge-tts", "voice"]), bound(ctx, "语速", ["edge-tts", "rate"]), bound(ctx, "音量", ["edge-tts", "volume"]), bound(ctx, "Edge 代理（可留空）", ["edge-tts", "proxy"]), bound(ctx, "Edge 边收边播", ["edge-tts", "streaming"], { kind: "checkbox", fallback: false })));
+    root.append(note("Edge 边收边播同时用于选择 Edge 的小鲸鱼，保留各自音色。需要当前锁定的 Edge 7.3.1 和 FFmpeg；保存后重新运行核心生效。"));
     const fish = el("details");
     fish.append(el("summary", "", "Fish Audio 设置"));
-    fish.append(grid(bound(ctx, "Fish Key", ["fish_audio", "api_key"], { kind: "secret" }), bound(ctx, "音色 reference_id", ["fish_audio", "reference_id"]), bound(ctx, "Fish 模型", ["fish_audio", "model"], { options: { "s2.1-pro-free": "s2.1-pro-free（免费开发型号）" } }), bound(ctx, "Fish 语速", ["fish_audio", "speed"], { kind: "number", min: 0.5, max: 2, step: ".05" })));
+    fish.append(grid(bound(ctx, "Fish Key", ["fish_audio", "api_key"], { kind: "secret" }), bound(ctx, "音色 reference_id", ["fish_audio", "reference_id"]), bound(ctx, "Fish 模型", ["fish_audio", "model"], { options: { "s2.1-pro-free": "s2.1-pro-free（免费开发型号）" } }), bound(ctx, "Fish 语速", ["fish_audio", "speed"], { kind: "number", min: 0.5, max: 2, step: ".05" }), bound(ctx, "Fish 边收边播", ["fish_audio", "streaming"], { kind: "checkbox", fallback: false }), bound(ctx, "Fish 延迟模式", ["fish_audio", "latency"], { options: { normal: "普通", balanced: "平衡", low: "低延迟" }, fallback: "normal" })));
+    fish.append(note("边收边播复用原播放器，适合直播短回复；整段台词审核后才播放。保存后重启能力链生效，关闭即可恢复完整文件播放。"));
     root.append(fish);
     const pet = el("details");
     pet.append(el("summary", "", "小鲸鱼声音资料"));
@@ -701,12 +736,19 @@
   }
 
   // ui/admin/src/views/tools.ts
+  var GAME_FAILURES = {
+    rpc_provider_failed: "游戏模型请求未完成",
+    game_frame_rejected: "游戏画面未通过校验",
+    game_session_unavailable: "游戏会话暂不可用",
+    thinking_invalid_completion_message: "游戏模型未给出可执行操作"
+  };
   function toolsPage(ctx) {
     const root = el("div", "page-stack");
-    const music = card("网易云点歌", "歌曲使用独立播放通道；切歌和停止歌曲不清除聊天语音。");
+    const music = card("网易云歌曲小站", "直播间发送「点歌 歌名 歌手」，也支持「点歌 网易云链接」或「点歌 歌曲编号」。切歌不打断聊天。");
     const current = el("p", "large-status", "正在连接歌曲状态…");
     const queue = el("p", "preline muted");
     const musicError = el("p", "field-error");
+    const recommendationStatus = el("p", "muted");
     const keyword = input("歌曲链接 / 编号 / 歌名", "", "text", "建议优先使用网易云歌曲链接或编号。");
     keyword.input.maxLength = 120;
     async function refreshMusic() {
@@ -719,6 +761,9 @@
         queue.textContent = waiting.length ? `歌曲队列
 ${waiting.map((title, index) => `${index + 1}. ${title}`).join(`
 `)}` : "歌曲队列：空";
+        const daily = object(value.recommendations);
+        const source = value.recommendations_source === "popular" ? "大众流行热歌" : "每日推荐";
+        recommendationStatus.textContent = value.recommendations_paused ? `${source}已暂停；再次点歌后会接着播放。` : !value.recommendations_enabled ? "自动音乐未开启" : daily.blocked_today ? "今日推荐暂没有可播放曲目，观众点歌仍可使用。" : Number(daily.retry_seconds) > 0 ? `${source}稍候 ${Number(daily.retry_seconds)} 秒再试，观众点歌优先。` : `${source}：${Number(daily.cached_songs) || 0} 首已就绪 · 有点歌先播点歌，无人点歌再回推荐`;
         musicError.textContent = string(value.last_error);
       } catch (error) {
         current.textContent = "歌曲核心未连接";
@@ -733,10 +778,30 @@ ${waiting.map((title, index) => `${index + 1}. ${title}`).join(`
         await refreshMusic();
       }
     }
-    music.append(current, queue, musicError, keyword.wrapper, row(button("加入歌曲队列", () => control("request"), "primary"), button("下一首", () => control("skip")), button("停止歌曲并清空队列", () => control("stop")), button("刷新歌曲状态", refreshMusic)));
+    music.append(current, queue, recommendationStatus, musicError, keyword.wrapper, row(button("加入歌曲队列", () => control("request"), "primary"), button("下一首", () => control("skip")), button("停止歌曲并清空队列", () => control("stop")), button("刷新歌曲状态", refreshMusic)));
     const settings = el("details");
     settings.append(el("summary", "", "点歌与音乐工具设置"));
-    settings.append(grid(bound(ctx, "启用点歌", ["choose_song", "enable"], { kind: "checkbox" }), bound(ctx, "允许主播调用音乐工具", ["music_agent", "enable"], { kind: "checkbox" }), bound(ctx, "队列上限", ["choose_song", "queue_limit"], { kind: "number", min: 1, max: 20 }), bound(ctx, "点歌间隔（秒）", ["choose_song", "request_cooldown"], { kind: "number", min: 0, max: 60 }), bound(ctx, "音乐音量", ["choose_song", "volume"], { kind: "number", min: 0, max: 1, step: ".05" }), bound(ctx, "说话时音乐音量比例", ["choose_song", "duck_ratio"], { kind: "number", min: 0, max: 1, step: ".05" })));
+    settings.append(grid(bound(ctx, "启用点歌", ["choose_song", "enable"], { kind: "checkbox" }), bound(ctx, "无人点歌时自动播放", ["choose_song", "daily_recommendations", "enabled"], {
+      kind: "checkbox",
+      fallback: false,
+      help: "播放选定曲单，观众点歌优先插播。保存后重新运行核心生效。"
+    }), bound(ctx, "自动音乐曲单", ["choose_song", "daily_recommendations", "source"], {
+      fallback: "daily",
+      options: { popular: "大众流行 · 网易云热歌榜", daily: "会员每日推荐" },
+      help: "热歌榜使用网易云官方榜单；每日推荐按你的账号喜好。沿用账号实际播放权限。"
+    }), bound(ctx, "允许主播调用音乐工具", ["game_agent", "broadcast_tools", "enable"], { kind: "checkbox" }), bound(ctx, "队列上限", ["choose_song", "queue_limit"], { kind: "number", min: 1, max: 20 }), bound(ctx, "点歌间隔（秒）", ["choose_song", "request_cooldown"], { kind: "number", min: 0, max: 60 }), bound(ctx, "音乐基础音量（保存后重启）", ["choose_song", "volume"], {
+      kind: "number",
+      min: 0,
+      max: 1,
+      step: ".05",
+      help: "0.10 表示10%。它只控制歌曲，不改变人声、游戏或电脑扬声器；主播的临时音乐微调在此基础上相乘。"
+    }), bound(ctx, "说话时保留的音乐比例", ["choose_song", "duck_ratio"], {
+      kind: "number",
+      min: 0,
+      max: 1,
+      step: ".05",
+      help: "1 表示音乐保持恒定，不随说话自动升降；小于1才启用自动压低。保存后重新运行核心生效。"
+    })));
     music.append(settings);
     const account = card("网易云登录态", "读取只显示配置状态，现有 MUSIC_U 不会回传浏览器。");
     const accountState = el("p", "muted", "正在检查登录态…");
@@ -759,20 +824,43 @@ ${waiting.map((title, index) => `${index + 1}. ${title}`).join(`
     })));
     const game = card("自主游戏与直播工具", "由当前角色依据游戏画面、目标和记忆选择操作；新弹幕优先，人工接管和急停随时有效。");
     const gameStatus = output("游戏工具状态");
+    const gameFailure = el("p", "badge warning");
+    gameFailure.hidden = true;
+    gameFailure.setAttribute("role", "status");
+    gameFailure.setAttribute("aria-label", "自主游玩暂停原因");
     const refreshGame = async () => {
       try {
-        const value = await api("/api/game/status");
-        if (gameStatus.isConnected)
-          showResult(gameStatus, value);
+        const value = object(await api("/api/game/status"));
+        if (!gameStatus.isConnected)
+          return;
+        const error = value.autonomy_last_error;
+        const failed = error !== undefined && error !== null && error !== "";
+        const code = typeof error === "string" ? error : "";
+        const known = Object.prototype.hasOwnProperty.call(GAME_FAILURES, code);
+        gameFailure.hidden = !failed;
+        gameFailure.textContent = !failed ? "" : `${value.mode === "manual" ? "自主游玩已暂停" : "游戏运行提醒"}：${known ? GAME_FAILURES[code] : "遇到异常，请查看运行记录"}。排查后点「恢复游戏工具」手动继续，不会自动恢复。`;
+        showResult(gameStatus, failed && !known ? { ...value, autonomy_last_error: "unclassified_game_error" } : value);
       } catch (error) {
         gameStatus.textContent = error instanceof Error ? error.message : "游戏状态读取失败";
       }
     };
-    game.append(grid(bound(ctx, "启用游戏工具", ["game_agent", "enable"], { kind: "checkbox" }), bound(ctx, "允许工具使用在线模型", ["game_agent", "allow_network_llm"], { kind: "checkbox" })), grid(bound(ctx, "启用自主游玩", ["game_agent", "autonomy", "enabled"], { kind: "checkbox" }), bound(ctx, "安静多久后自主决策（秒）", ["game_agent", "autonomy", "interval_seconds"], { kind: "number", min: 1, max: 300, fallback: 10 }), bound(ctx, "允许自主点歌、混音和角色反馈", ["game_agent", "broadcast_tools", "enable"], { kind: "checkbox" }), bound(ctx, "初始人声音量（%）", ["game_agent", "broadcast_tools", "initial_mix", "speech"], { kind: "number", min: 0, max: 100, fallback: 85 }), bound(ctx, "初始音乐音量（%）", ["game_agent", "broadcast_tools", "initial_mix", "music"], { kind: "number", min: 0, max: 100, fallback: 75 }), bound(ctx, "每次启动游戏操作上限", ["game_agent", "session_action_limit"], { kind: "number", min: 1, max: 200 })), bound(ctx, "当前游戏目标", ["game_agent", "autonomy", "goal"], {
+    game.append(grid(bound(ctx, "启用游戏工具", ["game_agent", "enable"], { kind: "checkbox" }), bound(ctx, "允许工具使用在线模型", ["game_agent", "allow_network_llm"], { kind: "checkbox" })), grid(bound(ctx, "启用自主游玩", ["game_agent", "autonomy", "enabled"], { kind: "checkbox" }), bound(ctx, "安静多久后自主决策（秒）", ["game_agent", "autonomy", "interval_seconds"], { kind: "number", min: 1, max: 300, fallback: 10 }), bound(ctx, "启动人声增益（%）", ["game_agent", "broadcast_tools", "initial_mix", "speech"], {
+      kind: "number",
+      min: 0,
+      max: 100,
+      fallback: 100,
+      help: "保存后重新运行核心生效，只控制回复人声，不改变角色音色。"
+    }), bound(ctx, "启动音乐微调（%）", ["game_agent", "broadcast_tools", "initial_mix", "music"], {
+      kind: "number",
+      min: 0,
+      max: 100,
+      fallback: 100,
+      help: "音乐基础音量×此比例。例如基础10%、微调100%时仍为10%。保存后重启生效；运行中的工具调整仅对本次有效。"
+    }), bound(ctx, "每次启动游戏操作上限", ["game_agent", "session_action_limit"], { kind: "number", min: 1, max: 200 })), bound(ctx, "当前游戏目标", ["game_agent", "autonomy", "goal"], {
       kind: "textarea",
       rows: 4,
       help: "描述目标，由角色自己观察和规划。不要填后台资料、逐点脚本或账户信息。"
-    }), note("直播音量仅调节原播放器的虚拟通道，不改变电脑实体扬声器。保存后重新运行核心生效。"), gameStatus, row(...[["resume", "恢复游戏工具"], ["pause", "暂停游戏工具"], ["takeover", "人工接管"], ["estop", "游戏急停"], ["reset", "复位"]].map(([action, title]) => button(title, async () => {
+    }), note("直播音量仅调节原播放器的虚拟通道，不改变电脑实体扬声器。保存后重新运行核心生效。"), gameFailure, gameStatus, row(...[["resume", "恢复游戏工具"], ["pause", "暂停游戏工具"], ["takeover", "人工接管"], ["estop", "游戏急停"]].map(([action, title]) => button(title, async () => {
       await ctx.task(() => api("/api/game/control", "POST", { action }));
       await refreshGame();
     }, action === "estop" ? "danger" : "secondary"))));
@@ -1037,7 +1125,7 @@ ${waiting.map((title, index) => `${index + 1}. ${title}`).join(`
         nav.prepend(icon);
         this.nav.append(nav);
       }
-      sidebar.append(brand, el("p", "sidebar-caption", "本地主播 · 角色记忆保留"), this.nav, el("p", "sidebar-foot", "Go 主控 / Python 能力 / TS 界面"));
+      sidebar.append(brand, el("p", "sidebar-caption", "本地主播 · 角色记忆保留"), this.nav, el("p", "sidebar-foot", "Rust 核心 / Go 主控 / TS 界面"));
       const top = el("header", "topbar");
       top.append(this.connection, row(this.badge, button("重新读取配置", () => this.reload()), this.saveButton, button("紧急停止", async () => {
         await this.task(() => api("/api/runtime/control", "POST", { action: "estop" }), "已请求紧急停止");
@@ -1220,7 +1308,7 @@ ${waiting.map((title, index) => `${index + 1}. ${title}`).join(`
       try {
         this.status = object(await api("/api/status", "GET", undefined, 5000));
         this.runtime = this.status.runtime && typeof this.status.runtime === "object" ? object(this.status.runtime) : null;
-        this.connection.textContent = this.status.error ? "主控已连接 · 能力异常" : "主控已连接";
+        this.connection.textContent = this.status.error ? "主控已连接 · 能力异常" : this.runtime?.mode === "paused" ? "主控已连接 · AI已暂停" : this.runtime?.mode === "estopped" ? "主控已连接 · AI紧急停止" : "主控已连接";
         this.connection.className = this.status.error ? "connection warning" : "connection online";
       } catch {
         this.status = {};

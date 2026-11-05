@@ -1,4 +1,4 @@
-"""Compare local OBS stage CPU by frame rate or browser-source resolution.
+"""Compare local OBS stage CPU/memory by frame rate, source resolution or textures.
 
 Only reloads the existing local browser source, restores input and scene geometry
 on exit, and refuses active streaming/recording. Do not start outputs during a
@@ -7,10 +7,12 @@ Never generates speech or model replies.
 """
 import argparse
 import asyncio
+import base64
 import json
 import math
 import os
 from pathlib import Path
+import re
 import statistics
 import sys
 import time
@@ -18,7 +20,7 @@ from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
-from tools.obs_local import OBS
+from tools.obs_local import LOCAL_ENCODED_PROFILE, OBS
 
 
 def snapshot():
@@ -45,6 +47,36 @@ def delta(before, after, elapsed):
             cpu['obs' if comm == 'obs' else 'obs_cef'] += max(0, ticks - before[key][1])
     return {group: round(ticks / os.sysconf('SC_CLK_TCK') / elapsed * 100, 3)
             for group, ticks in cpu.items()}
+
+
+def memory_snapshot(proc=Path('/proc')):
+    """Read OBS rollups; only retain the allowlisted CEF process type, never argv."""
+    groups, processes, unreadable = {}, [], []
+    for (pid, _), (comm, _) in snapshot().items():
+        folder = proc / str(pid)
+        try:
+            role = 'obs'
+            if comm != 'obs':
+                with (folder / 'cmdline').open('rb') as stream:
+                    # Flatpak CEF can flatten argv into one space-separated entry.
+                    kinds = set(re.findall(rb'(?:^|[\s\x00])--type=([^\s\x00]+)', stream.read(16384)))
+                kind = kinds.pop() if len(kinds) == 1 else b''
+                role = {b'renderer': 'cef_renderer', b'gpu-process': 'cef_gpu',
+                        b'utility': 'cef_utility'}.get(kind, 'cef_other')
+            values = {}
+            for line in (folder / 'smaps_rollup').read_text().splitlines():
+                key, _, value = line.partition(':')
+                if key in ('Rss', 'Pss'):
+                    values[key] = int(value.split()[0])
+            row = {'pid': pid, 'role': role, 'rss_kib': values['Rss'], 'pss_kib': values['Pss']}
+            processes.append(row)
+            group = groups.setdefault(role, {'processes': 0, 'rss_kib': 0, 'pss_kib': 0})
+            group['processes'] += 1
+            for metric in ('rss_kib', 'pss_kib'):
+                group[metric] += row[metric]
+        except (OSError, ValueError, IndexError, KeyError):
+            unreadable.append(pid)
+    return {'groups': groups, 'processes': processes, 'unreadable_pids': unreadable}
 
 
 SOURCE = '主播画面'
@@ -103,10 +135,13 @@ def matches(actual, expected, keys):
 
 
 async def require_idle(obs):
-    if (await obs.call('GetProfileList'))['currentProfileName'] != 'DFYLocal':
-        raise RuntimeError('请先使用 DFYLocal 本地配置。')
+    if (await obs.call('GetProfileList'))['currentProfileName'] not in ('DFYLocal', LOCAL_ENCODED_PROFILE):
+        raise RuntimeError('请先使用 DFYLocal 或伴侣本地采集的本地配置。')
     if (await obs.call('GetStreamStatus'))['outputActive'] or (await obs.call('GetRecordStatus'))['outputActive']:
         raise RuntimeError('已有推流或录制，未开始或继续测试。')
+    outputs = (await obs.call('GetOutputList')).get('outputs')
+    if not isinstance(outputs, list) or any(row.get('outputActive') is not False for row in outputs):
+        raise RuntimeError('OBS 输出未停止或状态未知，未开始或继续测试。')
 
 
 async def restore(obs, original, item, transform, result):
@@ -144,13 +179,15 @@ async def restore(obs, original, item, transform, result):
 
 
 async def compare(seconds, warmup, output, comparison='fps'):
-    if comparison not in ('fps', 'resolution'):
-        raise ValueError('comparison must be fps or resolution')
+    if comparison not in ('fps', 'resolution', 'textures'):
+        raise ValueError('comparison must be fps, resolution or textures')
     result = {'method': 'OBS source reload; ABBA; /proc CPU ticks; 100% = one logical CPU',
               'comparison': comparison, 'model_requests': 0, 'tts_requests': 0, 'seconds_per_run': seconds,
               'warmup_seconds': warmup, 'runs': [],
               'limitations': ['Short local idle stage sample; not streaming or encoding under load.',
-                              'All OBS/CEF processes included; other system workload can add noise.']}
+                              'All OBS/CEF processes included; other system workload can add noise.',
+                              'Memory is a point-in-time rollup, not peak; summed RSS double-counts shared pages.',
+                              'CEF type is an allowlisted --type value; unreadable rollups are reported, not zeroed.']}
     async with OBS() as obs:
         await require_idle(obs)
         source = await obs.call('GetInputSettings', {'inputName': SOURCE})
@@ -161,7 +198,8 @@ async def compare(seconds, warmup, output, comparison='fps'):
         if parsed.hostname != '127.0.0.1' or parsed.path not in ('/Live2D/stage-portrait.html', '/Live2D/stage-landscape.html'):
             raise RuntimeError('只允许测试当前本机舞台页面。')
         query = dict(parse_qsl(parsed.query))
-        modes = ('dual30', 'balanced') if comparison == 'fps' else ('source_native', 'output_matched')
+        modes = {'fps': ('dual30', 'balanced'), 'resolution': ('source_native', 'output_matched'),
+                 'textures': ('original', '2048')}[comparison]
         scene = (await obs.call('GetCurrentProgramScene'))['currentProgramSceneName']
         identifier = (await obs.call('GetSceneItemId', {'sceneName': scene, 'sourceName': SOURCE}))['sceneItemId']
         item = {'sceneName': scene, 'sceneItemId': identifier}
@@ -171,7 +209,7 @@ async def compare(seconds, warmup, output, comparison='fps'):
         if comparison == 'resolution':
             target = dimensions(await obs.call('GetVideoSettings'), 'outputWidth', 'outputHeight')
             scaled = resolution_transform(transform, native, target)
-        else:
+        elif comparison == 'fps':
             query.pop('render_fps', None)
         result['original'] = {'input_settings': original, 'scene_item': item, 'transform': transform}
         result['conditions'] = {modes[0]: {'source_dimensions': native}, modes[1]: {'source_dimensions': target}}
@@ -185,6 +223,8 @@ async def compare(seconds, warmup, output, comparison='fps'):
                 phase = {**query, 'cpu_sample': str(time.time_ns())}
                 if comparison == 'fps' and mode == 'dual30':
                     phase['render_fps'] = '30'
+                if comparison == 'textures':
+                    phase['texture_limit'] = mode
                 url = urlunsplit(parsed._replace(query=urlencode(phase)))
                 settings = {'url': url}
                 expected_size = native if mode == modes[0] else target
@@ -200,12 +240,28 @@ async def compare(seconds, warmup, output, comparison='fps'):
                 geometry = (await obs.call('GetSceneItemTransform', item))['sceneItemTransform']
                 if dimensions(current) != expected_size or not matches(geometry, transform, ('positionX', 'positionY', 'rotation', 'width', 'height', 'alignment')):
                     raise RuntimeError('浏览器源实际宽高或舞台几何未稳定，停止测试。')
+                memory_before = memory_snapshot()
                 before, start = snapshot(), time.monotonic()
                 await asyncio.sleep(seconds)
                 measured = delta(before, snapshot(), time.monotonic() - start)
+                memory_after = memory_snapshot()
                 await require_idle(obs)
-                result['runs'].append({'run': number + 1, 'mode': mode, 'cpu_one_core_pct': measured,
-                    'source_dimensions': dimensions(current), 'scene_item_transform': geometry})
+                row = {'run': number + 1, 'mode': mode, 'cpu_one_core_pct': measured,
+                       'memory_before': memory_before, 'memory_after': memory_after,
+                       'source_dimensions': dimensions(current), 'scene_item_transform': geometry}
+                if comparison == 'textures':
+                    image = await obs.call('GetSourceScreenshot', {'sourceName': SOURCE, 'imageFormat': 'png',
+                        'imageWidth': native[0], 'imageHeight': native[1]})
+                    prefix = 'data:image/png;base64,'
+                    if not image.get('imageData', '').startswith(prefix):
+                        raise RuntimeError('OBS 舞台截图不是 PNG，停止测试。')
+                    png = base64.b64decode(image['imageData'][len(prefix):], validate=True)
+                    if not png.startswith(b'\x89PNG\r\n\x1a\n'):
+                        raise RuntimeError('OBS 舞台截图无效，停止测试。')
+                    screenshot = output.with_name(f'{output.stem}.{mode}.{number + 1}.png')
+                    screenshot.write_bytes(png)
+                    row['screenshot'] = screenshot.name
+                result['runs'].append(row)
                 print(json.dumps(result['runs'][-1]), flush=True)
                 report()
         finally:
@@ -218,6 +274,13 @@ async def compare(seconds, warmup, output, comparison='fps'):
                         for row in result['runs'] if row['mode'] == mode), 3)
                    for group in ('obs', 'obs_cef')}
             for mode in modes}
+        roles = sorted({role for row in result['runs'] for role in row['memory_after']['groups']})
+        result['mean_memory_kib'] = {
+            mode: {role: {metric: round(statistics.mean(row['memory_after']['groups'][role][metric]
+                            for row in result['runs'] if row['mode'] == mode and role in row['memory_after']['groups']), 1)
+                         for metric in ('rss_kib', 'pss_kib')}
+                   for role in roles if any(row['mode'] == mode and role in row['memory_after']['groups'] for row in result['runs'])}
+            for mode in modes}
         result['stream_active'] = (await obs.call('GetStreamStatus'))['outputActive']
         result['record_active'] = (await obs.call('GetRecordStatus'))['outputActive']
     output.parent.mkdir(parents=True, exist_ok=True)
@@ -227,11 +290,13 @@ async def compare(seconds, warmup, output, comparison='fps'):
 
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--comparison', choices=('fps', 'resolution'), default='fps',
-        help='fps: dual30 与 30/15 默认对比；resolution: 当前源尺寸与同宽高比 OBS 输出尺寸对比（无裁剪/bounds）。')
+    parser.add_argument('--comparison', choices=('fps', 'resolution', 'textures'), default='fps',
+        help='fps: dual30 与默认对比；resolution: 当前源与 OBS 输出尺寸对比；textures: 原 atlas 与 2048 对比并截图。')
     parser.add_argument('--seconds', type=int, default=12, choices=range(5, 61), metavar='5..60')
-    parser.add_argument('--warmup', type=int, default=5, choices=range(3, 16), metavar='3..15')
+    parser.add_argument('--warmup', type=int, choices=range(3, 16), metavar='3..15',
+        help='预热秒数；textures 默认10，其它默认5。')
     parser.add_argument('--output', type=Path)
     args = parser.parse_args()
     output = args.output or ROOT / f'.local/perf/obs-stage-{args.comparison}.json'
-    asyncio.run(compare(args.seconds, args.warmup, output, args.comparison))
+    warmup = args.warmup if args.warmup is not None else (10 if args.comparison == 'textures' else 5)
+    asyncio.run(compare(args.seconds, warmup, output, args.comparison))

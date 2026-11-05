@@ -13,6 +13,13 @@
     if (!stage || !announcement || !status || !toast || !recent || !recentText)
       return;
     const stageElement = stage, statusElement = status, toastElement = toast, recentElement = recent, commentText = recentText;
+    const showDemo = new URLSearchParams(location.search).get("hud_demo") === "1";
+    if (!showDemo) {
+      recentElement.hidden = true;
+      commentText.textContent = "";
+      toastElement.hidden = true;
+      toastElement.textContent = "";
+    }
     let settingsTimer, toastTimer, recentTimer;
     let active = false, stopped = false, recentAt = 0, settingsEpoch = 0;
     const queue = [];
@@ -25,6 +32,9 @@
       const fps = new URLSearchParams(location.search).get("render_fps");
       if (fps && ["15", "24", "30", "60"].includes(fps))
         url.searchParams.set("render_fps", fps);
+      const textureLimit = new URLSearchParams(location.search).get("texture_limit");
+      if (textureLimit && ["2048", "4096", "original"].includes(textureLimit))
+        url.searchParams.set("texture_limit", textureLimit);
       frame.dataset.source = url.href;
       if (frame.getAttribute("src") !== url.href)
         frame.setAttribute("src", url.href);
@@ -52,7 +62,7 @@
       }
       active = true;
       toastElement.dataset.kind = item.kind;
-      toastElement.textContent = item.kind === "gift" ? `谢谢 ${item.username} 的 ${item.text}` : `欢迎 ${item.username} 来到直播间`;
+      toastElement.textContent = `演练 · ${item.kind === "gift" ? `谢谢 ${item.username} 的 ${item.text}` : `欢迎 ${item.username} 来到直播间`}`;
       toastElement.hidden = false;
       toastTimer = window.setTimeout(nextToast, item.kind === "gift" ? 3800 : 3000);
     }
@@ -114,12 +124,14 @@
       statusElement.dataset.mouthRequests = String(counters.mouthRequests);
       statusElement.dataset.mouthSource = counters.mouthSource;
       const speaking = speakingActor(), thinking = snapshot.state.thinking;
-      statusElement.textContent = !snapshot.connected ? "连接正在恢复…" : thinking ? "正在想怎么回答你…" : speaking ? `${speaking === "pet" ? "小鲸鱼" : "大鲸鱼"}正在回答` : "来聊聊今天的小事吧";
+      statusElement.textContent = !snapshot.connected ? "这边断线了，等我一下" : thinking ? "这句让我想想…" : speaking ? `${speaking === "pet" ? "小鲸鱼" : "大鲸鱼"}在说话` : "来陪我聊会儿吧";
       stageElement.dataset.activity = !snapshot.connected ? "offline" : thinking ? "thinking" : speaking ? "speaking" : "idle";
       for (const item of snapshot.interactions) {
+        if (!showDemo)
+          continue;
         if (item.kind === "comment") {
           recentAt = item.at;
-          commentText.textContent = `${item.username}：${item.text}`;
+          commentText.textContent = `演练 · ${item.username}：${item.text}`;
           recentElement.hidden = false;
           clearTimeout(recentTimer);
           recentTimer = window.setTimeout(() => {
@@ -138,17 +150,18 @@
     const musicCard = document.getElementById("music-card");
     const musicTitle = document.getElementById("music-title");
     const musicSubtitle = document.getElementById("music-subtitle");
-    if (musicCard && musicTitle && musicSubtitle)
+    if (musicCard && new URLSearchParams(location.search).get("music") === "0")
+      musicCard.hidden = true;
+    else if (musicCard && musicTitle && musicSubtitle)
       window.StageClient.subscribeMusic((music) => {
-        if (!music || !music.playing && !music.queued && !music.pending && !music.resolving) {
-          musicCard.hidden = true;
-          return;
-        }
-        musicTitle.textContent = music.playing ? music.title || "歌曲播放中" : "点歌准备中";
+        const playing = music?.playing === true, waiting = !!music && !!(music.queued || music.pending || music.resolving);
+        musicTitle.textContent = playing ? music?.title || "这首歌正在放" : waiting ? "在找下一首歌" : "等一首喜欢的歌";
+        musicTitle.title = playing ? music?.title || "" : "";
         const label = musicCard.querySelector("small");
         if (label)
-          label.textContent = music.playing ? "正在播放" : "点歌队列";
-        musicSubtitle.textContent = `待播 ${music.queued} 首${music.pending || music.resolving ? ` · 解析中 ${music.pending + (music.resolving ? 1 : 0)} 首` : ""}`;
+          label.textContent = playing ? music?.source === "recommendation" ? music.recommendationSource === "popular" ? "流行热歌" : "每日推荐" : "正在播放 · 点播" : "歌曲小站";
+        const finding = music ? music.pending + (music.resolving ? 1 : 0) : 0;
+        musicSubtitle.textContent = waiting && music ? [music.queued ? `接下来还有 ${music.queued} 首` : "", finding ? `在找 ${finding} 首` : ""].filter(Boolean).join(" · ") : "点歌 『歌曲名』";
         musicCard.hidden = false;
       });
     window.addEventListener("resize", fitStage);

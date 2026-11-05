@@ -14,7 +14,7 @@ async function harness(modelName='DSWhale', actor='pet', shared=false, options={
     parameters,duration:1,requires:[],...extra});
   const catalog={expressions:[
     expression('脸红','cheek',modelName==='DSWhale'?'ParamCheek76':'key7'), expression('开心兴奋','mood','mood'),
-    expression('悲伤','mood','mood',2), expression('蛋包饭','lhand','rice'),
+    expression('悲伤','mood','mood',2), expression('问号','mood','mood',3), expression('蛋包饭','lhand','rice'),
     expression('画笔','lhand','rice',2), expression('猫猫贴纸','sticker','sticker'),
     expression('喵喵手','rhand','arm',1,{pairs:{sticker:'猫猫'}}),
     expression('桌面粉魔爪','claw','claw'),
@@ -273,4 +273,23 @@ test('gift overlay gesture yields to operator takeover and resumes after reset',
   await h.command('live2d:reset');h.frame();
   h.window.__songroomGesture={name:'bounce',at:Date.now(),automatic:true};
   h.frame();assert.equal(h.window.__songroomGesture.name,'bounce');
+});
+
+test('legacy interactions without public provenance cannot trigger audience gift reactions',async()=>{
+  for (const shared of [false,true]) {
+    const h=await harness('DSWhale','pet',shared);
+    await h.poll({interactions:[{id:1,at:100,kind:'gift',username:'后台输入',text:'模拟礼物'}]});
+    h.frame();h.frame(300);
+    assert.deepEqual(h.expressions(),[]);
+    assert.equal(h.calls.filter(call=>call[0]==='start').length,0);
+    await h.reply('谢谢你来陪我聊天。');h.frame();h.frame(300);
+    assert.ok(h.expressions().includes('开心兴奋'),'published reply still drives emotion');
+  }
+});
+
+test('a failed attempt tilts the speaking character instead of celebrating',async()=>{
+  const h=await harness();
+  await h.reply('还没成功，先换个办法。');h.frame();h.frame(300);
+  assert.ok(h.expressions().includes('问号'));
+  assert.ok(!h.expressions().includes('开心兴奋'));
 });

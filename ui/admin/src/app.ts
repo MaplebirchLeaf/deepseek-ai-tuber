@@ -59,7 +59,7 @@ class Admin implements Context {
       const nav = button(item.title, () => this.navigate(item.id), 'nav-button'); nav.dataset.page = item.id;
       const icon = el('span', 'nav-icon', item.icon); icon.setAttribute('aria-hidden', 'true'); nav.prepend(icon); this.nav.append(nav);
     }
-    sidebar.append(brand, el('p', 'sidebar-caption', '本地主播 · 角色记忆保留'), this.nav, el('p', 'sidebar-foot', 'Go 主控 / Python 能力 / TS 界面'));
+    sidebar.append(brand, el('p', 'sidebar-caption', '本地主播 · 角色记忆保留'), this.nav, el('p', 'sidebar-foot', 'Rust 核心 / Go 主控 / TS 界面'));
     const top = el('header', 'topbar');
     top.append(this.connection, row(this.badge, button('重新读取配置', () => this.reload()), this.saveButton,
       button('紧急停止', async () => {await this.task(() => api('/api/runtime/control', 'POST', {action: 'estop'}), '已请求紧急停止'); await this.refreshStatus();}, 'danger')));
@@ -163,7 +163,9 @@ class Admin implements Context {
     try {
       this.status = object(await api('/api/status', 'GET', undefined, 5000));
       this.runtime = this.status.runtime && typeof this.status.runtime === 'object' ? object(this.status.runtime) : null;
-      this.connection.textContent = this.status.error ? '主控已连接 · 能力异常' : '主控已连接';
+      this.connection.textContent = this.status.error ? '主控已连接 · 能力异常'
+        : this.runtime?.mode === 'paused' ? '主控已连接 · AI已暂停'
+        : this.runtime?.mode === 'estopped' ? '主控已连接 · AI紧急停止' : '主控已连接';
       this.connection.className = this.status.error ? 'connection warning' : 'connection online';
     } catch {
       this.status = {}; this.runtime = null; this.connection.textContent = '主控未连接'; this.connection.className = 'connection offline';

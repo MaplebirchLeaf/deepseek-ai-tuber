@@ -9,7 +9,7 @@ if (args.some(arg => arg !== '--check') || args.length > 1) {
 }
 
 const artifacts=[];
-for (const name of ['stage-performance','stage-client','stage-layout','stage-captions','stage-overlay','songroom-lipsync','render-budget','model-controls','broadcast-hud']) {
+for (const name of ['stage-performance','stage-client','stage-layout','stage-captions','stage-overlay','songroom-lipsync','render-budget','stage-textures','model-controls','broadcast-hud']) {
   const result=await Bun.build({entrypoints:[resolve(root, `src/stage/${name}.ts`)],
     root,target:'browser',format:'iife',minify:false});
   if (!result.success) {for (const log of result.logs) console.error(log); process.exit(1);}

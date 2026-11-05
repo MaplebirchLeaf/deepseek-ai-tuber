@@ -58,6 +58,73 @@ test('button completion preserves disabled state and ignores duplicate clicks wh
   delete global.document;
 });
 
+test('running actor circuits remain visible and can be rearmed without bypassing emergency stop',()=>{
+  execFileSync(bun,['-e',`
+    import assert from 'node:assert/strict';
+    import {overviewPage} from './ui/admin/src/views/runtime.ts';
+    function nodes(n){return [n,...n.children.flatMap(nodes)];}
+    globalThis.document={createElement:tag=>({tag,dataset:{},children:[],attributes:{},isConnected:true,
+      append(...children){this.children.push(...children);},replaceChildren(...children){this.children=children;},
+      setAttribute(k,v){this.attributes[k]=v;},addEventListener(){}})};
+    const ctx={runtime:{mode:'running',provider_circuit_open:{main:false,pet:true}},status:{},refreshers:[]};
+    const page=overviewPage(ctx), all=nodes(page);
+    const resume=all.find(n=>n.tag==='button'&&n.textContent==='恢复生成');
+    assert.equal(resume.disabled,false);
+    const warning=all.find(n=>n.textContent?.includes('小鲸鱼连续模型异常'));
+    assert.equal(warning.hidden,false);
+    ctx.runtime={mode:'running',provider_circuit_open:{main:false,pet:false}};
+    await Promise.all(ctx.refreshers.map(fn=>fn()));
+    assert.equal(resume.disabled,true);assert.equal(warning.hidden,true);
+    ctx.runtime={mode:'estopped',provider_circuit_open:{main:false,pet:true}};
+    await Promise.all(ctx.refreshers.map(fn=>fn()));
+    assert.equal(resume.disabled,true);
+  `],{encoding:'utf8',stdio:'pipe'});
+});
+
+test('game pause explains fixed errors, hides arbitrary details and requires the existing manual resume',()=>{
+  execFileSync(bun,['-e',`
+    import assert from 'node:assert/strict';
+    import {toolsPage} from './ui/admin/src/views/tools.ts';
+    import {ConfigDraft} from './ui/admin/src/state.ts';
+    function nodes(node) {return [node,...node.children.flatMap(nodes)];}
+    globalThis.document={createElement:tag=>({tag,dataset:{},classList:{add(){}},children:[],attributes:{},events:{},isConnected:true,
+      append(...children){this.children.push(...children);},
+      setAttribute(name,value){this.attributes[name]=value;},
+      addEventListener(name,listener){this.events[name]=listener;}})};
+    globalThis.window={setTimeout};
+    let state={mode:'manual',autonomy_last_error:'rpc_provider_failed'};
+    const calls=[];
+    globalThis.fetch=async(path,options)=>{calls.push({path,options});
+      return new Response(JSON.stringify({code:200,data:state}),{status:200});};
+    const draft=new ConfigDraft();draft.load({revision:'r',config:{}});
+    const ctx={draft,refreshers:[],changed(){},task:async()=>undefined};
+    const page=toolsPage(ctx), all=nodes(page);
+    const warning=all.find(node=>node.attributes['aria-label']==='自主游玩暂停原因');
+    assert.ok(warning,'the existing game block must expose a readable failure reason');
+    const refresh=ctx.refreshers[1];
+    await refresh();
+    assert.equal(warning.hidden,false);
+    assert.match(warning.textContent,/自主游玩已暂停/);
+    assert.match(warning.textContent,/模型请求/);
+    assert.match(warning.textContent,/恢复游戏工具/);
+    assert.ok(!calls.some(call=>call.path==='/api/game/control'),'render and refresh never resume automatically');
+    state={mode:'manual',autonomy_last_error:'PRIVATE_PROVIDER_DETAIL'};
+    await refresh();
+    assert.match(warning.textContent,/查看运行记录/);
+    assert.ok(!nodes(page).some(node=>node.textContent?.includes('PRIVATE_PROVIDER_DETAIL')));
+    state={mode:'manual'};await refresh();assert.equal(warning.hidden,true);
+    state={mode:'auto',autonomy_last_error:''};await refresh();assert.equal(warning.hidden,true);
+    ctx.task=async work=>work();
+    assert.ok(!all.some(node=>node.tag==='button'&&node.textContent==='复位'),'game controls cannot offer an unsupported reset action');
+    const resume=all.find(node=>node.tag==='button'&&node.textContent==='恢复游戏工具');
+    await resume.events.click();
+    const controls=calls.filter(call=>call.path==='/api/game/control');
+    assert.equal(controls.length,1);assert.deepEqual(JSON.parse(controls[0].options.body),{action:'resume'});
+    assert.ok(controls.every(call=>JSON.parse(call.options.body).action!=='reset'));
+    assert.equal(draft.dirty,false);
+  `],{encoding:'utf8',stdio:'pipe'});
+});
+
 test('configuration controls show effective defaults without changing saved values and have exact labels',()=>{
   execFileSync(bun,['-e',`
     import assert from 'node:assert/strict';
@@ -100,5 +167,94 @@ test('brain request count accepts zero while token bounds and unrelated settings
     assert.equal(draft.payload().config.chatgpt.request_limit,0);
     assert.equal(draft.payload().config.chatgpt.max_tokens,4096);
     assert.deepEqual(draft.payload().config.custom,{keep:true});
+  `],{encoding:'utf8',stdio:'pipe'});
+});
+
+test('music tool permission displays and saves the Rust canonical field despite conflicting legacy values',()=>{
+  execFileSync(bun,['-e',`
+    import assert from 'node:assert/strict';
+    import {toolsPage} from './ui/admin/src/views/tools.ts';
+    import {ConfigDraft} from './ui/admin/src/state.ts';
+    function nodes(node) {return [node,...node.children.flatMap(nodes)];}
+    globalThis.document={createElement:tag=>({tag,dataset:{},classList:{add(){}},children:[],attributes:{},events:{},
+      append(...children){this.children.push(...children);},
+      setAttribute(name,value){this.attributes[name]=value;},
+      addEventListener(name,listener){this.events[name]=listener;}})};
+    for (const [canonical,legacy] of [[false,true],[true,false],[undefined,true]]) {
+      const draft=new ConfigDraft();
+      const original={music_agent:{enable:legacy},game_agent:{broadcast_tools:canonical===undefined?{}:{enable:canonical}},
+        custom_vendor:{keep:true},openai:{api_key:['__DAFEIYU_KEEP_SECRET__']}};
+      draft.load({revision:'r',config:original});
+      const ctx={draft,refreshers:[],changed(){},task:async()=>undefined};
+      function permission() {
+        const fields=nodes(toolsPage(ctx)).filter(node=>node.attributes['aria-label']==='允许主播调用音乐工具');
+        assert.equal(fields.length,1);return fields[0];
+      }
+      const field=permission();assert.equal(field.checked,canonical===true);assert.equal(draft.dirty,false);
+      field.checked=true;field.events.input();
+      assert.deepEqual(draft.payload().config,{...original,game_agent:{broadcast_tools:{enable:true}}});
+      draft.saved({revision:'saved',config:draft.payload().config});
+      const saved=permission();assert.equal(saved.checked,true);
+      saved.checked=false;saved.events.input();
+      assert.equal(draft.payload().config.game_agent.broadcast_tools.enable,false);
+      assert.equal(draft.payload().config.music_agent.enable,legacy);
+    }
+  `],{encoding:'utf8',stdio:'pipe'});
+});
+
+test('daily recommendations are explicit opt-in without rewriting unrelated account settings',()=>{
+  execFileSync(bun,['-e',`
+    import assert from 'node:assert/strict';
+    import {toolsPage} from './ui/admin/src/views/tools.ts';
+    import {ConfigDraft} from './ui/admin/src/state.ts';
+    function nodes(node) {return [node,...node.children.flatMap(nodes)];}
+    globalThis.document={createElement:tag=>({tag,dataset:{},classList:{add(){}},children:[],attributes:{},events:{},
+      append(...children){this.children.push(...children);},
+      setAttribute(name,value){this.attributes[name]=value;},
+      addEventListener(name,listener){this.events[name]=listener;}})};
+    const draft=new ConfigDraft();
+    const original={choose_song:{enable:true,volume:.4},custom_vendor:{keep:true}};
+    draft.load({revision:'r',config:original});
+    const page=toolsPage({draft,refreshers:[],changed(){},task:async()=>undefined});
+    const all=nodes(page);
+    const daily=all.find(node=>node.attributes['aria-label']==='无人点歌时自动播放');
+    assert.equal(daily.checked,false);assert.equal(draft.dirty,false);
+    assert.deepEqual(draft.payload().config,original);
+    assert.ok(all.some(node=>node.textContent?.includes('点歌 网易云链接')));
+    daily.checked=true;daily.events.input();
+    assert.deepEqual(draft.payload().config,{...original,choose_song:{...original.choose_song,daily_recommendations:{enabled:true}}});
+    const source=all.find(node=>node.attributes['aria-label']==='自动音乐曲单');
+    source.value='popular';source.events.input();
+    assert.deepEqual(draft.payload().config,{...original,choose_song:{...original.choose_song,daily_recommendations:{enabled:true,source:'popular'}}});
+  `],{encoding:'utf8',stdio:'pipe'});
+});
+
+test('speech streaming switches retain separate actor voices and saved provider settings',()=>{
+  execFileSync(bun,['-e',`
+    import assert from 'node:assert/strict';
+    import {speechSettings} from './ui/admin/src/views/settings.ts';
+    import {ConfigDraft} from './ui/admin/src/state.ts';
+    function nodes(node) {return [node,...node.children.flatMap(nodes)];}
+    globalThis.document={createElement:tag=>({tag,dataset:{},classList:{add(){}},children:[],attributes:{},events:{},
+      append(...children){this.children.push(...children);},
+      setAttribute(name,value){this.attributes[name]=value;},
+      addEventListener(name,listener){this.events[name]=listener;}})};
+    const draft=new ConfigDraft();
+    const original={audio_synthesis_type:'fish_audio',fish_audio:{api_key:'__DAFEIYU_KEEP_SECRET__',reference_id:'main-voice'},
+      'edge-tts':{voice:'default-voice',rate:'+0%',volume:'+0%'},
+      small_character:{speech:{provider:'edge-tts',voice:'pet-voice'}},custom_vendor:{keep:true}};
+    draft.load({revision:'r',config:original});
+    const all=nodes(speechSettings({draft,changed(){}}));
+    const control=label=>all.find(node=>node.attributes['aria-label']===label);
+    assert.equal(control('Fish 边收边播').checked,false);
+    assert.equal(control('Edge 边收边播').checked,false);
+    assert.equal(draft.dirty,false);
+    for(const label of ['Fish 边收边播','Edge 边收边播']) {
+      const input=control(label);input.checked=true;input.events.input();
+    }
+    const latency=control('Fish 延迟模式');latency.value='balanced';latency.events.input();
+    assert.deepEqual(draft.payload().config,{...original,
+      fish_audio:{...original.fish_audio,streaming:true,latency:'balanced'},
+      'edge-tts':{...original['edge-tts'],streaming:true}});
   `],{encoding:'utf8',stdio:'pipe'});
 });

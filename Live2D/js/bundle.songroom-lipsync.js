@@ -4167,6 +4167,13 @@
                 this._textures = null
             }, t.prototype.createTextureFromPngFile = function (t, e, i) {
                 for (var r = this, n = function (r) {
+                    if (r.ptr().fileName == t && r.ptr().usePremultply == e && window.StageTexturePolicy?.enabled) {
+                        // setupTextures enters WaitLoadTexture after this loop.
+                        // Preserve asynchronous completion without decoding again.
+                        var cached = r.ptr();
+                        queueMicrotask(function () { i(cached); });
+                        return {value: void 0};
+                    }
                     if (r.ptr().fileName == t && r.ptr().usePremultply == e) return r.ptr().img = new Image, r.ptr().img.onload = function () {
                         return i(r.ptr())
                     }, r.ptr().img.src = t, {
@@ -4178,10 +4185,14 @@
                 }
                 var l = new Image;
                 l.crossOrigin = "", l.onload = function () {
+                    var policy = window.StageTexturePolicy?.enabled ? window.StageTexturePolicy : null;
+                    var pixels = policy ? policy.prepare(l, o.gl.getParameter(o.gl.MAX_TEXTURE_SIZE)) : l;
                     var n = o.gl.createTexture();
-                    o.gl.bindTexture(o.gl.TEXTURE_2D, n), o.gl.texParameteri(o.gl.TEXTURE_2D, o.gl.TEXTURE_MIN_FILTER, o.gl.LINEAR_MIPMAP_LINEAR), o.gl.texParameteri(o.gl.TEXTURE_2D, o.gl.TEXTURE_MAG_FILTER, o.gl.LINEAR), e && o.gl.pixelStorei(o.gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, 1), o.gl.texImage2D(o.gl.TEXTURE_2D, 0, o.gl.RGBA, o.gl.RGBA, o.gl.UNSIGNED_BYTE, l), o.gl.generateMipmap(o.gl.TEXTURE_2D), o.gl.bindTexture(o.gl.TEXTURE_2D, null);
+                    o.gl.bindTexture(o.gl.TEXTURE_2D, n), o.gl.texParameteri(o.gl.TEXTURE_2D, o.gl.TEXTURE_MIN_FILTER, o.gl.LINEAR_MIPMAP_LINEAR), o.gl.texParameteri(o.gl.TEXTURE_2D, o.gl.TEXTURE_MAG_FILTER, o.gl.LINEAR), e && o.gl.pixelStorei(o.gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, 1), o.gl.texImage2D(o.gl.TEXTURE_2D, 0, o.gl.RGBA, o.gl.RGBA, o.gl.UNSIGNED_BYTE, pixels), o.gl.generateMipmap(o.gl.TEXTURE_2D), o.gl.bindTexture(o.gl.TEXTURE_2D, null);
                     var s = new a;
-                    null != s && (s.fileName = t, s.width = l.width, s.height = l.height, s.id = n, s.img = l, s.usePremultply = e, r._textures.pushBack(s)), i(s)
+                    null != s && (s.fileName = t, s.width = pixels.width, s.height = pixels.height, s.id = n, s.img = policy ? null : l, s.usePremultply = e, r._textures.pushBack(s));
+                    if (policy) policy.release(l, pixels);
+                    i(s)
                 }, l.src = t
             }, t.prototype.releaseTextures = function () {
                 for (var t = 0; t < this._textures.getSize(); t++) this._textures.set(t, null);
