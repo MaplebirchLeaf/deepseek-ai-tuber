@@ -1,5 +1,5 @@
 //! Derived long-term memory never replaces the original conversation archive.
-//! Local extraction handles explicit user preferences without API calls. Other
+//! Local extraction handles explicit preferences and quoted experiences without API calls. Other
 //! model-produced proposals remain candidates; they cannot authorize themselves.
 use crate::history_search::HistorySearch;
 use crate::knowledge::{
@@ -134,7 +134,13 @@ impl MemoryEngine {
         if !permits(&turn.question) || !permits(&turn.answer) {
             return Err(ExtractionError::ContentRejected);
         }
-        let Some((key, content)) = local_preference(&turn.question) else {
+        if declines_extraction(&turn.question) {
+            return Ok(MemoryUpdate::NoCandidate);
+        }
+        let proposal = local_preference(&turn.question)
+            .map(|(key, content)| (MemoryKind::Preference, key, content))
+            .or_else(|| quoted_experience(turn));
+        let Some((kind, key, content)) = proposal else {
             return Ok(MemoryUpdate::NoCandidate);
         };
         if !permits(&content) {
@@ -144,7 +150,7 @@ impl MemoryEngine {
             .store
             .save_candidate(Proposal {
                 scope: turn.scope.clone(),
-                kind: MemoryKind::Preference,
+                kind,
                 key: key.clone(),
                 content,
                 source_turn_ids: vec![turn.id],
@@ -193,6 +199,9 @@ impl MemoryEngine {
         if !permits(&turn.question) || !permits(&turn.answer) {
             return Err(ExtractionError::ContentRejected);
         }
+        if declines_extraction(&turn.question) {
+            return Ok(Vec::new());
+        }
         for draft in &drafts {
             if draft.key.trim().is_empty()
                 || draft.key.chars().count() > 128
@@ -238,10 +247,12 @@ impl MemoryEngine {
         if scope.channel() != "live" {
             return Err(ExtractionError::InvalidDraft);
         }
-        let nodes = self
+        let mut nodes = self
             .store
-            .recall_confirmed(scope, 20)
+            .recall_context(scope)
             .map_err(|_| ExtractionError::Storage)?;
+        // Protect the recent-event allowance in the character budget too.
+        nodes.sort_by_key(|node| node.kind != MemoryKind::Event);
         let mut remaining = 2000;
         Ok(nodes
             .into_iter()
@@ -313,6 +324,19 @@ impl MemoryEngine {
     }
 }
 
+fn declines_extraction(text: &str) -> bool {
+    ["不要", "别", "不用", "不必", "不许"]
+        .iter()
+        .any(|negation| {
+            text.match_indices(negation).any(|(at, word)| {
+                let following: String = text[at + word.len()..].chars().take(16).collect();
+                ["记住", "记录", "记下", "保存", "存储", "留档"]
+                    .iter()
+                    .any(|verb| following.contains(verb))
+            })
+        })
+}
+
 fn local_preference(question: &str) -> Option<(String, String)> {
     let text = question.trim();
     if text.contains(['?', '？', '"', '“', '”', '\n']) {
@@ -355,4 +379,75 @@ fn local_preference(question: &str) -> Option<(String, String)> {
         ));
     }
     None
+}
+
+/// Preserve a bounded literal self-report, not an inferred mood or a diagnosis.
+/// Source time and turn ID prevent treating a past moment as today's state.
+fn quoted_experience(turn: &ConversationTurn) -> Option<(MemoryKind, String, String)> {
+    let text = turn.question.trim();
+    if text.chars().count() > 500
+        || text.contains(['?', '？', '"', '“', '”', '\n', '\r', '\t'])
+        || [
+            "如果", "假如", "假设", "要是", "比如", "扮演", "故事", "小说", "台词", "梦见", "梦到",
+        ]
+        .iter()
+        .any(|word| text.contains(word))
+        || ![
+            "我今天",
+            "我昨天",
+            "我最近",
+            "我这几天",
+            "我刚",
+            "我这周",
+            "我上周",
+            "今天我",
+            "昨天我",
+            "最近我",
+            "我有点",
+            "我感觉",
+            "我好",
+            "我很",
+            "我挺",
+            "我特别",
+            "我被",
+            "我加班",
+            "我下班",
+            "我考试",
+            "我面试",
+        ]
+        .iter()
+        .any(|prefix| text.starts_with(prefix))
+        || ![
+            "累",
+            "难过",
+            "委屈",
+            "开心",
+            "高兴",
+            "紧张",
+            "焦虑",
+            "失落",
+            "难受",
+            "压力",
+            "被批评",
+            "被骂",
+            "加班",
+            "失眠",
+            "找到工作",
+            "考试",
+            "面试",
+            "生日",
+        ]
+        .iter()
+        .any(|word| text.contains(word))
+    {
+        return None;
+    }
+    Some((
+        MemoryKind::Event,
+        format!("experience:{}", turn.id),
+        format!(
+            "观众过去的自述，不是当前状态；只按原话接续，不推断心理、身份或关系：{}",
+            serde_json::json!({"source_turn_id":turn.id,"recorded_at":turn.created_at,"quote":text})
+        ),
+    ))
 }

@@ -151,6 +151,238 @@ fn uncertain_text_and_assistant_output_do_not_turn_into_preferences() {
     }
     assert!(engine.recall_for_context(&s, permit).unwrap().is_empty());
 }
+
+#[test]
+fn quoted_personal_experiences_survive_restart_and_do_not_claim_current_emotion() {
+    let f = Fixture::new();
+    let s = scope("pet", "live");
+    let question = "我今天加班被批评了，特别委屈。";
+    let turn = MemoryStore::open(&f.0)
+        .unwrap()
+        .save_turn(&s, question, "我听着呢。")
+        .unwrap();
+    assert_eq!(
+        f.engine().process_turn(&turn, permit).unwrap(),
+        MemoryUpdate::Updated { nodes: 1 }
+    );
+    let mut engine = f.engine();
+    assert_eq!(
+        engine.process_turn(&turn, permit).unwrap(),
+        MemoryUpdate::Updated { nodes: 0 }
+    );
+    let recalled = engine.recall_for_context(&s, permit).unwrap();
+    assert_eq!(recalled.len(), 1);
+    assert!(recalled[0].contains(question));
+    assert!(recalled[0].contains("不是当前状态"));
+    assert!(recalled[0].contains(&turn.id.to_string()));
+    assert!(
+        engine
+            .recall_for_context(&scope("main", "live"), permit)
+            .unwrap()
+            .is_empty()
+    );
+    let another = MemoryScope::new("pet", "live", "viewer2").unwrap();
+    assert!(
+        engine
+            .recall_for_context(&another, permit)
+            .unwrap()
+            .is_empty()
+    );
+    let mut store = LongTermStore::open_existing(&f.0).unwrap();
+    let node = store
+        .current_by_key(&s, &format!("experience:{}", turn.id))
+        .unwrap()
+        .unwrap();
+    assert_eq!(node.kind, MemoryKind::Event);
+    assert_eq!(node.source_turn_ids, vec![turn.id]);
+    store.forget(node.id, &s).unwrap();
+    assert_eq!(
+        engine.process_turn(&turn, permit).unwrap(),
+        MemoryUpdate::NoCandidate
+    );
+    assert!(engine.recall_for_context(&s, permit).unwrap().is_empty());
+    assert_eq!(MemoryStore::open(&f.0).unwrap().count(&s).unwrap(), 1);
+}
+
+#[test]
+fn experiences_do_not_infer_from_questions_fiction_or_assistant_text() {
+    let f = Fixture::new();
+    let s = scope("pet", "live");
+    let mut engine = f.engine();
+    let mut memory = MemoryStore::open(&f.0).unwrap();
+    for question in [
+        "你今天累吗？",
+        "我今天累不累？",
+        "如果我今天被批评了",
+        "我今天演个加班的故事",
+        "他说他今天很累",
+        "聊聊近况",
+        "我今天很好\n他说他很累",
+    ] {
+        let turn = memory.save_turn(&s, question, "我今天很委屈").unwrap();
+        assert_eq!(
+            engine.process_turn(&turn, permit).unwrap(),
+            MemoryUpdate::NoCandidate,
+            "{question}"
+        );
+    }
+    assert!(engine.recall_for_context(&s, permit).unwrap().is_empty());
+    let turn = memory
+        .save_turn(&s, "我今天因为private-sentinel难受", "我听着")
+        .unwrap();
+    assert!(engine.process_turn(&turn, permit).is_err());
+}
+
+#[test]
+fn recent_experience_recall_is_bounded_and_does_not_bury_stable_preferences() {
+    let f = Fixture::new();
+    let s = scope("pet", "live");
+    let mut engine = f.engine();
+    let mut memory = MemoryStore::open(&f.0).unwrap();
+    let preference = memory.save_turn(&s, "我喜欢白米饭", "记住了").unwrap();
+    engine.process_turn(&preference, permit).unwrap();
+    for index in 0..25 {
+        let turn = memory
+            .save_turn(&s, &format!("我今天面试了第{index}家公司。"), "我听着")
+            .unwrap();
+        engine.process_turn(&turn, permit).unwrap();
+    }
+    let recalled = engine.recall_for_context(&s, permit).unwrap();
+    assert_eq!(recalled.len(), 3);
+    assert!(
+        recalled
+            .iter()
+            .any(|text| text == "观众明确自述：喜欢白米饭")
+    );
+    assert!(recalled.iter().any(|text| text.contains("第24家")));
+    assert!(recalled.iter().any(|text| text.contains("第23家")));
+    assert!(!recalled.iter().any(|text| text.contains("第22家")));
+    assert_eq!(memory.count(&s).unwrap(), 26);
+}
+
+#[test]
+fn present_self_reports_are_quotes_and_opt_out_also_blocks_model_drafts() {
+    let f = Fixture::new();
+    let s = scope("pet", "live");
+    let mut engine = f.engine();
+    let mut memory = MemoryStore::open(&f.0).unwrap();
+    let turn = memory
+        .save_turn(&s, "我有点委屈，刚才被领导批评了。", "我在听。")
+        .unwrap();
+    assert_eq!(
+        engine.process_turn(&turn, permit).unwrap(),
+        MemoryUpdate::Updated { nodes: 1 }
+    );
+    let private = memory
+        .save_turn(&s, "我今天很难受，不要把这段记下来。", "明白。")
+        .unwrap();
+    let ids = engine
+        .record_model_proposals(
+            &private,
+            vec![ModelMemoryDraft {
+                kind: MemoryKind::Event,
+                key: "ignored".into(),
+                content: "不应被保存".into(),
+                confidence: 1.0,
+            }],
+            permit,
+        )
+        .unwrap();
+    assert!(ids.is_empty());
+    assert_eq!(engine.recall_for_context(&s, permit).unwrap().len(), 1);
+}
+
+#[test]
+fn experience_slots_only_replace_stable_context_when_events_exist() {
+    let f = Fixture::new();
+    let s = scope("pet", "live");
+    let mut engine = f.engine();
+    let mut memory = MemoryStore::open(&f.0).unwrap();
+    for index in 0..20 {
+        let turn = memory
+            .save_turn(&s, &format!("我喜欢第{index}种米饭"), "收到")
+            .unwrap();
+        engine.process_turn(&turn, permit).unwrap();
+    }
+    assert_eq!(engine.recall_for_context(&s, permit).unwrap().len(), 20);
+    for index in 0..2 {
+        let turn = memory
+            .save_turn(&s, &format!("我今天第{index}次面试"), "我听着")
+            .unwrap();
+        engine.process_turn(&turn, permit).unwrap();
+    }
+    let recalled = engine.recall_for_context(&s, permit).unwrap();
+    assert_eq!(recalled.len(), 20);
+    assert_eq!(
+        recalled
+            .iter()
+            .filter(|text| text.contains("不是当前状态"))
+            .count(),
+        2
+    );
+}
+
+#[test]
+fn explicit_requests_not_to_remember_prevent_derived_notes() {
+    let f = Fixture::new();
+    let s = scope("pet", "live");
+    let mut engine = f.engine();
+    let mut memory = MemoryStore::open(&f.0).unwrap();
+    for text in [
+        "我今天加班很累，请不要记住这件事。",
+        "我今天特别开心，别把这个保存下来。",
+        "我喜欢白米饭，不用记住。",
+        "我昨天被批评了，不必记录这段话。",
+    ] {
+        let turn = memory.save_turn(&s, text, "我听着。").unwrap();
+        assert_eq!(
+            engine.process_turn(&turn, permit).unwrap(),
+            MemoryUpdate::NoCandidate
+        );
+    }
+    assert!(engine.recall_for_context(&s, permit).unwrap().is_empty());
+    assert_eq!(memory.count(&s).unwrap(), 4); // Archive retention remains the operator-owned setting.
+}
+
+#[test]
+fn recent_experiences_get_character_budget_alongside_long_preferences() {
+    let f = Fixture::new();
+    let s = scope("pet", "live");
+    let mut engine = f.engine();
+    let mut memory = MemoryStore::open(&f.0).unwrap();
+    for index in 0..18 {
+        let turn = memory
+            .save_turn(&s, &format!("我喜欢{}{index}", "米".repeat(70)), "嗯")
+            .unwrap();
+        engine.process_turn(&turn, permit).unwrap();
+    }
+    for index in 0..2 {
+        let turn = memory
+            .save_turn(
+                &s,
+                &format!("我今天第{index}次加班，{}", "很累".repeat(230)),
+                "我听着",
+            )
+            .unwrap();
+        engine.process_turn(&turn, permit).unwrap();
+    }
+    let recalled = engine.recall_for_context(&s, permit).unwrap();
+    assert_eq!(
+        recalled
+            .iter()
+            .filter(|text| text.contains("不是当前状态"))
+            .count(),
+        2
+    );
+    assert!(recalled.iter().any(|text| text.starts_with("观众明确自述")));
+    assert!(
+        recalled
+            .iter()
+            .map(|text| text.chars().count())
+            .sum::<usize>()
+            <= 2000
+    );
+}
 #[test]
 fn private_or_forged_source_does_not_become_a_confirmed_fact() {
     let f = Fixture::new();

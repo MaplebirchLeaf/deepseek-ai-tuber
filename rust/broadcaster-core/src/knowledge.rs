@@ -616,6 +616,39 @@ impl LongTermStore {
         Ok(nodes)
     }
 
+    /// Reserve a small recent-event window without burying stable preferences.
+    /// Both branches share the same visibility/identity read snapshot and bounds.
+    pub fn recall_context(&self, scope: &MemoryScope) -> Result<Vec<MemoryNode>, KnowledgeError> {
+        let transaction = self.connection.unchecked_transaction()?;
+        let eligible = eligible_clause(&transaction)?;
+        let sql = format!(
+            "WITH recent_events AS (SELECT n.id FROM memory_nodes n
+             WHERE n.character_id=?1 COLLATE BINARY AND n.channel=?2 COLLATE BINARY
+             AND n.session_id=?3 COLLATE BINARY AND {eligible} AND n.kind='event'
+             ORDER BY n.updated_at DESC,n.id DESC LIMIT 2)
+             SELECT id FROM (SELECT n.id FROM memory_nodes n
+             WHERE n.character_id=?1 COLLATE BINARY AND n.channel=?2 COLLATE BINARY
+             AND n.session_id=?3 COLLATE BINARY AND {eligible} AND n.kind!='event'
+             ORDER BY n.updated_at DESC,n.id DESC LIMIT (20-(SELECT count(*) FROM recent_events)))
+             UNION ALL SELECT id FROM recent_events"
+        );
+        let ids = {
+            let mut statement = transaction.prepare(&sql)?;
+            statement
+                .query_map(
+                    params![scope.character_id(), scope.channel(), scope.session_id()],
+                    |row| row.get::<_, i64>(0),
+                )?
+                .collect::<Result<Vec<_>, _>>()?
+        };
+        let nodes = ids
+            .into_iter()
+            .map(|id| load_node(&transaction, id, scope, true))
+            .collect::<Result<Vec<_>, _>>()?;
+        transaction.commit()?;
+        Ok(nodes)
+    }
+
     /// Supersedes is reserved for the atomic status transition above.
     pub fn add_relation(
         &mut self,
