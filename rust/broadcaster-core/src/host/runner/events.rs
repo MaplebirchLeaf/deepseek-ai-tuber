@@ -297,6 +297,29 @@ fn audience_actor(cast: [bool; 2], blocked: [bool; 2]) -> Option<Character> {
     }
 }
 
+fn audience_reply_actor(
+    event: &AcceptedInteraction,
+    cast: [bool; 2],
+    blocked: [bool; 2],
+) -> Option<Character> {
+    if event.kind == InteractionKind::Comment && cast[0] && !blocked[0] {
+        let text = event.text.trim_start();
+        let text = text.strip_prefix('@').unwrap_or(text);
+        let addressed = ["大鲸鱼", "大肥鱼"].iter().any(|name| {
+            text.strip_prefix(name).is_some_and(|rest| {
+                rest.is_empty()
+                    || rest.starts_with(|c: char| {
+                        c.is_whitespace() || ",，.。!！?？:：;；、".contains(c)
+                    })
+            })
+        });
+        if addressed {
+            return Some(Character::Main);
+        }
+    }
+    audience_actor(cast, blocked)
+}
+
 fn song_query(event: &AcceptedInteraction) -> Option<&str> {
     if event.kind != InteractionKind::Comment {
         return None;
@@ -365,14 +388,17 @@ fn dispatch_audience(app: &App, queue: &mut AudienceQueue, songs: &SongLane) {
         }
         return;
     }
-    let Some(actor) = audience_actor(cast, app.provider_failures.lock().unwrap().map(|n| n >= 3))
-    else {
-        return; // Keep the event's original deadline while both roles need operator recovery.
-    };
     queue.promote_welcome(state.playback_epoch, app.started.elapsed());
     let Some(event) = queue.ready_reply(state.playback_epoch, app.started.elapsed(), songs_enabled)
     else {
         return;
+    };
+    let Some(actor) = audience_reply_actor(
+        event,
+        cast,
+        app.provider_failures.lock().unwrap().map(|n| n >= 3),
+    ) else {
+        return; // Keep the event's original deadline while both roles need operator recovery.
     };
     let (kind, question) = match event.kind {
         InteractionKind::Comment => (EventKind::Comment, event.text.clone()),
@@ -700,6 +726,80 @@ mod tests {
 #[cfg(test)]
 mod audience_role_tests {
     use super::*;
+    fn interaction(kind: InteractionKind, text: &str) -> AcceptedInteraction {
+        AcceptedInteraction {
+            kind,
+            text: text.into(),
+            username: "观众甲".into(),
+            session: "companion:test".into(),
+            quantity: 1,
+        }
+    }
+    #[test]
+    fn explicitly_addressed_comments_route_to_main_without_matching_incidental_names() {
+        for text in [
+            "大鲸鱼，刚才看见了吗？",
+            "大肥鱼 这里有东西",
+            "@大鲸鱼：看看这里",
+            " @大肥鱼!你好",
+            "大鲸鱼",
+            "@大鲸鱼",
+        ] {
+            assert!(
+                audience_reply_actor(
+                    &interaction(InteractionKind::Comment, text),
+                    [true, true],
+                    [false, false],
+                ) == Some(Character::Main),
+                "missed explicit address: {text}"
+            );
+        }
+        for text in [
+            "你好",
+            "小鲸鱼，来聊聊",
+            "我想问大鲸鱼一个问题",
+            "大鲸鱼粉丝来啦",
+            "@大鲸鱼后援会 你好",
+            "大肥鱼缸真好看",
+            "@@大鲸鱼 你好",
+            "\"大鲸鱼\"这个名字很好听",
+        ] {
+            assert!(
+                audience_reply_actor(
+                    &interaction(InteractionKind::Comment, text),
+                    [true, true],
+                    [false, false],
+                ) == Some(Character::Pet),
+                "incidental text selected main: {text}"
+            );
+        }
+        for kind in [InteractionKind::Gift, InteractionKind::Entrance] {
+            assert!(
+                audience_reply_actor(
+                    &interaction(kind, "@大鲸鱼 你好"),
+                    [true, true],
+                    [false, false],
+                ) == Some(Character::Pet)
+            );
+        }
+    }
+    #[test]
+    fn addressed_comments_still_require_a_visible_healthy_character() {
+        let event = interaction(InteractionKind::Comment, "大鲸鱼，你怎么看？");
+        for (cast, blocked, expected) in [
+            ([true, true], [false, false], Some(Character::Main)),
+            ([false, true], [false, false], Some(Character::Pet)),
+            ([true, false], [false, false], Some(Character::Main)),
+            ([true, true], [true, false], Some(Character::Pet)),
+            ([true, true], [false, true], Some(Character::Main)),
+            ([true, false], [true, false], None),
+            ([false, true], [false, true], None),
+            ([true, true], [true, true], None),
+            ([false, false], [false, false], None),
+        ] {
+            assert!(audience_reply_actor(&event, cast, blocked) == expected);
+        }
+    }
     #[test]
     fn public_interactions_prefer_pet_and_fall_back_only_to_visible_main() {
         assert!(audience_actor([true, true], [false, false]) == Some(Character::Pet));

@@ -1939,6 +1939,181 @@ fn public_room_context_is_quoted_speaker_labeled_and_survives_tool_rounds() {
 }
 
 #[test]
+fn public_context_omits_only_the_current_speakers_exact_existing_history_pair() {
+    for (actor, other, name) in [
+        (Character::Main, Character::Pet, "main"),
+        (Character::Pet, Character::Main, "pet"),
+    ] {
+        for persist in [true, false] {
+            let f = Fixture::new();
+            let mut core = f.core(0);
+            core.configure_character_memory(
+                actor,
+                CharacterSettings {
+                    persist,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            let previous = start(&mut core, actor, "viewer1", "观众甲的问候");
+            assert!(matches!(
+                core.accept_reply(previous.id, final_reply("看到你了。")),
+                Ok(NextStep::Completed(_))
+            ));
+            let initial = start(&mut core, actor, "viewer1", "现在说什么？");
+            let distinct = [
+                (other, "观众甲的问候".into(), "看到你了。".into()),
+                (actor, "观众乙的问候".into(), "看到你了。".into()),
+                (actor, "观众甲的问候".into(), "今天想聊什么？".into()),
+                (
+                    actor,
+                    r#"{"viewer_display_name":"观众乙","text":"观众甲的问候"}"#.into(),
+                    "看到你了。".into(),
+                ),
+                (
+                    actor,
+                    "现在说什么？".into(),
+                    "还没有进入历史的答复。".into(),
+                ),
+            ];
+            let mut recent = vec![(actor, "观众甲的问候".into(), "看到你了。".into())];
+            recent.extend(distinct.iter().cloned());
+            let enriched = core
+                .add_public_context(initial.id, &recent, Some("观众甲"), &[])
+                .unwrap();
+            let quoted = enriched
+                .messages
+                .iter()
+                .find_map(|message| match message {
+                    Message::User(text) if text.contains("public_room_context") => Some(text),
+                    _ => None,
+                })
+                .unwrap();
+            let data: serde_json::Value =
+                serde_json::from_str(quoted.rsplit_once('：').unwrap().1).unwrap();
+            let expected: Vec<_> = distinct
+                .iter()
+                .map(|(speaker, question, answer)| {
+                    serde_json::json!({
+                        "speaker": if *speaker == Character::Main {"main"} else {"pet"},
+                        "question": question, "answer": answer,
+                    })
+                })
+                .collect();
+            assert_eq!(data["public_room_context"], serde_json::json!(expected));
+            assert_eq!(enriched.messages.first(), initial.messages.first());
+            assert_eq!(enriched.messages.last(), initial.messages.last());
+            assert_eq!(
+                enriched
+                    .messages
+                    .windows(2)
+                    .filter(|pair| matches!(
+                        (&pair[0], &pair[1]),
+                        (Message::User(question), Message::Assistant(answer))
+                            if question == "观众甲的问候" && answer == "看到你了。"
+                    ))
+                    .count(),
+                1,
+                "deduplication must retain the actual history pair"
+            );
+            assert_eq!(
+                MemoryStore::open(&f.0)
+                    .unwrap()
+                    .count(&scope(name, "viewer1"))
+                    .unwrap(),
+                u64::from(persist)
+            );
+        }
+    }
+}
+
+#[test]
+fn room_deduplication_waits_until_the_final_history_budget_is_known() {
+    for persona_chars in [3000, 3150] {
+        let f = Fixture::new();
+        let mut core = ConversationCore::new(
+            RuntimeConfig {
+                min_input_interval: Duration::ZERO,
+                ..Default::default()
+            },
+            CoreConfig {
+                max_context_chars: 4096,
+                ..Default::default()
+            },
+            ["角".repeat(persona_chars), "搭档".into()],
+            MemoryStore::open(&f.0).unwrap(),
+            Policy,
+        )
+        .unwrap();
+        let question = "旧问".repeat(90);
+        let answer = "旧答".repeat(90);
+        let previous = start(&mut core, Character::Main, "viewer1", &question);
+        core.accept_reply(previous.id, final_reply(&answer))
+            .unwrap();
+        let initial = start(&mut core, Character::Main, "viewer1", "当前问题");
+        let enriched = core
+            .add_room_context(
+                initial.id,
+                &[
+                    (Character::Pet, "搭".repeat(300), "伴".repeat(300)),
+                    (Character::Main, question.clone(), answer.clone()),
+                ],
+            )
+            .unwrap();
+        let retained_history = enriched.messages.windows(2).any(|pair| {
+            matches!(
+                (&pair[0], &pair[1]),
+                (Message::User(q), Message::Assistant(a)) if q == &question && a == &answer
+            )
+        });
+        let quoted = enriched
+            .messages
+            .iter()
+            .find_map(|message| match message {
+                Message::User(text) if text.contains("public_room_context") => Some(text),
+                _ => None,
+            })
+            .unwrap();
+        let data: serde_json::Value =
+            serde_json::from_str(quoted.rsplit_once('：').unwrap().1).unwrap();
+        let retained_shared = data["public_room_context"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|turn| {
+                turn["speaker"] == "main"
+                    && turn["question"] == question
+                    && turn["answer"] == answer
+            });
+        assert_ne!(
+            retained_history, retained_shared,
+            "the final budget must keep exactly one copy, not erase both or retain duplicates"
+        );
+        assert_eq!(enriched.messages.first(), initial.messages.first());
+        assert_eq!(enriched.messages.last(), initial.messages.last());
+        let context_chars: usize = enriched
+            .messages
+            .iter()
+            .map(|m| match m {
+                Message::System(text) | Message::User(text) | Message::Assistant(text) => {
+                    text.chars().count()
+                }
+                _ => panic!("unexpected tool in a fresh turn"),
+            })
+            .sum();
+        assert!(context_chars <= 4096);
+        assert_eq!(
+            MemoryStore::open(&f.0)
+                .unwrap()
+                .history(&scope("main", "viewer1"), 1)
+                .unwrap()[0]
+                .answer,
+            answer
+        );
+    }
+}
+
+#[test]
 fn public_room_context_obeys_character_memory_setting_and_stale_epoch() {
     let f = Fixture::new();
     let mut core = f.core(0);

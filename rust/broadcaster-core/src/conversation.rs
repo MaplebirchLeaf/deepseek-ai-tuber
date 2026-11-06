@@ -836,6 +836,20 @@ impl<P: ContentPolicy> ConversationCore<P> {
                 let index = oldest_history_pair(&messages).ok_or(CoreError::ContextTooLarge)?;
                 messages.drain(index..index + 2);
             }
+            // Check only retained history: budget trimming may have removed the
+            // original pair. Rebuilding this shared context can only shorten it.
+            selected.retain(|turn| {
+                turn.0 != active.actor
+                    || !messages.windows(2).any(|pair| {
+                        matches!(
+                            (&pair[0], &pair[1]),
+                            (Message::User(question), Message::Assistant(answer))
+                                if question == &turn.1 && answer == &turn.2
+                        )
+                    })
+            });
+            let context_index = messages.len() - 2;
+            messages[context_index] = room_context_message(&selected, viewer, &received);
         }
         let active = self.active.as_mut().ok_or(CoreError::UnexpectedReply)?;
         active.messages = messages;
