@@ -2130,8 +2130,10 @@ class Audio:
                     or self.config.get("play_audio", "player") != "pygame"):
                 mode = "unavailable"
             titles = [self._song_display_title(item) for item in self._pending_songs()]
+            playback_id = (Audio.song_current or {}).get('_song_playback_id')
             return {"available": available, "mode": mode,
                     "playing": bool((Audio.song_current or {}).get('_song_started') or Audio.normal_playing_song),
+                    "current_playback_id": playback_id if type(playback_id) is str and re.fullmatch('[a-f0-9]{32}', playback_id) and (Audio.song_current or {}).get('_song_started') else None,
                     "preparing": bool(Audio.song_current and not Audio.song_current.get('_song_started')),
                     "stopping": bool(Audio.song_current and Audio.song_current.get("_song_cancelled")),
                     "current_title": self._song_display_title(Audio.song_current),
@@ -2315,6 +2317,7 @@ class Audio:
                     stream.set_volume(volume)
                     playback_id = stream.play(prepared_sound=prepared_sound)
                     data_json['_song_started'] = bool(playback_id)
+                    data_json['_song_playback_id'] = playback_id
             if not playback_id:
                 self._song_playback_result(data_json, False)
                 return

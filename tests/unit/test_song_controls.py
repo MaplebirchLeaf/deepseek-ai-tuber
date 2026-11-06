@@ -91,7 +91,7 @@ def test_status_covers_all_song_stages_without_exposing_paths(audio):
 
     state = audio.song_status()
     assert state == {"available": True, "mode": "overlap", "playing": True,
-                     "preparing": False, "stopping": False, "current_title": "正在播放",
+                     "preparing": False, "current_playback_id": None, "stopping": False, "current_title": "正在播放",
                      "queued_titles": ["下一首", "待播放", "待调度"], "queued_count": 3,
                      "current_source": "request", "queued_requests": 3,
                      "queue_limit": 5}
@@ -172,6 +172,25 @@ def test_loading_song_is_preparing_until_playback_has_actually_started(audio):
     audio._play_song(song('本地曲', song_origin='request'))
     assert phases[0]['preparing'] is True and phases[0]['playing'] is False
     assert phases[1]['preparing'] is False and phases[1]['playing'] is True
+
+
+def test_current_song_identity_comes_only_from_successful_stream_start(audio):
+    observations = []
+    identifier = 'a' * 32
+    Audio.mixer_song.play = lambda **_: identifier
+    Audio.mixer_song.on_load = lambda: observations.append(audio.song_status())
+    audio.song_playback_result = lambda _message, started: observations.append(audio.song_status()) if started else None
+    audio._play_song(song('同曲重播', song_origin='request'))
+    assert observations[0].get('current_playback_id') is None
+    assert observations[1].get('current_playback_id') == identifier
+    assert audio.song_status().get('current_playback_id') is None
+
+
+@pytest.mark.parametrize('identifier', [None, '', 'A'*32, 'x'*32, 'a'*31, '/private/audio.wav', True])
+def test_status_never_exports_an_invalid_song_playback_identity(audio, identifier):
+    Audio.song_current = song('曲名', _song_started=True, _song_playback_id=identifier)
+    assert audio.song_status().get('current_playback_id') is None
+    assert '/private' not in str(audio.song_status())
 
 
 def test_rejected_stream_start_is_not_reported_as_playing(audio):
