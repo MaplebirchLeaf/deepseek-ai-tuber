@@ -122,6 +122,41 @@ def desktop_unlocked():
         raise ReaderRejected('desktop_locked_or_unknown')
 
 
+def _canonical_gift_identity(sender, name):
+    return hashlib.sha256(json.dumps(['typed-system-gift-v1',sender,name],
+        ensure_ascii=False,separators=(',',':')).encode()).hexdigest()
+
+
+def _system_gift_shape(row):
+    """Canonical identity of one complete native typed system gift template."""
+    if row['kind']!='gift':
+        return None
+    value=' '.join(row['text'].split())
+    match=re.fullmatch(r'(.+) x ?([1-9][0-9]{0,6})',value)
+    if not match or int(match[2])>1_000_000 or match[1].count('送出 ')!=1:
+        return None
+    sender,_,name=match[1].partition('送出 ')
+    if sender and not sender[-1].isspace():
+        return None
+    sender=sender.strip()
+    current=row.get('nickname','').strip(' :：\t\r\n')
+    if (len(sender)>80 or not (sender or current)
+            or sender and current and sender!=current):
+        return None
+    sender=sender or current
+    identity=_canonical_gift_identity(sender,name)
+    return int(match[2]),identity,sender,name
+
+
+def _system_gift_template(row, prices):
+    """Recover units only with the full system template AND exact catalogue."""
+    shape=_system_gift_shape(row)
+    price=None if shape is None else prices.get(shape[3])
+    if type(price) is not int or not 1<=price<=1_000_000_000:
+        return None
+    return shape[0],price,shape[1],shape[2],shape[3]
+
+
 def gift_values(snapshot, config, spans=None):
     """Optional public catalogue facts; keep the complete visible body intact."""
     gifts = [row for row in snapshot['rows'] if row['kind']=='gift']
@@ -167,10 +202,34 @@ def gift_values(snapshot, config, spans=None):
                 # x1 -> x2 and cosmetic suffixes do not create a new combo.
                 row['gift_identity'] = hashlib.sha256(json.dumps(identity_parts,
                     ensure_ascii=False,separators=(',',':')).encode()).hexdigest()
+            if invalid or len(values)>1 or len(names)>1:
+                continue
+        else:
+            names=set()
+            price = prices.get(row['text'])
+            if type(price) is int and 1<=price<=1_000_000_000 and row['value_diamonds'] is None:
+                row['value_diamonds'] = price
+        shape=_system_gift_shape(row)
+        if (shape is not None and row.get('quantity')==shape[0]
+                and (not names or shape[3] in names)):
+            # The same complete template keeps its identity when AX exposes
+            # or drops a count span, or the optional catalogue becomes stale.
+            row['gift_identity']=shape[1]
+            if not row['nickname'].strip(' :：\t\r\n'):
+                row['nickname']=shape[2]
+        elif row.get('quantity') is not None and len(names)==1:
+            # Typed count/name spans remain proof even when the UI appends
+            # decorative text outside them. Keep the same canonical combo.
+            sender=row.get('nickname','').strip(' :：\t\r\n')
+            if sender:
+                row['gift_identity']=_canonical_gift_identity(sender,next(iter(names)))
+        if row.get('quantity') is not None:
             continue
-        price = prices.get(row['text'])
-        if type(price) is int and 1<=price<=1_000_000_000 and row['value_diamonds'] is None:
-            row['value_diamonds'] = price
+        recovered=_system_gift_template(row,prices)
+        if recovered is not None and (not names or recovered[4] in names):
+            row['quantity'],row['value_diamonds'],row['gift_identity'],sender,_=recovered
+            if not row['nickname'].strip(' :：\t\r\n'):
+                row['nickname']=sender
 
 
 def _envelope(raw):
@@ -235,6 +294,18 @@ def timeout_progress(stderr, stdout):
     return None
 
 
+UID_DIAGNOSTIC_COUNTS={'uid_ok','uid_interface_failed','uid_node_info_failed','uid_not_anchor',
+    'uid_attributes_failed','uid_missing','uid_invalid','uid_recheck_failed'}
+
+
+def _uid_diagnostics_valid(value):
+    return (type(value) is dict
+        and all(type(value[key]) is int and 0<=value[key]<=2048
+            for key in UID_DIAGNOSTIC_COUNTS & value.keys())
+        and ('viewer_proxy_registered' not in value
+            or type(value['viewer_proxy_registered']) is int and value['viewer_proxy_registered'] in (0,1)))
+
+
 def timeout_summary_count(raw):
     """Count only complete native summaries; never parse a row or infer Live."""
     if type(raw) is not bytes or len(raw)>1024*1024:return 0
@@ -242,7 +313,7 @@ def timeout_summary_count(raw):
         'control_groups','control_buttons','control_cache_hit','truncated','discovery_nodes','public_nodes',
         'discovery_cuts','public_cuts','incomplete_rows','tail_windows','rows_emitted','row_quota_per_panel',
         'cache_hits','main_fallback_attempted','main_fallback_nodes','control_checks',
-        'control_ms','cache_ms','discovery_ms','public_ms'}
+        'control_ms','cache_ms','discovery_ms','public_ms','viewer_proxy_registered'} | UID_DIAGNOSTIC_COUNTS
     flags={'state_only','comments_empty','gifts_empty','start_button','end_button','control_verified',
         'target_verified','verified','deadline_exhausted'}
     required={'nodes','start_button','end_button','control_verified','verified','live_state_source'}
@@ -251,7 +322,7 @@ def timeout_summary_count(raw):
         if not line.endswith(b'\n') or len(line)>4096 or not line.startswith(b'{"summary":'):continue
         try:
             frame=json.loads(line);value=frame['summary']
-            if (set(frame)!={'summary'} or type(value) is not dict or not required<=set(value)
+            if (set(frame)!={'summary'} or not _uid_diagnostics_valid(value) or not required<=set(value)
                     or set(value)-counts-flags-{'live_state_source','phase','last_step','control_group_hint'}
                     or any(type(value[k]) is not int or not 0<=value[k]<=65536 for k in counts&value.keys())
                     or any(type(value[k]) is not bool for k in flags&value.keys())
@@ -388,6 +459,8 @@ def compat_files(config):
 
 def parse_frames(raw, processes, image_sha, *, cache_out=None, gift_out=None):
     frames, identity, summary = _envelope(raw)
+    if not _uid_diagnostics_valid(summary):
+        raise ReaderRejected('invalid_native_uid_diagnostic')
     panels, rows, ids, gifts, control = {}, [], {}, {}, None
     for frame in frames:
         if set(frame) in ({'panel', 'bounds_valid', 'bounds'}, {'panel', 'bounds_valid', 'bounds', 'unique_id'}) and frame['bounds_valid'] is True:

@@ -70,6 +70,7 @@ static IAccessible *control_ref;
 static LONG control_group_id;
 static unsigned control_cache_hit, main_fallback_attempted, main_fallback_nodes;
 static unsigned control_checks;
+static unsigned uid_outcomes[7],uid_recheck_failed;
 static ULONGLONG control_ms, cache_ms, discovery_ms, public_ms;
 static int comments_empty, gifts_empty;
 static const char *read_phase="initial", *read_step="initial";
@@ -186,6 +187,9 @@ struct Row {
     char viewer_uid[21];
     int viewer_uid_invalid;
     IAccessible *viewer_anchor;
+    IAccessible *row_owner;
+    IAccessible *nickname_container;
+    int nickname_container_finished;
     int folded_entry_candidate;
     struct GiftSpan spans[16];
     unsigned span_count;
@@ -193,6 +197,11 @@ struct Row {
 };
 /* Identity is optional: a missing or conflicting sender anchor never drops
  * valid public chat, but must not borrow another span's stable identity. */
+static int query_viewer_uid(IAccessible *anchor, char output[21]) {
+    int valid=visible_viewer_uid(anchor,output);
+    if (visible_uid_last_failure<7)uid_outcomes[visible_uid_last_failure]++;
+    return valid;
+}
 static void merge_viewer_uid(struct Row *row, const char uid[21], int valid) {
     if(row->viewer_uid_invalid || !valid || (row->viewer_uid[0] && strcmp(row->viewer_uid,uid))) {
         row->viewer_uid_invalid=1;
@@ -205,6 +214,27 @@ static void cut(struct Row *row) {
     truncated++;
     if (discovering) discovery_cuts++; else public_cuts++;
     if (row) row->complete=0;
+}
+/* A plain nickname span can disappear from Chromium's AX tree while its
+ * inline-flex colon span survives. Recover only text inside that same NICK
+ * parent, never split a flattened public message or infer a sender identity.
+ * The pointer is used only until that still-active parent traversal returns. */
+static void finish_nickname_container(struct Row *row, unsigned body_start, unsigned nickname_start) {
+    if (strcmp(row->kind,"comment") || nickname_start || row->nickname_length!=1
+            || (row->nickname[0]!=':' && row->nickname[0]!=0xff1a)
+            || row->nickname_container==row->row_owner
+            || row->text_length<=body_start) return;
+    unsigned first=body_start;
+    if (first && row->text[first]==' ') first++;
+    unsigned length=row->text_length-first;
+    if (!length) return;
+    if (length+2>=256) { cut(row); return; }
+    WCHAR colon=row->nickname[0];
+    memcpy(row->nickname,row->text+first,length*sizeof(WCHAR));
+    row->nickname[length]=' ';row->nickname[length+1]=colon;row->nickname[length+2]=0;
+    row->nickname_length=length+2;
+    SecureZeroMemory(row->text+body_start,(row->text_length-body_start)*sizeof(WCHAR));
+    row->text_length=body_start;row->text[body_start]=0;
 }
 static int append(WCHAR *buffer, unsigned *used, unsigned limit, BSTR label) {
     unsigned length=SysStringLen(label), separator=*used && length ? 1 : 0;
@@ -242,6 +272,27 @@ static int observed_entrance(int active_fold, unsigned nickname_spans,
     while (text[i]==' ' || text[i]=='\t' || text[i]=='\r' || text[i]=='\n' || text[i]==0xa0) i++;
     return !text[i];
 }
+/* Original 13.2.4's active fold consumer admits Like or ACTION_ENTER only.
+ * A Like row has a different fixed suffix. If AX flattened the nickname,
+ * recover only this complete system template, never an ordinary chat row. */
+static void recover_folded_entrance(struct Row *row) {
+    if (!row->folded_entry_candidate || strcmp(row->kind,"notice")
+            || row->nickname_spans || row->nickname_length) return;
+    unsigned first=0,end=row->text_length;
+    while (first<end && (row->text[first]==' ' || row->text[first]==0xa0)) first++;
+    while (end>first && (row->text[end-1]==' ' || row->text[end-1]==0xa0)) end--;
+    if (end-first<4 || row->text[end-2]!=0x6765 || row->text[end-1]!=0x4e86) return;
+    unsigned name_end=end-2;
+    if (row->text[name_end-1]!=' ' && row->text[name_end-1]!=0xa0) return;
+    while (name_end>first && (row->text[name_end-1]==' ' || row->text[name_end-1]==0xa0)) name_end--;
+    unsigned length=name_end-first;
+    if (!length || length>80) return;
+    memcpy(row->nickname,row->text+first,length*sizeof(WCHAR));
+    row->nickname[length]=0;row->nickname_length=length;
+    SecureZeroMemory(row->text,row->text_length*sizeof(WCHAR));
+    row->text[0]=0x6765;row->text[1]=0x4e86;row->text[2]=0;row->text_length=2;
+    row->kind="entrance";
+}
 static int skip_fold_branch(ClassBits bits, ClassBits inherited) {
     /* fold-area has an opacity:0 sizing copy next to chat-fold-area. No text
      * from that copy, or the departing animated item, belongs to this read. */
@@ -259,6 +310,7 @@ static void emit_row(struct Row *row) {
     if (!row->text_length) return;
     if (observed_entrance(row->folded_entry_candidate,row->nickname_spans,row->nickname,row->text))
         row->kind="entrance";
+    recover_folded_entrance(row);
     printf("{\"row\":{\"row_id\":\"ia2:%d\",\"kind\":\"%s\",\"nickname\":", row->id, row->kind);
     json_text(row->nickname);
     printf(",\"text\":"); json_text(row->text);
@@ -339,9 +391,9 @@ static void finish_viewer_uid(struct Row *row, IAccessible *row_acc) {
     int valid=target(root) && cached_public_path(row->viewer_anchor,row_acc)
         && SUCCEEDED(IAccessible_get_accState(row->viewer_anchor,self,&state)) && V_VT(&state)==VT_I4
         && !(V_I4(&state)&(STATE_SYSTEM_INVISIBLE|STATE_SYSTEM_OFFSCREEN))
-        && visible_viewer_uid(row->viewer_anchor,uid) && target(root) && !strcmp(row->viewer_uid,uid);
+        && query_viewer_uid(row->viewer_anchor,uid) && target(root) && !strcmp(row->viewer_uid,uid);
     VariantClear(&state);
-    if(!valid)merge_viewer_uid(row,uid,0);
+    if(!valid){uid_recheck_failed++;merge_viewer_uid(row,uid,0);}
     SecureZeroMemory(uid,sizeof uid);
 }
 /* Revalidate the node itself and the complete public path before any Name. */
@@ -477,6 +529,8 @@ static void scan(IAccessible *acc, unsigned depth, ClassBits inherited, struct R
     ClassBits bits=0;
     ClassBits flags=0;
     struct Row own_row={0}, *row=parent_row;
+    unsigned body_start=row ? row->text_length : 0;
+    unsigned nickname_start=row ? row->nickname_length : 0;
     struct GiftSpan *span=parent_span;
     int attributes_ok=0;
     trace_step("metadata");
@@ -532,6 +586,7 @@ static void scan(IAccessible *acc, unsigned depth, ClassBits inherited, struct R
     if (!row && unique && (bits&MESSAGE)
         && ((flags&CHAT && bits&(COMMENT|DISPLAY_TEXT)) || (flags&GIFT && bits&GIFT_ROW))) {
         own_row.id=unique;
+        own_row.row_owner=acc;
         /* Shared rich display rows do not prove a platform entrance type. A
          * nested display fragment stays in its existing outer comment row. */
         own_row.kind=flags&GIFT ? "gift" : bits&COMMENT ? "comment" : "notice";
@@ -550,6 +605,8 @@ static void scan(IAccessible *acc, unsigned depth, ClassBits inherited, struct R
     }
     if (row && (bits&NICK)) {
         row->nickname_spans++;
+        if (!row->nickname_container_finished && !row->nickname_container)
+            row->nickname_container=parent_acc;
         if(!row->viewer_uid_invalid) {
             /* Name/badge spans can share one sender anchor. Reuse only that
              * exact retained parent from this traversal; another parent is
@@ -561,7 +618,7 @@ static void scan(IAccessible *acc, unsigned depth, ClassBits inherited, struct R
                 if(valid)memcpy(uid,row->viewer_uid,sizeof uid);
             } else if(valid) {
                 trace_step("viewer_id");
-                valid=visible_viewer_uid(parent_acc,uid);
+                valid=query_viewer_uid(parent_acc,uid);
             }
             valid=valid && target(root);
             merge_viewer_uid(row,uid,valid);
@@ -626,6 +683,10 @@ children:
         } else cut(row);
         trace_step("clear_children");
         for (LONG i=0; i<count; i++) VariantClear(&children[i]);
+    }
+    if (row && !row->nickname_container_finished && row->nickname_container==acc) {
+        finish_nickname_container(row,body_start,nickname_start);
+        row->nickname_container_finished=1;row->nickname_container=NULL;
     }
     if (row==&own_row) {
         finish_viewer_uid(row,acc);
@@ -814,12 +875,16 @@ int main(int argc, char **argv) {
            "\"start_button\":%s,\"end_button\":%s,\"control_verified\":%s,\"control_groups\":%u,\"control_buttons\":%u,\"control_cache_hit\":%u,\"control_group_hint\":%d,\"live_state_source\":\"companion_main_live_control\",\"truncated\":%u,"
            "\"discovery_nodes\":%u,\"public_nodes\":%u,\"discovery_cuts\":%u,\"public_cuts\":%u,"
            "\"incomplete_rows\":%u,\"tail_windows\":%u,\"rows_emitted\":%u,\"row_quota_per_panel\":%u,\"cache_hits\":%u,"
-           "\"main_fallback_attempted\":%u,\"main_fallback_nodes\":%u,\"control_checks\":%u,\"control_ms\":%llu,\"cache_ms\":%llu,\"discovery_ms\":%llu,\"public_ms\":%llu,\"target_verified\":%s,\"verified\":%s,\"phase\":\"%s\",\"last_step\":\"%s\",\"deadline_exhausted\":%s}}\n",
+           "\"main_fallback_attempted\":%u,\"main_fallback_nodes\":%u,\"control_checks\":%u,\"control_ms\":%llu,\"cache_ms\":%llu,\"discovery_ms\":%llu,\"public_ms\":%llu,"
+           "\"viewer_proxy_registered\":%u,\"uid_ok\":%u,\"uid_interface_failed\":%u,\"uid_node_info_failed\":%u,\"uid_not_anchor\":%u,\"uid_attributes_failed\":%u,\"uid_missing\":%u,\"uid_invalid\":%u,\"uid_recheck_failed\":%u,"
+           "\"target_verified\":%s,\"verified\":%s,\"phase\":\"%s\",\"last_step\":\"%s\",\"deadline_exhausted\":%s}}\n",
            nodes,ia2_count,attributes_count,panels,private_skipped,names_read,
            comments_empty?"true":"false",gifts_empty?"true":"false",
            start_button?"true":"false",end_button?"true":"false",control_verified?"true":"false",control_verified?1u:0u,control_verified?1u:0u,control_cache_hit,control_group_hint,truncated,
            discovery_nodes,public_nodes,discovery_cuts,public_cuts,incomplete_rows,tail_windows,rows_emitted,row_quota,cache_hits,
-           main_fallback_attempted,main_fallback_nodes,control_checks,(unsigned long long)control_ms,(unsigned long long)cache_ms,(unsigned long long)discovery_ms,(unsigned long long)public_ms,target_verified?"true":"false",verified?"true":"false",read_phase,read_step,now()>=deadline?"true":"false");
+           main_fallback_attempted,main_fallback_nodes,control_checks,(unsigned long long)control_ms,(unsigned long long)cache_ms,(unsigned long long)discovery_ms,(unsigned long long)public_ms,
+           viewer_proxy_registered?1u:0u,uid_outcomes[0],uid_outcomes[1],uid_outcomes[2],uid_outcomes[3],uid_outcomes[4],uid_outcomes[5],uid_outcomes[6],uid_recheck_failed,
+           target_verified?"true":"false",verified?"true":"false",read_phase,read_step,now()>=deadline?"true":"false");
     return verified ? 0 : target_verified && !panels ? 3 : 2;
 }
 #endif

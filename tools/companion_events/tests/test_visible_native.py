@@ -273,6 +273,97 @@ def test_only_active_public_fold_entries_with_one_nickname_can_be_typed_entrance
     subprocess.run([str(binary)],check=True)
 
 
+def test_flattened_entrance_requires_the_exact_active_system_template(tmp_path):
+    source=Path(native.__file__).with_suffix('.c').read_text()
+    start=source.index('static void recover_folded_entrance(')
+    function=source[start:source.index('\nstatic ',start+1)]
+    harness=tmp_path/'entry-template.c'
+    harness.write_text('#include <string.h>\n#include <assert.h>\n'
+        'typedef unsigned short WCHAR;\n#define SecureZeroMemory(p,n) memset(p,0,n)\n'
+        'struct Row {const char *kind;WCHAR text[4096],nickname[256];'
+        'unsigned text_length,nickname_length,nickname_spans;int folded_entry_candidate;};\n'+function+'''
+int main(void) {
+    struct Row row={.kind="notice",.text=u"Viewer  来了",.text_length=10,.folded_entry_candidate=1};
+    recover_folded_entrance(&row);
+    assert(!strcmp(row.kind,"entrance") && row.text_length==2 && row.nickname_length==6);
+    assert(!memcmp(row.nickname,u"Viewer",7*sizeof(WCHAR)));
+    for(unsigned mode=0;mode<5;mode++) {
+        row=(struct Row){.kind="notice",.text=u"Viewer 来了",.text_length=9,.folded_entry_candidate=1};
+        if(mode==0)row.folded_entry_candidate=0;
+        if(mode==1)row.kind="comment";
+        if(mode==2)row.nickname_spans=2;
+        if(mode==3){memcpy(row.text,u"Viewer 点赞了",11*sizeof(WCHAR));row.text_length=10;}
+        if(mode==4){memcpy(row.text,u"Viewer来了",9*sizeof(WCHAR));row.text_length=8;}
+        const char *kind=row.kind;recover_folded_entrance(&row);assert(row.kind==kind);
+    }
+    return 0;
+}
+''')
+    subprocess.run(['cc','-std=c11','-Wall','-Wextra','-Werror',str(harness),'-o',str(tmp_path/'entry-template')],check=True)
+    subprocess.run([str(tmp_path/'entry-template')],check=True)
+
+
+@pytest.mark.parametrize('kind,text,nickname,expected',[
+    ('gift','Viewer  送出 小心心   x1','',1),
+    ('gift','送出 小心心 x 2','Viewer :',2),
+    ('comment','Viewer 送出 小心心 x1','',None),
+    ('notice','Viewer 送出 小心心 x1','',None),
+    ('gift','Viewer 送出 小心心 x01','',None),
+    ('gift','Viewer 送出 小心心 x0','',None),
+    ('gift','Viewer 送出 小心心 x1000001','',None),
+    ('gift','Viewer 送出 小心心 x1 未核实尾文','',None),
+    ('gift','Viewer 送出 小心心 x1','Other',None),
+    ('gift','Viewer 送出 未知礼物 x1','',None),
+    ('gift','Viewer 送出 小心心 x1 送出 小心心 x2','',None),
+    ('gift','Viewer 小心心 x1','',None),
+])
+def test_only_complete_typed_system_gift_templates_recover_explicit_counts(kind,text,nickname,expected):
+    row={'kind':kind,'text':text,'nickname':nickname}
+    before=dict(row)
+    recovered=native._system_gift_template(row,{'小心心':1})
+    assert (None if recovered is None else recovered[0])==expected
+    assert row==before
+    if recovered:
+        assert recovered[1]==1 and len(recovered[2])==64 and recovered[3]=='Viewer'
+
+
+def test_actual_c_complete_summary_accepts_only_fixed_uid_diagnostics(tmp_path):
+    source=Path(native.__file__).with_suffix('.c').read_text()
+    start=source.index('printf("{\\"summary\\":{\\"nodes\\":')
+    statement=source[start:source.index('\n    return verified',start)]
+    harness=tmp_path/'summary.c'
+    harness.write_text('''#include <stdio.h>
+static double now(void){return 0.;}
+int main(void){
+ unsigned nodes=52,ia2_count=52,attributes_count=52,panels=2,private_skipped=0,names_read=10;
+ unsigned comments_empty=0,gifts_empty=0,start_button=0,end_button=1,control_verified=1,control_cache_hit=1;
+ int control_group_hint=-339;
+ unsigned truncated=0,discovery_nodes=0,public_nodes=52,discovery_cuts=0,public_cuts=0;
+ unsigned incomplete_rows=0,tail_windows=0,rows_emitted=4,row_quota=16,cache_hits=2;
+ unsigned main_fallback_attempted=0,main_fallback_nodes=0,control_checks=2;
+ unsigned long long control_ms=1,cache_ms=2,discovery_ms=0,public_ms=300;
+ unsigned viewer_proxy_registered=1,uid_outcomes[7]={1,2,3,4,5,6,7},uid_recheck_failed=0;
+ unsigned target_verified=1,verified=1;
+ const char *read_phase="public",*read_step="summary";double deadline=1.;
+'''+statement+'return 0;}\n')
+    binary=tmp_path/'summary'
+    subprocess.run(['cc','-std=c11','-Wall','-Wextra','-Werror',str(harness),'-o',str(binary)],check=True)
+    summary=subprocess.run([str(binary)],check=True,capture_output=True).stdout
+    raw=b'\n'.join(encoded().splitlines()[:-1])+b'\n'+summary
+    assert native.terminal_envelope(raw)
+    assert native.timeout_summary_count(raw)==1
+    parsed=native.parse_frames(raw,{10:'100'},'a'*64)
+    assert parsed['diagnostic']['uid_missing']==6
+    for key,value in [('uid_ok',True),('uid_missing',-1),('uid_invalid',2049),
+            ('uid_interface_failed','PRIVATE_CANARY'),('viewer_proxy_registered',2)]:
+        frames=[json.loads(line) for line in raw.splitlines()]
+        frames[-1]['summary'][key]=value
+        invalid=b'\n'.join(json.dumps(x).encode() for x in frames)+b'\n'
+        assert native.timeout_summary_count(invalid)==0
+        with pytest.raises(native.ReaderRejected,match='invalid_native_uid_diagnostic'):
+            native.parse_frames(invalid,{10:'100'},'a'*64)
+
+
 def test_native_fold_traversal_excludes_measurement_and_disappearing_copies(tmp_path):
     source=Path(native.__file__).with_suffix('.c').read_text()
     start=source.index('static int skip_fold_branch(')

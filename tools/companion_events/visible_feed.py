@@ -2,6 +2,7 @@
 import hashlib
 import json
 import logging
+import math
 import threading
 import time
 from .visible_reader import VisibleReader
@@ -27,6 +28,7 @@ class VisibleFeed:
         self._thread = None
         self._boundary = None
         self._connection, self._heartbeat = 'disconnected', 0
+        self._completed_at = None
         self._room, self._sequence = None, 0
         self._queue, self._pending, self._degraded = [], None, False
         self._lost_rows = False
@@ -39,7 +41,7 @@ class VisibleFeed:
     @staticmethod
     def _gift_signature(row):
         identity = 'rtf:'+row['gift_identity'] if 'gift_identity' in row else 'body:'+row['text']
-        return row['nickname'], identity
+        return row['nickname'].strip(' :：\t\r\n'), identity
 
     def _disconnect(self):
         # Caller holds _lock. A hard identity/protocol failure, explicit offline
@@ -47,6 +49,7 @@ class VisibleFeed:
         self.reader.reset()
         self._boundary, self._room = None, None
         self._connection, self._heartbeat = 'disconnected', 0
+        self._completed_at = None
         self._queue.clear()
         self._gift_tracks.clear()
         self._pending, self._degraded = None, False
@@ -61,6 +64,8 @@ class VisibleFeed:
             try:
                 self.reader._validate(snapshot)
                 now = self.clock()
+                if not math.isfinite(now):
+                    raise ValueError('invalid_observation_clock')
                 if (self._suspended_at is not None
                         and not 0<=now-self._suspended_at<=MAX_SUSPEND_SECONDS):
                     self._disconnect()
@@ -90,7 +95,8 @@ class VisibleFeed:
                 self._room = digest('companion-visible-session-v1', self.reader.observer_session,
                                     snapshot['identity'], str(self._sequence))
                 self._sequence += 1
-            self._boundary, self._heartbeat = boundary, int(self.clock())
+            self._boundary, self._heartbeat = boundary, int(now)
+            self._completed_at = now
             self._connection = {'live':'live', 'offline':'waiting_live', 'unknown':'attached'}[snapshot['live_state']]
             self._degraded = self._lost_rows
             for row in projected['events']:
@@ -150,6 +156,8 @@ class VisibleFeed:
                             track['base'] = 0
                             track['generation'] += 1
                             track['signature'] = signature
+                        elif quantity==track['last']:
+                            continue  # Representation/price metadata is not new gift units.
                         if viewer:
                             track['viewer_key']=viewer
                         if track['base'] is None:
@@ -223,13 +231,25 @@ class VisibleFeed:
         deadline = int(deadline) if type(deadline) is bool else -1
         phase = diagnostic.get('phase')
         phase = phase if phase in ('initial','object','cache','discovery','public') else 'unknown'
+        rows=snapshot.get('rows',[])
+        rows=[row for row in rows if type(row) is dict] if type(rows) is list else []
+        kinds={kind:sum(row.get('kind')==kind for row in rows)
+            for kind in ('comment','gift','entrance','notice')}
         LOGGER.warning('companion_visible_reader snapshot state=%s elapsed_ms=%d deadline=%d phase=%s nodes=%d '
             'discovery_nodes=%d public_nodes=%d discovery_cuts=%d public_cuts=%d cache_hits=%d control_cache_hit=%d '
-            'control_checks=%d control_ms=%d cache_ms=%d discovery_ms=%d public_ms=%d',
+            'control_checks=%d control_ms=%d cache_ms=%d discovery_ms=%d public_ms=%d '
+            'comment_rows=%d gift_rows=%d entrance_rows=%d notice_rows=%d unknown_gift_rows=%d stable_viewer_rows=%d '
+            'viewer_proxy_registered=%d uid_ok=%d uid_interface_failed=%d uid_node_info_failed=%d '
+            'uid_not_anchor=%d uid_attributes_failed=%d uid_missing=%d uid_invalid=%d uid_recheck_failed=%d',
             state,max(0,min(60000,int(elapsed*1000))),deadline,phase,count('nodes'),
             count('discovery_nodes'),count('public_nodes'),count('discovery_cuts'),count('public_cuts'),
             count('cache_hits'),count('control_cache_hit'),count('control_checks'),milliseconds('control_ms'),
-            milliseconds('cache_ms'),milliseconds('discovery_ms'),milliseconds('public_ms'))
+            milliseconds('cache_ms'),milliseconds('discovery_ms'),milliseconds('public_ms'),
+            kinds['comment'],kinds['gift'],kinds['entrance'],kinds['notice'],
+            sum(row.get('kind')=='gift' and row.get('quantity') is None for row in rows),
+            sum(type(row.get('viewer_key')) is str for row in rows),
+            count('viewer_proxy_registered'),count('uid_ok'),count('uid_interface_failed'),count('uid_node_info_failed'),
+            count('uid_not_anchor'),count('uid_attributes_failed'),count('uid_missing'),count('uid_invalid'),count('uid_recheck_failed'))
 
     def _diagnostic_slot(self):
         now = time.monotonic()
@@ -301,7 +321,8 @@ class VisibleFeed:
                 self._thread = threading.Thread(target=self._watch, name='companion-public-ui', daemon=True)
                 self._thread.start()
             connection = self._connection
-            if not self._heartbeat or not 0<=self.clock()-self._heartbeat<=5:
+            if (not self._heartbeat or self._completed_at is None
+                    or not 0<=self.clock()-self._completed_at<=5):
                 connection = 'disconnected'
             if connection == 'live' and self._pending is None and self._queue:
                 items, size = [], 1024

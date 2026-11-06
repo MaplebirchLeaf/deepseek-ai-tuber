@@ -4,9 +4,10 @@
 #include <stdlib.h>
 #include <string.h>
 #include <assert.h>
+#include <stdio.h>
 typedef uint16_t WCHAR;
 typedef WCHAR *BSTR;
-typedef long LONG;
+typedef int32_t LONG;
 typedef int HRESULT;
 typedef void *HWND;
 typedef struct Node IAccessible;
@@ -37,6 +38,8 @@ static HWND root=(HWND)1;
 static unsigned phase_nodes,nodes,discovery_nodes,public_nodes,ia2_count,attributes_count;
 static unsigned private_skipped,names_read,rows_started,row_quota=32,tail_windows;
 static unsigned role_calls,name_calls,childcount_calls,emitted,viewer_calls,anchor_addrefs,accessible_releases;
+static unsigned rows_emitted,incomplete_rows;
+static unsigned uid_outcomes[7],uid_recheck_failed,visible_uid_last_failure;
 static int viewer_flip_uid,anchor_path_valid=1;
 static int viewer_proxy_registered=1;
 static int discovering,state_only,comments_empty,gifts_empty,ACC,SERVICE,IA2;
@@ -89,8 +92,15 @@ static HRESULT AccessibleChildren(IAccessible *acc,LONG start,LONG count,VARIANT
 static int visible_viewer_uid(IAccessible *anchor,char out[21]) {
     (void)anchor;viewer_calls++;memset(out,0,21);memcpy(out,viewer_flip_uid&&viewer_calls%2==0?"67890":"12345",5);return 1;
 }
+static void json_text(const WCHAR *text) {
+    putchar('"');for(unsigned i=0;text[i];i++)printf("\\u%04x",text[i]);putchar('"');
+}
+/*@OBSERVED_ENTRANCE@*/
+/*@REAL_EMIT_ROW@*/
+/*@QUERY_UID@*/
 static void emit_row(struct Row *row) {assert(row->complete);delivered=*row;emitted++;}
 /*@APPEND@*/
+/*@FINISH_NICKNAME@*/
 /*@CHILD_POLICY@*/
 static int cached_public_path(IAccessible *anchor,IAccessible *row) {(void)anchor;(void)row;return anchor_path_valid;}
 /*@FINISH_UID@*/
@@ -146,5 +156,55 @@ int main(void) {
     assert(!delivered.viewer_uid[0] && delivered.viewer_uid_invalid && anchor_addrefs==4 && accessible_releases==47);
     assert(!memcmp(delivered.nickname,u"Viewer :",9*sizeof(WCHAR)));
     assert(!memcmp(delivered.text,u"Hello",6*sizeof(WCHAR)));
+    /* Chromium may flatten the plain nickname span while retaining the
+     * inline-flex colon span. Both are still in the same sender anchor.
+     * Reading that first text as a body prefixes song commands with a name. */
+    a.count=2;a.children[0]=&n;a.children[1]=&n2;
+    r.count=2;r.children[0]=&a;r.children[1]=&body;
+    n.bits=0;
+    scan(&c,0,0,NULL,NULL,NULL);
+    assert(emitted==6 && delivered.complete);
+    assert(!memcmp(delivered.nickname,u"Viewer :",9*sizeof(WCHAR)));
+    assert(!memcmp(delivered.text,u"Hello",6*sizeof(WCHAR)));
+    /* Missing optional UID support must not corrupt the public body either. */
+    viewer_proxy_registered=0;
+    scan(&c,0,0,NULL,NULL,NULL);
+    assert(emitted==7 && delivered.complete && !delivered.viewer_uid[0]);
+    assert(!memcmp(delivered.nickname,u"Viewer :",9*sizeof(WCHAR)));
+    assert(!memcmp(delivered.text,u"Hello",6*sizeof(WCHAR)));
+    body.name=u"点歌 Let Me Go";
+    scan(&c,0,0,NULL,NULL,NULL);
+    assert(emitted==8 && delivered.complete && !delivered.viewer_uid[0]);
+    assert(!memcmp(delivered.nickname,u"Viewer :",9*sizeof(WCHAR)));
+    assert(!memcmp(delivered.text,u"点歌 Let Me Go",13*sizeof(WCHAR)));
+    emit_real_row(&delivered);
+    /* If even the sender anchor collapsed, the whole message row is not a
+     * sender container. Keep its complete text, never move a body into a name. */
+    r.count=3;r.children[0]=&n;r.children[1]=&n2;r.children[2]=&body;
+    scan(&c,0,0,NULL,NULL,NULL);
+    assert(emitted==9 && delivered.complete);
+    assert(!memcmp(delivered.nickname,u":",2*sizeof(WCHAR)));
+    assert(!memcmp(delivered.text,u"Viewer 点歌 Let Me Go",20*sizeof(WCHAR)));
+    /* Fully typed entrance/gift structures use the production serializer.
+     * Flattened text alone must not manufacture either kind or quantity. */
+    a.count=1;a.children[0]=&n;n.bits=NICK;
+    body.bits=0;body.name=u"来了";r.bits=MESSAGE|DISPLAY_TEXT;r.unique=-31;
+    r.count=2;r.children[0]=&a;r.children[1]=&body;
+    s.children[0]=&g;g.bits=FOLD_WRAPPER;g.children[0]=&gs;
+    gs.bits=FOLD_VISIBLE;gs.children[0]=&empty;
+    empty.bits=FOLD_ITEM|FOLD_APPEAR;empty.role=10;empty.count=1;empty.children[0]=&r;
+    scan(&c,0,0,NULL,NULL,NULL);emit_real_row(&delivered);
+    n.bits=0;r.unique=-32;
+    scan(&c,0,0,NULL,NULL,NULL);emit_real_row(&delivered);
+    c.bits=GIFT;s.bits=GIFT_SCROLL;s.children[0]=&r;
+    r.bits=MESSAGE|GIFT_ROW;r.unique=-33;r.count=4;r.children[1]=&body;r.children[2]=&g;r.children[3]=&empty;
+    body.name=u"送出";
+    n.bits=NICK;g.bits=GIFT_NAME;g.role=ROLE_SYSTEM_STATICTEXT;g.name=u"小心心";g.count=0;
+    empty.bits=GIFT_COUNT;empty.role=ROLE_SYSTEM_STATICTEXT;empty.name=u"x1";empty.count=0;
+    scan(&c,0,0,NULL,NULL,NULL);emit_real_row(&delivered);
+    empty.bits=0;r.unique=-34;
+    scan(&c,0,0,NULL,NULL,NULL);emit_real_row(&delivered);
+    body.name=u"观众说";r.unique=-35;
+    scan(&c,0,0,NULL,NULL,NULL);emit_real_row(&delivered);
     return 0;
 }

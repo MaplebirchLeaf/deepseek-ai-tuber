@@ -69,6 +69,9 @@ static inline int visible_dom_interface_supported(IAccessible *pane) {
 /* The caller passes only the already verified visible immediate parent of a
  * nick-name node in a typed public row; it rechecks the owned target before
  * and after this call. The helper never searches for a candidate parent. */
+/* Fixed outcome code only: 0 success, 1 interface, 2 node-info, 3 not an
+ * anchor, 4 attributes incomplete, 5 UID absent, 6 UID invalid/ambiguous. */
+static unsigned visible_uid_last_failure;
 static int visible_viewer_uid(IAccessible *anchor, char output[21]) {
     IServiceProvider *service=NULL;
     VisibleDomNode *dom=NULL;
@@ -78,20 +81,27 @@ static int visible_viewer_uid(IAccessible *anchor, char output[21]) {
     USHORT type=0,count=0;
     int valid=0,found=0;
     output[0]=0;
+    visible_uid_last_failure=1;
     if (!anchor || FAILED(IAccessible_QueryInterface(anchor,&SERVICE,(void **)&service)) || !service
         || FAILED(IServiceProvider_QueryService(service,&ACC,&VISIBLE_DOM_NODE,(void **)&dom)) || !dom) goto done;
-    if (dom->lpVtbl->get_nodeInfo(dom,&tag,&ns,&value,&children,&unique,&type)!=S_OK
-        || !tag || SysStringLen(tag)!=1 || tag[0]!='a' || ns || type!=1) goto done;
+    visible_uid_last_failure=2;
+    if (dom->lpVtbl->get_nodeInfo(dom,&tag,&ns,&value,&children,&unique,&type)!=S_OK) goto done;
+    visible_uid_last_failure=3;
+    if (!tag || SysStringLen(tag)!=1 || tag[0]!='a' || ns || type!=1) goto done;
     /* At the bound, completeness is unknown. Missing/unsupported metadata
      * removes identity only; it never manufactures one from the row's text. */
+    visible_uid_last_failure=4;
     if (dom->lpVtbl->get_attributes(dom,32,names,namespaces,values,&count)!=S_OK || count>=32) goto done;
+    visible_uid_last_failure=5;
     for (unsigned i=0; i<count; i++) {
         static const WCHAR field[]=u"data-uid";
         if (!names[i] || SysStringLen(names[i])!=8 || memcmp(names[i],field,8*sizeof(WCHAR))) continue;
+        visible_uid_last_failure=6;
         if (found++ || namespaces[i] || !values[i]
             || !visible_uid_decimal((const unsigned short *)values[i],SysStringLen(values[i]),output)) goto done;
     }
     valid=found==1;
+    if (valid)visible_uid_last_failure=0;
 done:
     visible_uid_free(tag); visible_uid_free(value);
     for (unsigned i=0; i<32; i++) { visible_uid_free(names[i]); visible_uid_free(values[i]); }

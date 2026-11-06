@@ -409,6 +409,34 @@ def test_slow_read_scheduling_does_not_extend_freshness_or_change_ack_and_comple
     assert f.poll()['events']==[]
 
 
+def test_fractional_completion_gets_exactly_five_seconds_not_a_rounded_shorter_gate():
+    now=[1000.9];f=VisibleFeed(lambda:None,clock=lambda:now[0],background=False)
+    f.accept(snapshot())
+    assert type(f.poll()['heartbeat_at']) is int
+    now[0]=1005.8
+    assert f.poll()['connection']=='live'
+    now[0]=1005.9
+    assert f.poll()['connection']=='live'
+    now[0]=1005.901
+    assert f.poll()['connection']=='disconnected'
+
+
+@pytest.mark.parametrize('invalid',[1000.8,float('nan'),float('inf'),-float('inf')])
+def test_fractional_freshness_rejects_clock_rollback_and_nonfinite_now(invalid):
+    now=[1000.9];f=VisibleFeed(lambda:None,clock=lambda:now[0],background=False)
+    f.accept(snapshot());now[0]=invalid
+    assert f.poll()['connection']=='disconnected'
+
+
+@pytest.mark.parametrize('invalid',[float('nan'),float('inf'),-float('inf')])
+def test_nonfinite_completed_observation_clears_existing_proof(invalid):
+    now=[1000.9];f=VisibleFeed(lambda:None,clock=lambda:now[0],background=False)
+    f.accept(snapshot());now[0]=invalid
+    with pytest.raises(ValueError,match='invalid_observation_clock'):f.accept(snapshot())
+    now[0]=1001.
+    assert f.poll()['connection']=='disconnected'
+
+
 def test_slow_failed_read_keeps_backoff_and_cannot_renew_live_proof(monkeypatch):
     from tools.companion_events import visible_feed as module
     now=[100.]
@@ -446,6 +474,44 @@ def test_normal_warm_snapshots_are_quiet_but_slow_live_reads_are_observable(capl
         assert not caplog.records
         f._log_snapshot(snapshot(),2.)
     assert len(caplog.records)==1 and 'state=live elapsed_ms=2000' in caplog.text
+
+
+def test_row_and_uid_diagnostics_only_emit_fixed_counts_not_identity_or_text(caplog):
+    from tools.companion_events import visible_feed as module
+    private='PRIVATE_VIEWER_AND_BODY'
+    value=snapshot(row(text=private),row('ia2:-2',kind='gift',quantity=None,text=private))
+    value['diagnostic']={'uid_interface_failed':2,'uid_missing':private,'uid_ok':0,
+        'viewer_proxy_registered':1,'raw_uid':private}
+    f=feed()
+    with caplog.at_level('WARNING',logger=module.__name__):f._log_snapshot(value,2.1)
+    assert 'comment_rows=1 gift_rows=1 entrance_rows=0 notice_rows=0' in caplog.text
+    assert 'unknown_gift_rows=1 stable_viewer_rows=0' in caplog.text
+    assert 'uid_interface_failed=2' in caplog.text and 'uid_missing=-1' in caplog.text
+    assert private not in caplog.text and 'raw_uid' not in caplog.text
+
+
+@pytest.mark.parametrize('typed_first',[True,False])
+@pytest.mark.parametrize('typed_nickname',['Viewer :',''])
+def test_typed_and_template_gift_representation_changes_keep_one_combo(monkeypatch,typed_first,typed_nickname):
+    from tools.companion_events import visible_native as native,gift_catalog
+    monkeypatch.setattr(gift_catalog,'load_prices',lambda _:{'小心心':1})
+    config={'prefix':'/private/prefix','gift_catalog':'/private/prefix/drive_c/users/fixture/AppData/Roaming/webcast_mate/WBStore/giftStore.json'}
+    def version(typed,count):
+        value=snapshot(row(kind='gift',text=f'送出 小心心 x{count}',quantity=None))
+        value['rows'][0]['nickname']=typed_nickname if typed else 'Viewer'
+        if typed and not typed_nickname:value['rows'][0]['text']='Viewer '+value['rows'][0]['text']
+        spans=[{'kind':'name','text':'小心心'}]
+        if typed:spans.append({'kind':'count','text':f'x{count}'})
+        native.gift_values(value,config,{'ia2:-1':spans})
+        return value
+    f=feed();f.accept(snapshot());f.accept(version(typed_first,1))
+    first=f.poll();assert first['events'][0]['quantity']==1
+    combo=first['events'][0]['combo_key'];f.ack(first['batch_id'])
+    f.accept(version(not typed_first,1));assert f.poll()['events']==[]
+    f.accept(version(typed_first,2));second=f.poll()
+    assert second['events'][0]['quantity']==2 and second['events'][0]['combo_key']==combo
+    f.ack(second['batch_id']);f.accept(version(not typed_first,2))
+    assert f.poll()['events']==[]
 
 
 def test_timeout_progress_logging_is_fixed_rate_limited_and_never_contains_rows(caplog,monkeypatch):

@@ -65,10 +65,13 @@ int main(void) {
     assert(visible_dom_interface_status(&anchor,&query,&provided));
     assert(query==S_OK && provided==S_OK && attribute_calls==0);
     assert(visible_viewer_uid(&anchor,output));assert(!strcmp(output,"18446744073709551615"));
+    assert(visible_uid_last_failure==0);
     assert(allocated==released);
     for(mode=1;mode<=8;mode++) {
         memset(output,'x',sizeof(output));
         assert(!visible_viewer_uid(&anchor,output));
+        const unsigned expected[]={0,1,3,5,4,6,6,6,4};
+        assert(visible_uid_last_failure==expected[mode]);
         for(unsigned i=0;i<sizeof(output);i++)assert(output[i]==0);
         assert(allocated==released);
         assert(services_acquired==services_released && doms_acquired==doms_released);

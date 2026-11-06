@@ -94,7 +94,7 @@ int main(void) {
     subprocess.run([str(binary)], check=True)
 
 
-def test_real_public_scan_skips_only_dead_structural_role_reads(tmp_path):
+def test_real_public_scan_keeps_boundaries_and_replays_typed_public_events(tmp_path):
     source = SOURCE.read_text()
     start = source.index('static int skip_structural_role(')
     skip = source[start:source.index('\nstatic ',start+1)]
@@ -109,6 +109,17 @@ def test_real_public_scan_skips_only_dead_structural_role_reads(tmp_path):
     harness = harness.replace('/*@ROWS@*/',source[source.index('struct GiftSpan {'):source.index('/* Identity is optional:')])
     harness = harness.replace('/*@SKIP_ROLE@*/',skip).replace('/*@MERGE_UID@*/',merge)
     harness = harness.replace('/*@APPEND@*/',append).replace('/*@SCAN@*/',scan)
+    start = source.index('static void finish_nickname_container(')
+    nickname = source[start:source.index('\nstatic ',start+1)]
+    harness = harness.replace('/*@FINISH_NICKNAME@*/',nickname)
+    start = source.index('static int query_viewer_uid(')
+    query = source[start:source.index('\nstatic ',start+1)]
+    harness = harness.replace('/*@QUERY_UID@*/',query)
+    start = source.index('static int observed_entrance(')
+    entrance = source[start:source.index('\nstatic int skip_fold_branch(',start+1)]
+    start = source.index('static void emit_row(')
+    emit = source[start:source.index('\nstatic ',start+1)].replace('static void emit_row(', 'static void emit_real_row(')
+    harness = harness.replace('/*@OBSERVED_ENTRANCE@*/',entrance).replace('/*@REAL_EMIT_ROW@*/',emit)
     start = source.index('static void finish_viewer_uid(')
     finish = source[start:source.index('/* Revalidate the node itself',start+1)]
     harness = harness.replace('/*@FINISH_UID@*/',finish)
@@ -116,4 +127,56 @@ def test_real_public_scan_skips_only_dead_structural_role_reads(tmp_path):
     path = tmp_path/'scan.c';path.write_text(harness)
     binary = tmp_path/'scan'
     subprocess.run(['/usr/bin/cc','-std=c11','-Wall','-Wextra','-Werror',str(path),'-o',str(binary)],check=True)
-    subprocess.run([str(binary)],check=True)
+    replay = subprocess.run([str(binary)],check=True,capture_output=True,text=True)
+    # These are actual scan()/emit_row() frames from a synthetic COM tree.
+    # Run the production native parser, catalogue and poll/ACK projector too.
+    import json
+    from tools.companion_events.visible_native import parse_frames, gift_values
+    from tools.companion_events.visible_feed import VisibleFeed
+    frames = [json.loads(line) for line in replay.stdout.splitlines()]
+    assert len(frames)==6
+    envelope = [{'identity':{'hwnd':'0x100ac','windows_pid':32}},
+        {'panel':'comments','bounds_valid':True,'bounds':[1,2,300,400]},
+        {'panel':'gifts','bounds_valid':True,'bounds':[1,402,300,100]},
+        {'control_anchor':{'group_id':-339,'button_id':-337}},*frames,
+        {'summary':{'start_button':False,'end_button':True,
+            'live_state_source':'companion_main_live_control','control_verified':True,
+            'control_groups':1,'control_buttons':1,'control_cache_hit':0}}]
+    spans = {}
+    view = parse_frames('\n'.join(json.dumps(x) for x in envelope).encode(),
+        {10:'100'},'a'*64,gift_out=spans)
+    prefix = tmp_path/'prefix'
+    catalogue = prefix/'drive_c/users/fixture/AppData/Roaming/webcast_mate/WBStore/giftStore.json'
+    catalogue.parent.mkdir(parents=True)
+    catalogue.write_text(json.dumps({'giftStore':{'giftList':{
+        '1':{'id':463,'name':'小心心','diamond_count':1}}}}))
+    catalogue.chmod(0o600)
+    gift_values(view,{'prefix':str(prefix),'gift_catalog':str(catalogue)},spans)
+    feed = VisibleFeed(lambda:None,clock=lambda:100.,background=False)
+    feed.accept({**view,'rows':[]});feed.accept(view)
+    batch = feed.poll();events = batch['events']
+    assert [x['kind'] for x in events]==['comment','entrance','entrance','gift','gift','comment']
+    assert events[0]['text']=='点歌 Let Me Go' and events[0]['username']=='Viewer :'
+    assert all('viewer_key' not in x for x in events)
+    assert events[1]['text']=='来了'
+    assert events[2]['text']=='来了' and events[2]['username']=='Viewer'
+    assert events[3]['quantity']==1 and events[3]['gift_unit_price']==1
+    assert events[4]['quantity']==1 and events[4]['gift_unit_price']==1
+    assert events[5]['text'].startswith('公开礼物提示（数量未确认')
+    assert 'gift_unit_price' not in events[5]
+    assert feed.ack(batch['batch_id'])=={'acknowledged':True}
+    assert feed.poll()['events']==[]
+    # The recovered system counter is cumulative. Incrementing it must keep
+    # the same combo, while repeating a polled/ACKed snapshot stays inert.
+    before=events[4]['combo_key']
+    changed=json.loads(json.dumps(envelope))
+    changed[8]['row']['text']=changed[8]['row']['text'].replace('x1','x2')
+    spans={}
+    next_view=parse_frames('\n'.join(json.dumps(x) for x in changed).encode(),
+        {10:'100'},'a'*64,gift_out=spans)
+    gift_values(next_view,{'prefix':str(prefix),'gift_catalog':str(catalogue)},spans)
+    feed.accept(next_view);next_batch=feed.poll()
+    assert len(next_batch['events'])==1
+    assert next_batch['events'][0]['quantity']==2 and next_batch['events'][0]['combo_key']==before
+    feed.ack(next_batch['batch_id']);feed.accept(next_view)
+    assert feed.poll()['events']==[]
