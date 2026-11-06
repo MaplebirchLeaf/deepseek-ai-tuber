@@ -239,7 +239,7 @@ test('music card shows actual title/source and the exact request format while id
   const h=harness({dom:true});h.run('stage-layout');await flush();
   h.emitMusic({playing:true,title:'真实测试曲',queued:2,pending:0,resolving:false});
   assert.equal(h.nodes.get('music-card').hidden,false);assert.equal(h.nodes.get('music-title').textContent,'真实测试曲');
-  assert.equal(h.nodes.get('music-subtitle').textContent,'接下来还有 2 首');
+  assert.equal(h.nodes.get('music-subtitle').textContent,'接下来还有 2 首 · 点歌 『歌曲名』');
   h.emitMusic({playing:true,title:'正在推荐的歌',source:'recommendation',queued:0,pending:0,resolving:false});
   assert.equal(h.nodes.get('music-label').textContent,'每日推荐');
   h.emitMusic({playing:true,title:'热歌测试曲',source:'recommendation',recommendationSource:'popular',queued:0,pending:0,resolving:false});
@@ -251,11 +251,26 @@ test('music card shows actual title/source and the exact request format while id
   assert.equal(h.nodes.get('music-card').hidden,false);
   assert.equal(h.nodes.get('music-title').textContent,'等一首喜欢的歌');
   assert.equal(h.nodes.get('music-subtitle').textContent,'点歌 『歌曲名』');
+  h.emitMusic({playing:true,title:'',queued:0,pending:0,resolving:false});
+  assert.equal(h.nodes.get('music-title').textContent,'这首歌正在放');
   h.emitMusic(null);assert.equal(h.nodes.get('music-card').hidden,false);
   assert.equal(h.nodes.get('music-title').textContent,'等一首喜欢的歌');
   h.emitMusic({playing:false,title:'',queued:0,pending:1,resolving:false});
   assert.equal(h.nodes.get('music-title').textContent,'在找下一首歌');
-  assert.equal(h.nodes.get('music-subtitle').textContent,'在找 1 首');
+  assert.equal(h.nodes.get('music-subtitle').textContent,'在找 1 首 · 点歌 『歌曲名』');
+  h.event('pagehide');
+});
+
+test('song failure keeps the actual old song and preparation never claims playback',async()=>{
+  const h=harness({dom:true});h.run('stage-layout');await flush();
+  h.emitMusic({playing:true,title:'原来这首',source:'recommendation',queued:0,pending:0,resolving:false,failed:true});
+  assert.equal(h.nodes.get('music-title').textContent,'原来这首');
+  assert.equal(h.nodes.get('music-label').textContent,'点播没接上');
+  assert.equal(h.nodes.get('music-subtitle').textContent,'点歌 『歌曲名』');
+  h.emitMusic({playing:false,preparing:true,title:'新歌',queued:0,pending:0,resolving:false,failed:false});
+  assert.equal(h.nodes.get('music-title').textContent,'新歌');
+  assert.equal(h.nodes.get('music-label').textContent,'正在准备');
+  assert.equal(h.nodes.get('music-subtitle').textContent,'点歌 『歌曲名』');
   h.event('pagehide');
 });
 

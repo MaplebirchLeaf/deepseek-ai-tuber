@@ -111,7 +111,9 @@
       if (!response.ok) throw new Error('Music offline');
       const result=record(await response.json()), data=record(result.data);
       if (result.code!==200) throw new Error('Music unavailable');
-      music={playing:data.playing===true,title:text(data.current_title,120),queued:Math.max(0,number(data.queued_count)),
+      music={playing:data.playing===true,preparing:data.preparing===true,
+        failed:typeof data.last_error==='string' && data.last_error.trim().length>0,
+        title:text(data.current_title,120),queued:Math.max(0,number(data.queued_count)),
         pending:Array.isArray(data.pending_requests) ? data.pending_requests.length : 0,resolving:!!data.resolving,
         source:data.current_source==='recommendation' ? 'recommendation' : 'request',
         recommendationSource:data.recommendations_source==='popular' ? 'popular' : 'daily'};

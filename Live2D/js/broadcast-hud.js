@@ -120,7 +120,12 @@
             continue;
           if (!local && (event.source !== "official_companion" || event.channel !== "public_live"))
             continue;
-          const name = text(event.username, 24) || "观众", body = text(event.text, 100) || kinds[kind], id = count(event.id);
+          const rawBody = typeof event.text === "string" ? event.text : "";
+          if (kind === "comment" && (rawBody.startsWith("公开互动提示：") || rawBody.startsWith("公开礼物提示（数量未确认，仅表达感谢，不报数量金额）：")))
+            continue;
+          const rawName = text(event.username, 24).trim();
+          const name = !rawName || /^[:：]+$/.test(rawName) ? "观众" : rawName;
+          const body = text(event.text, 100) || kinds[kind], id = count(event.id);
           const key = `${date}:${local ? "demo" : "public"}:${id !== null && id > 0 ? id : JSON.stringify([kind, name, body])}`;
           if (keys.has(key))
             continue;

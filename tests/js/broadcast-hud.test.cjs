@@ -15,6 +15,18 @@ function mount(fetcher,search='',options={}) {
 }
 const response=v=>({ok:true,text:async()=>JSON.stringify(v)});
 
+test('internal notice instructions stay off the public cards without changing counters',async()=>{
+  const row=text=>({kind:'comment',username:':',text,status:'received',simulated:false,source:'official_companion',channel:'public_live'});
+  const h=mount(async()=>response(payload({today:{fish_food:0,entries:0},recent:[
+    row('公开礼物提示（数量未确认，仅表达感谢，不报数量金额）：测试送礼 x1'),
+    row('公开互动提示：测试 来了'),row('今天想听点轻松的歌'),row('有人提到公开互动提示这个词')]})));
+  await flush();const root=h.nodes.get('broadcast-hud');
+  assert.deepEqual(root.querySelectorAll('.bh-event-text').map(n=>n.textContent),['今天想听点轻松的歌','有人提到公开互动提示这个词']);
+  assert.deepEqual(root.querySelectorAll('.bh-event-name').map(n=>n.textContent),['观众','观众']);
+  assert.deepEqual(root.querySelectorAll('.bh-value').map(n=>n.textContent),['0','0']);
+  h.event('pagehide');
+});
+
 test('daily Token total is independent of live receipts and exposes no model or usage breakdown',async()=>{
  let current=payload({source_state:'waiting_live',today:{tokens:1367,tokens_partial:false,
    model:'private-model',input_tokens:999,output_tokens:368,api_key:'private-key'}});

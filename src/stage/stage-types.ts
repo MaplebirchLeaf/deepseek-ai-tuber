@@ -8,7 +8,7 @@ interface StageState {
 interface StageSnapshot {
   state:StageState; connected:boolean; interactions:StageInteraction[]; effect:StageEffect|null;
 }
-interface StageMusic {playing:boolean; title:string; queued:number; pending:number; resolving:boolean; source?:'request'|'recommendation'; recommendationSource?:'daily'|'popular'}
+interface StageMusic {playing:boolean; preparing:boolean; failed:boolean; title:string; queued:number; pending:number; resolving:boolean; source?:'request'|'recommendation'; recommendationSource?:'daily'|'popular'}
 interface StageMouth {updated_at:number;peak:number;source_pid:number;session_count:number;speaker:Actor;playback_id?:string}
 interface StageClientAPI {
   subscribe(listener:(snapshot:StageSnapshot)=>void):()=>void;

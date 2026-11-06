@@ -154,14 +154,20 @@
       musicCard.hidden = true;
     else if (musicCard && musicTitle && musicSubtitle)
       window.StageClient.subscribeMusic((music) => {
-        const playing = music?.playing === true, waiting = !!music && !!(music.queued || music.pending || music.resolving);
-        musicTitle.textContent = playing ? music?.title || "这首歌正在放" : waiting ? "在找下一首歌" : "等一首喜欢的歌";
+        const playing = music?.playing === true, preparing = music?.preparing === true;
+        const waiting = !!music && !!(music.queued || music.pending || music.resolving);
+        const failed = music?.failed === true && !waiting && !preparing;
+        musicTitle.textContent = playing ? music?.title || "这首歌正在放" : preparing ? music?.title || "在准备下一首歌" : waiting ? "在找下一首歌" : "等一首喜欢的歌";
         musicTitle.title = playing ? music?.title || "" : "";
         const label = musicCard.querySelector("small");
         if (label)
-          label.textContent = playing ? music?.source === "recommendation" ? music.recommendationSource === "popular" ? "流行热歌" : "每日推荐" : "正在播放 · 点播" : "歌曲小站";
+          label.textContent = failed ? "点播没接上" : preparing ? "正在准备" : playing ? music?.source === "recommendation" ? music.recommendationSource === "popular" ? "流行热歌" : "每日推荐" : "正在播放 · 点播" : "歌曲小站";
         const finding = music ? music.pending + (music.resolving ? 1 : 0) : 0;
-        musicSubtitle.textContent = waiting && music ? [music.queued ? `接下来还有 ${music.queued} 首` : "", finding ? `在找 ${finding} 首` : ""].filter(Boolean).join(" · ") : "点歌 『歌曲名』";
+        musicSubtitle.textContent = [
+          waiting && music && music.queued ? `接下来还有 ${music.queued} 首` : "",
+          finding ? `在找 ${finding} 首` : "",
+          "点歌 『歌曲名』"
+        ].filter(Boolean).join(" · ");
         musicCard.hidden = false;
       });
     window.addEventListener("resize", fitStage);

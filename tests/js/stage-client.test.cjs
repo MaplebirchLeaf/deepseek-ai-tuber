@@ -129,3 +129,14 @@ test('optional music card uses only public fields, polls at 3s, and respects mus
     h.scope.StageClient.stop();const before=urls.length;await h.clock.advance(6000);assert.equal(urls.length,before);
   }
 });
+
+test('music preparation and failure are booleans without provider error text',async()=>{
+  const seen=[];
+  const h=harness({fetch:async url=>response(url.endsWith('/music/status')
+    ? {code:200,data:{playing:false,preparing:true,current_title:'测试曲',last_error:'PRIVATE_COOKIE_AND_PATH'}} : {})});
+  h.run('stage-client');h.scope.StageClient.subscribeMusic(value=>seen.push(value));await flush();
+  assert.equal(seen.at(-1).preparing,true);
+  assert.equal(seen.at(-1).failed,true);
+  assert.equal(JSON.stringify(seen).includes('PRIVATE_COOKIE_AND_PATH'),false);
+  h.scope.StageClient.stop();
+});
