@@ -590,13 +590,17 @@ for line in sys.stdin:
             with (ROOT/'captured_bodies.jsonl').open('a') as record: record.write(json.dumps(request['body'],ensure_ascii=False)+'\n')
             plan={'commentary':'','action':{'kind':'move','x':4,'y':5}}
             send(request,{'completion':{'choices':[{'index':0,'finish_reason':'stop','message':{'role':'assistant','content':None if PROVIDERS==1 else json.dumps(plan)}}]}})
+        elif MODE=='thinking_indexed_tool':
+            if PROVIDERS==1: message={'role':'assistant','content':'PRIVATE_TOOL_PREFACE','tool_calls':[{'id':'call_music','index':0,'type':'function','function':{'name':'music_volume','arguments':'{"percent":20}'}}]}
+            else: message={'role':'assistant','content':'收到，我在听。'}
+            send(request,{'completion':{'choices':[{'index':0,'finish_reason':'tool_calls' if PROVIDERS==1 else 'stop','message':message}]}})
         elif MODE.startswith('thinking_invalid_tool') or MODE=='thinking_unauthorized_tool':
             good=(MODE=='thinking_invalid_tool_recoverable' and (ROOT/'valid').exists())
             initial_tool=MODE=='thinking_invalid_tool_followup' and PROVIDERS==1
             if good: message={'role':'assistant','content':'本轮正常回复。'}
             else:
                 call={'id':f'PRIVATE_CALL_{PROVIDERS}','type':'function','function':{'name':'music_pause' if MODE=='thinking_unauthorized_tool' else 'music_volume','arguments':'{}' if MODE=='thinking_unauthorized_tool' else '{"percent":20}'}}
-                if not initial_tool and MODE!='thinking_unauthorized_tool': call['index']=0
+                if not initial_tool and MODE!='thinking_unauthorized_tool': call['index']=1
                 message={'role':'assistant','content':None,'tool_calls':[call]}
             send(request,{'completion':{'choices':[{'index':0,'finish_reason':'stop' if good else 'tool_calls','message':message}]}})
         elif MODE.startswith('thinking_'):
@@ -685,7 +689,7 @@ for line in sys.stdin:
         with (ROOT/'songs').open('a') as record: record.write(json.dumps({'query':request['query']},ensure_ascii=False)+'\n')
         send(request,{'status':'queued'})
     elif op=='music.volume' and MODE=='public_autonomy_tool':threading.Thread(target=music_after_offline,args=(request,),daemon=True).start()
-    elif op=='music.volume' and MODE in ('thinking_invalid_tool_followup','provider_failed_after_tool'):send(request,{'status':'volume','percent':request['percent']})
+    elif op=='music.volume' and MODE in ('thinking_indexed_tool','thinking_invalid_tool_followup','provider_failed_after_tool'):send(request,{'status':'volume','percent':request['percent']})
     elif op=='game.control' and GAME_MODE:
         if MODE in ('game_observe_pause_failed','game_provider_pause_failed','game_empty_three_pause_failed') and request['action']=='pause':send(request,error='game_failed')
         elif (ROOT/'stale-game-control').exists():send(request,{'mode':'manual','game_generation':request['game_generation']-1})
@@ -1233,6 +1237,42 @@ fn provider_failure_streaks_reset_only_the_completed_actor_or_manual_control() {
         json!({"main":0,"pet":0})
     );
     assert_eq!(host.status()["model_requests"], 5);
+}
+
+#[test]
+fn indexed_provider_tool_completes_once_and_keeps_the_final_reply() {
+    let mut host = Host::new();
+    host.fault_worker("thinking_indexed_tool");
+    let mut profile: Value = serde_json::from_slice(&fs::read(&host.profile).unwrap()).unwrap();
+    profile["chatgpt"]["model"] = json!("deepseek-fixture");
+    profile["game_agent"]["broadcast_tools"] = json!({"enable":true});
+    fs::write(&host.profile, serde_json::to_vec(&profile).unwrap()).unwrap();
+    host.migrate();
+    host.start();
+    assert_eq!(host.control("resume").0, 200);
+    assert_eq!(host.llm("pet", "设置音乐音量", "验证观众").0, 200);
+    assert_eq!(host.status()["mode"], "running");
+    assert_eq!(host.status()["provider_failures"]["pet"], 0);
+    let ops = fs::read_to_string(host.root.join("operations")).unwrap();
+    assert_eq!(
+        ops.lines().filter(|op| *op == "provider.complete").count(),
+        2
+    );
+    assert_eq!(ops.lines().filter(|op| *op == "music.volume").count(), 1);
+    let db = Connection::open(&host.database).unwrap();
+    let answer: String = db
+        .query_row(
+            "SELECT answer FROM conversation_turns WHERE id>3",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(answer, "收到，我在听。");
+    assert!(
+        !fs::read_to_string(host.root.join("process.stderr"))
+            .unwrap()
+            .contains("PRIVATE_TOOL_PREFACE")
+    );
 }
 
 #[test]

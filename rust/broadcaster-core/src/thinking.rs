@@ -571,7 +571,16 @@ impl ThinkingSession {
             .get("function")
             .and_then(Value::as_object)
             .ok_or(CodecError::InvalidToolCall)?;
-        if calls[0].as_object().is_none_or(|call| call.len() != 3)
+        let call = calls[0].as_object().ok_or(CodecError::InvalidToolCall)?;
+        // This endpoint includes the streaming ordinal on complete replies too.
+        // Only ordinal zero on the one supported call is inert metadata; all
+        // actual call fields still pass the unchanged generic codec below.
+        if call
+            .keys()
+            .any(|key| !matches!(key.as_str(), "id" | "type" | "function" | "index"))
+            || call
+                .get("index")
+                .is_some_and(|index| index.as_u64() != Some(0))
             || function.len() != 2
             || function
                 .get("arguments")
@@ -590,14 +599,12 @@ impl ThinkingSession {
         }
         // Copy only the small validated-shape fields generic parsing needs. The
         // tool preface stays private, and no raw provider metadata is retained.
-        let mut safe = Map::new();
-        for key in ["role", "tool_calls"] {
-            if let Some(value) = message.get(key) {
-                safe.insert(key.into(), value.clone());
-            }
-        }
-        safe.insert("content".into(), Value::Null);
-        let clean = json!({"choices":[{"index":0,"finish_reason":"tool_calls","message":safe}]});
+        let safe_call: Map<String, Value> = ["id", "type", "function"]
+            .into_iter()
+            .filter_map(|key| call.get(key).map(|value| (key.into(), value.clone())))
+            .collect();
+        let clean = json!({"choices":[{"index":0,"finish_reason":"tool_calls",
+            "message":{"role":"assistant","content":null,"tool_calls":[safe_call]}}]});
         let reply = completion::parse_completion(&clean)?;
         let ModelReply::Tool(call) = &reply else {
             return Err(CodecError::InvalidToolCall.into());

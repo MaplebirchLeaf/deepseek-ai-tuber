@@ -260,12 +260,74 @@ fn only_an_empty_assistant_final_without_tools_refusal_or_unsafe_controls_is_rec
 }
 
 #[test]
+fn indexed_single_tool_reply_keeps_authority_and_private_trace_boundaries() {
+    for level in [ThinkingLevel::Off, ThinkingLevel::High] {
+        let fixture = Fixture::new();
+        let mut core = fixture.core();
+        let request = start(&mut core, "切换音乐");
+        let mut response = tool(
+            "call-indexed",
+            json!("PRIVATE-TRACE"),
+            json!("PRIVATE-PREFACE"),
+        );
+        response["choices"][0]["message"]["tool_calls"][0]["index"] = json!(0);
+        assert!(completion::parse_completion(&response).is_err());
+        let mut session = ThinkingSession::new(&request, level).unwrap();
+        session.encode_request(&request).unwrap();
+        let reply = session.parse_completion(request.id, &response).unwrap();
+        let followup = advance(&mut core, &request, reply);
+        let body = session.encode_request(&followup).unwrap();
+        let message = &body["messages"][body["messages"].as_array().unwrap().len() - 2];
+        assert_eq!(message["tool_calls"][0]["id"], "call-indexed");
+        assert!(message["tool_calls"][0].get("index").is_none());
+        assert!(
+            matches!(session.parse_completion(followup.id, &final_reply("换好啦。")), Ok(ModelReply::Final(text)) if text == "换好啦。")
+        );
+        let db = Connection::open(&fixture.0).unwrap();
+        assert_eq!(
+            db.query_row("SELECT COUNT(*) FROM conversation_turns", [], |r| r
+                .get::<_, i64>(0))
+                .unwrap(),
+            0
+        );
+    }
+}
+
+#[test]
+fn indexed_tool_metadata_does_not_expand_shape_or_authority() {
+    let fixture = Fixture::new();
+    let mut core = fixture.core();
+    let request = start(&mut core, "切换音乐");
+    for index in [json!(1), json!(-1), json!("0"), Value::Null] {
+        let mut response = tool("call-invalid", Value::Null, Value::Null);
+        response["choices"][0]["message"]["tool_calls"][0]["index"] = index;
+        let mut session = ThinkingSession::new(&request, ThinkingLevel::Off).unwrap();
+        session.encode_request(&request).unwrap();
+        assert!(session.parse_completion(request.id, &response).is_err());
+    }
+    let mut response = tool("call-indexed", Value::Null, Value::Null);
+    response["choices"][0]["message"]["tool_calls"][0]["index"] = json!(0);
+    let mut disabled = request.clone();
+    disabled.music_tools = false;
+    let mut session = ThinkingSession::new(&disabled, ThinkingLevel::Off).unwrap();
+    session.encode_request(&disabled).unwrap();
+    assert_eq!(
+        session.parse_completion(disabled.id, &response).err(),
+        Some(ThinkingError::UnauthorizedTool)
+    );
+    response["choices"][0]["message"]["tool_calls"][0]["extra"] = json!("PRIVATE-METADATA");
+    let mut session = ThinkingSession::new(&request, ThinkingLevel::Off).unwrap();
+    session.encode_request(&request).unwrap();
+    assert!(session.parse_completion(request.id, &response).is_err());
+}
+
+#[test]
 fn malformed_initial_tool_recovery_requires_current_authority_and_bounded_safe_shape() {
     let fixture = Fixture::new();
     let mut core = fixture.core();
     let request = start(&mut core, "测试格式异常");
     let mut response = tool("call-1", Value::Null, Value::Null);
-    response["choices"][0]["message"]["tool_calls"][0]["index"] = json!(0);
+    response["choices"][0]["message"]["tool_calls"][0]["index"] = json!(1);
     let error = ThinkingError::Codec(completion::CodecError::InvalidToolCall);
     let mut session = ThinkingSession::new(&request, ThinkingLevel::Off).unwrap();
     session.encode_request(&request).unwrap();
@@ -338,7 +400,7 @@ fn malformed_initial_tool_recovery_requires_current_authority_and_bounded_safe_s
     session.encode_request(&request).unwrap();
     let reply = session.parse_completion(request.id, &response).unwrap();
     let followup = advance(&mut core, &request, reply);
-    response["choices"][0]["message"]["tool_calls"][0]["index"] = json!(0);
+    response["choices"][0]["message"]["tool_calls"][0]["index"] = json!(1);
     assert!(!recoverable_initial_invalid_tool_reply(
         &followup, error, &response
     ));
