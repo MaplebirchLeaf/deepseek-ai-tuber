@@ -1,0 +1,9 @@
+{
+  "url": "https://raw.githubusercontent.com/chromium/chromium/136.0.7103.59/third_party/isimpledom/ISimpleDOMNode.idl",
+  "sha256": "51db32e5706e9780c0a29458ec689c615c87dd590ba74ab275f9cb5fb8cc5acc",
+  "license": "MPL-1.1 OR GPL-2.0-or-later OR LGPL-2.1-or-later",
+  "execution": "none; static IDL used only by existing widl",
+  "version": "Chromium 136.0.7103.59",
+  "license_choice": "GPL-2.0-or-later; complete original alternative-license notice preserved",
+  "scope": "COM ABI declarations only; generated proxy is built privately using the existing Wine toolchain"
+}

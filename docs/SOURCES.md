@@ -40,3 +40,9 @@
 的纹理绑定方式。只在直播视图等比缩小完整图集并释放本应用的解码引用，不复制新的SDK、
 不修改/发布模型文件，不将理论纹理字节当作实际系统节省量。OBS原场景的PSS与画面验收
 见[BROADCAST_PILOT](BROADCAST_PILOT.md#11月5日晚渲染内存与互动调度本地验收)。
+
+## 2026-11-06 SimpleDOM 兼容依赖
+
+为读取原厂公开昵称锚点的 `data-uid`，保留 [Chromium 136.0.7103.59 的 ISimpleDOMNode.idl](https://raw.githubusercontent.com/chromium/chromium/136.0.7103.59/third_party/isimpledom/ISimpleDOMNode.idl) 原始接口声明及完整版权/可选许可，SHA-256 为 `51db32e5706e9780c0a29458ec689c615c87dd590ba74ab275f9cb5fb8cc5acc`。源文件和来源记录位于 `tools/companion_events/vendor/isimpledom/`；依照文件内的 GPL-2.0-or-later 选项与本项目 GPL-3.0 使用。它是标准只读 DOM COM 接口声明，不含官方伴侣代码、角色、声音、账号或平台协议实现。
+
+构建复用已安装 Wine 11 的 `widl` / `winegcc` 与其现有 RPC 库，生成物仅放在本机私有目录；不新增下载、系统包或第三方主播框架。原创 `simpledom_registry.c` 只管理编译时绑定的专用 Wine 前缀内两个固定 GUID 的 COM 兼容映射，不注册到 Linux 系统，不修改官方程序；保留所有权、内容/类型检查和卸载回滚。接口来源、为何需要前缀内 HKLM 映射，以及实测边界见[观众身份来源](COMPANION_VIEWER_IDENTITY.md)。

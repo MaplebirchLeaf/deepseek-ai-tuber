@@ -198,6 +198,10 @@ Mao 免费公皮的原始线索为 [BV1yep465EQz](https://www.bilibili.com/video
 
 上述本地声库的训练同意与 README 个人推理示例，不扩大解释成公开直播、打赏或广告授权。本地声库候选仅作记录，没有安装、复制其代码、下载模型/录音或进行合成。人设草案使用本项目原创表述，不复制来源未明的社区标签组；详见 `configs/characters/SOURCES.json`。
 
+## SimpleDOM COM 接口声明（2026-11-06）
+
+`tools/companion_events/vendor/isimpledom/ISimpleDOMNode.idl` 固定为 Chromium 136.0.7103.59 内 Mozilla/Netscape 的原始接口声明，保留完整作者及 MPL-1.1 / GPL-2.0-or-later / LGPL-2.1-or-later 可选许可文本；本项目选择 GPL-2.0-or-later 选项，与 GPL-3.0 分发兼容。来源、版本和 SHA 见同目录 `SOURCE.json`。声明可随源码保留，现有 Wine 工具链生成的兼容代理只在本机私有目录构建；不含原厂伴侣、模型、美术或账号资料。本项目原创的有界读取器和前缀兼容管理代码继续为 GPL-3.0-only。
+
 ## 网易云会员与点歌
 
 用户已有会员和已保存登录态，仅说明账号可以按服务提供的范围收听；本项目没有取得会员能覆盖本场直播歌曲公开传播的授权证明。`MUSIC_U`、歌曲缓存及会员订单不入 Git，也不作为作品公开传播许可。是否可播由歌曲权利、平台已获授权、具体使用方式及 [网易云音乐服务条款](https://st.music.163.com/official-terms/service)分别核对；该官方条款页本轮未成功读取，不伪称已逐条复核。当前记录为 `PUBLIC_STREAM_SCOPE_UNVERIFIED`，不声称所有个人直播音乐都被禁止，也不把非商业或付费会员自动当作公播许可。
