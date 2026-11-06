@@ -1,6 +1,6 @@
 //! Trusted worker polling runs separately from model calls. No public real-event HTTP route.
 use super::room_context::event_room;
-use super::{App, CAP_TIMEOUT, PendingTurn, gift_queue::GiftQueue};
+use super::{App, CAP_TIMEOUT, PendingTurn, gift_queue::GiftQueue, song_lane::SongLane};
 use crate::gift_reaction::GiftNotice;
 use crate::{
     broadcast::{AcceptedInteraction, FeedBatch, FeedConnection, InteractionKind, clock_seconds},
@@ -40,6 +40,7 @@ pub(super) fn poll_loop(app: Arc<App>) {
     let mut gifts = GiftQueue::default();
     let mut audience = AudienceQueue::default();
     let mut room_key = None;
+    let songs = SongLane::new(app.clone());
     while app.running.load(Ordering::SeqCst) {
         let polled = app.core.lock().unwrap().status();
         let epoch = polled.epoch;
@@ -114,7 +115,7 @@ pub(super) fn poll_loop(app: Arc<App>) {
             *app.broadcast_connection.lock().unwrap() = (FeedConnection::Disconnected, 0);
         }
         dispatch_gift(&app, &mut gifts);
-        dispatch_audience(&app, &mut audience);
+        dispatch_audience(&app, &mut audience, &songs);
         app.preempt_game_plan_for_audience();
         let mode = app.core.lock().unwrap().status().mode;
         let (connection, heartbeat) = *app.broadcast_connection.lock().unwrap();
@@ -241,6 +242,27 @@ impl AudienceQueue {
     fn pop(&mut self) -> Option<AcceptedInteraction> {
         self.pending.pop_front().map(|(event, _, _)| event)
     }
+    fn ready_reply(
+        &mut self,
+        epoch: u64,
+        now: Duration,
+        songs_enabled: bool,
+    ) -> Option<&AcceptedInteraction> {
+        self.prune(epoch, now);
+        if songs_enabled {
+            // Busy music must not become a second model-driven song request,
+            // nor keep unrelated comments/welcomes behind its original slot.
+            let index = self
+                .pending
+                .iter()
+                .position(|(event, _, _)| song_query(event).is_none())?;
+            if index != 0 {
+                let next = self.pending.remove(index)?;
+                self.pending.push_front(next);
+            }
+        }
+        self.ready(epoch, now)
+    }
     fn promote_welcome(&mut self, epoch: u64, now: Duration) {
         self.prune(epoch, now);
         // A stream of new comments must not keep a verified welcome behind
@@ -304,8 +326,8 @@ fn song_query(event: &AcceptedInteraction) -> Option<&str> {
     })
 }
 
-fn dispatch_audience(app: &App, queue: &mut AudienceQueue) {
-    let owner = app.owner.lock().unwrap();
+fn dispatch_audience(app: &App, queue: &mut AudienceQueue, songs: &SongLane) {
+    let _owner = app.owner.lock().unwrap();
     let state = app.core.lock().unwrap().status();
     let (connection, heartbeat) = *app.broadcast_connection.lock().unwrap();
     let source = clock_seconds()
@@ -328,40 +350,18 @@ fn dispatch_audience(app: &App, queue: &mut AudienceQueue) {
     let Some(actor) = audience_actor(cast, [false, false]) else {
         return;
     };
-    if app.config.core.music_tools
-        && app.config.core.music_actions.contains(&MusicTool::Play)
+    let songs_enabled =
+        app.config.core.music_tools && app.config.core.music_actions.contains(&MusicTool::Play);
+    if songs_enabled
+        && songs.available()
         && let Some(event) = queue.take_song(state.playback_epoch, app.started.elapsed())
     {
+        // The one bounded lane owns music/acknowledgement I/O. While busy,
+        // later songs keep their original queue position and 45s deadline;
+        // polling, gifts and ordinary audience admission continue here.
         let query = song_query(&event).unwrap().to_owned();
-        let room = event_room(&event.session);
-        let question =
-            serde_json::json!({"viewer_display_name":event.username,"text":event.text}).to_string();
-        // Exactly one music admission; a provider/queue rejection is not retried.
-        drop(owner); // Pause/estop must not wait on media I/O.
-        let result = app.capability(
-            "music.play",
-            state.epoch,
-            actor,
-            json!({"query":query}),
-            CAP_TIMEOUT,
-        );
-        let text = match result {
-            Ok(receipt) if receipt["status"] == "queued" => format!("好，我给你找《{query}》。"),
-            Ok(_) => "这首暂时没排上，带上歌手名再试试？".to_owned(),
-            Err(_) => "还没等到这首的回音，先别重复点呀。".to_owned(),
-        };
-        if app
-            .capability(
-                "speech.priority",
-                state.epoch,
-                actor,
-                json!({"text":text}),
-                CAP_TIMEOUT,
-            )
-            .is_ok_and(|receipt| super::speech_dispatched(&receipt))
-            && let Some(room) = room
-        {
-            app.record_public_turn(&room, state.epoch, actor, &question, &text, None);
+        if !songs.submit(event, state.epoch, actor, query) {
+            eprintln!("audience_song_lane_unavailable count=1");
         }
         return;
     }
@@ -370,7 +370,8 @@ fn dispatch_audience(app: &App, queue: &mut AudienceQueue) {
         return; // Keep the event's original deadline while both roles need operator recovery.
     };
     queue.promote_welcome(state.playback_epoch, app.started.elapsed());
-    let Some(event) = queue.ready(state.playback_epoch, app.started.elapsed()) else {
+    let Some(event) = queue.ready_reply(state.playback_epoch, app.started.elapsed(), songs_enabled)
+    else {
         return;
     };
     let (kind, question) = match event.kind {
@@ -573,6 +574,40 @@ mod tests {
         assert_eq!(queue.pop().unwrap().text, "第一条普通弹幕");
         assert_eq!(queue.pop().unwrap().text, "第二条普通弹幕");
         assert!(queue.pop().unwrap().kind == InteractionKind::Entrance);
+    }
+    #[test]
+    fn busy_song_lane_keeps_song_fifo_and_original_deadline_while_other_viewers_reply() {
+        let mut queue = AudienceQueue::default();
+        for (kind, text) in [
+            (InteractionKind::Comment, "点歌 第一首"),
+            (InteractionKind::Comment, "普通弹幕"),
+            (InteractionKind::Comment, "点歌 第二首"),
+            (InteractionKind::Entrance, "来啦"),
+        ] {
+            assert!(queue.push(event(kind, text), 7, Duration::ZERO));
+        }
+        assert_eq!(
+            queue
+                .ready_reply(7, Duration::from_secs(1), true)
+                .unwrap()
+                .text,
+            "普通弹幕"
+        );
+        queue.pop();
+        assert!(
+            queue
+                .ready_reply(7, Duration::from_secs(1), true)
+                .unwrap()
+                .kind
+                == InteractionKind::Entrance
+        );
+        queue.pop();
+        assert!(queue.ready_reply(7, Duration::from_secs(2), true).is_none());
+        assert_eq!(
+            queue.take_song(7, Duration::from_secs(44)).unwrap().text,
+            "点歌 第一首"
+        );
+        assert!(queue.take_song(7, Duration::from_secs(45)).is_none());
     }
     #[test]
     fn aged_welcome_gets_one_turn_without_reordering_normal_comments_or_renewing_its_deadline() {

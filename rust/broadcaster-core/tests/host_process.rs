@@ -546,6 +546,12 @@ def late(request, operation):
     elif MODE=='provider_error': send(request,error='cancelled')
     elif operation=='provider.complete': send(request,{'completion':{'choices':[{'index':0,'finish_reason':'stop','message':{'role':'assistant','content':None if MODE=='provider_empty' else '迟到结果不应保存。'}}]}})
     else: send(request,{'accepted':True,'state':'dispatched'})
+def slow_public_song(request, result):
+    (ROOT/'blocked').write_text(request['op'])
+    deadline=time.monotonic()+4.5
+    while not (ROOT/'release-song').exists() and time.monotonic()<deadline:time.sleep(.01)
+    send(request,result)
+    (ROOT/'song-receipt').write_text(request['op'])
 def music_after_offline(request):
     (ROOT/'close-live').write_text('owned source transitioned offline')
     deadline=time.monotonic()+7
@@ -606,7 +612,7 @@ for line in sys.stdin:
             os.chmod(path,0o600)
             plan={'commentary':'我先移动看看。','action':{'kind':'move','x':4,'y':5}}
             send(request,{'completion':{'choices':[{'index':0,'finish_reason':'stop','message':{'role':'assistant','content':json.dumps(plan,ensure_ascii=False)}}]}})
-        elif MODE=='capture' or MODE.startswith('public_context'):
+        elif MODE=='capture' or MODE.startswith(('public_context','public_identity','public_song_')):
             path=ROOT/'captured_bodies.jsonl'
             with path.open('a') as record: record.write(json.dumps(request['body'],ensure_ascii=False)+'\n')
             os.chmod(path,0o600)
@@ -614,6 +620,11 @@ for line in sys.stdin:
         elif PROVIDERS==1 and MODE.startswith('provider_'): threading.Thread(target=late,args=(request,op),daemon=True).start()
         else: send(request,{'completion':{'choices':[{'index':0,'finish_reason':'stop','message':{'role':'assistant','content':'新一轮回复。'}}]}})
     elif op in ('speech.enqueue','speech.priority','speech.background','speech.gift'):
+        if MODE.startswith('public_song_') and request['text'].startswith('好，我给你找') and MODE.endswith('_speech'):
+            threading.Thread(target=slow_public_song,args=(request,{'accepted':True,'state':'dispatched'}),daemon=True).start()
+            continue
+        if MODE.startswith('public_identity'):
+            with (ROOT/'speeches').open('a') as record: record.write(json.dumps({'actor':request['actor'],'text':request['text'],'op':op})+'\n')
         if MODE=='public_context_cancelled': send(request,{'accepted':False,'state':'cancelled'})
         elif MODE=='blocked_speech': threading.Thread(target=late,args=(request,op),daemon=True).start()
         else: send(request,{'accepted':True,'state':'dispatched'})
@@ -623,6 +634,10 @@ for line in sys.stdin:
         if ACTIVE: LIVE_POLLS+=1
         texts=['你好呀','怎么不回我消息'] if MODE=='public_comments' or MODE.startswith('public_flap_') else ['点歌 测试歌曲'] if MODE=='public_command' else ['小心心']
         events=[{'event_id':f'public-{i}','kind':'gift' if MODE.startswith('public_gift') else 'comment','username':'观众甲','text':text,'quantity':1,'received_at':now,'viewer_key':'b'*64} for i,text in enumerate(texts)] if ACTIVE else []
+        if MODE.startswith('public_song_'):
+            events=[{'event_id':'slow-song','kind':'comment','username':'点歌观众','text':'点歌 let me go','quantity':1,'received_at':now}]
+            if (ROOT/'emit-followup').exists():
+                events.extend({'event_id':'song-followup-'+str(i),'kind':kind,'username':'新观众','text':text,'quantity':1,'received_at':now,**({'gift_unit_price':1} if kind=='gift' else {})} for i,(kind,text) in enumerate([('comment','点歌 第二首测试'),('comment','小鲸鱼你好'),('gift','小心心'),('entrance','来了')]))
         if MODE=='public_paused':
             events=[{'event_id':'paused-'+str(i),'kind':kind,'username':'观众甲','text':text,'quantity':1,'received_at':now,**({'gift_unit_price':1} if kind=='gift' else {})} for i,(kind,text) in enumerate([('comment','点歌 let me go'),('gift','小心心'),('entrance','来了')])] if (ROOT/'emit').exists() else []
         if MODE=='public_degraded':
@@ -635,6 +650,15 @@ for line in sys.stdin:
                 events=[{'event_id':'context-'+str(CONTEXT_POLLS),'kind':'comment','username':'同名显示','text':'PUBLIC_FIRST' if CONTEXT_POLLS==1 else 'PUBLIC_SECOND','quantity':1,'received_at':now}]
             else: events=[]
         connection='live'
+        room='a'*64
+        if MODE.startswith('public_identity'):
+            value=json.loads((ROOT/'public-event').read_text()) if ACTIVE and (ROOT/'public-event').exists() else None
+            events=[]
+            if value is not None:
+                room=value['room']
+                events=[dict(value['event'],received_at=now)]
+        if MODE.startswith('public_song_') and (ROOT/'close-live').exists():
+            connection='waiting_live';events=[]
         if MODE=='public_autonomy_tool':
             events=[]
             connection='waiting_live' if (ROOT/'close-live').exists() else 'live'
@@ -647,13 +671,16 @@ for line in sys.stdin:
             connection=('waiting_live' if MODE.endswith('_offline') else MODE.rsplit('_',1)[-1]) if MODE.startswith('public_flap_') else 'disconnected'
             events=[]
             (ROOT/'flap').write_text(connection)
-        send(request,{'connection':connection,'source_instance':'fixture','room_key':'a'*64,'heartbeat_at':now,'degraded':False,'batch_id':'synthetic-batch' if events else '', 'events':events})
+        send(request,{'connection':connection,'source_instance':'fixture','room_key':room,'heartbeat_at':now,'degraded':False,'batch_id':'synthetic-batch' if events else '', 'events':events})
     elif op=='broadcast.ack' and MODE.startswith('public_'): send(request,{'acknowledged':True})
     elif op=='provider.cancel_plan' and MODE=='public_game_preempt':
         matched=PLANNING is not None and all(request.get(key)==PLANNING.get(key) for key in ('boot_id','epoch','game_generation','planning_id'))
         if matched:
             send(PLANNING,error='provider_preempted');PLANNING=None
         send(request,{'requested':matched})
+    elif op=='music.play' and MODE.startswith('public_song_'):
+        if MODE.endswith('_music'):threading.Thread(target=slow_public_song,args=(request,{'status':'queued'}),daemon=True).start()
+        else:send(request,{'status':'queued'})
     elif op=='music.play' and MODE in ('public_command','public_paused','public_degraded'):
         with (ROOT/'songs').open('a') as record: record.write(json.dumps({'query':request['query']},ensure_ascii=False)+'\n')
         send(request,{'status':'queued'})
@@ -2347,7 +2374,7 @@ fn real_public_comments_survive_admission_rate_limit_without_provider_replay() {
     let db = Connection::open(&host.database).unwrap();
     assert_eq!(
         db.query_row(
-            "SELECT COUNT(*) FROM conversation_turns WHERE session_id LIKE 'companion:%'",
+            "SELECT COUNT(*) FROM conversation_turns WHERE session_id LIKE 'companion_viewer:%'",
             [],
             |r| r.get::<_, i64>(0)
         )
@@ -2802,4 +2829,345 @@ fn autonomous_tool_followup_cannot_call_provider_after_source_goes_offline() {
         1
     );
     assert_eq!(host.status()["mode"], "running");
+}
+
+#[test]
+fn verified_viewer_memory_survives_room_change_and_restart_without_merging_names_or_roles() {
+    let mut host = Host::new();
+    host.fault_worker("public_identity");
+    let mut profile: Value = serde_json::from_slice(&fs::read(&host.profile).unwrap()).unwrap();
+    profile["companion_events"] = json!({"enabled":true});
+    profile["small_character"]["memory"]["max_turns"] = json!(1);
+    fs::write(&host.profile, serde_json::to_vec(&profile).unwrap()).unwrap();
+    host.migrate();
+    host.start();
+    assert_eq!(host.control("resume").0, 200);
+    let first = "我今天加班很累，想说说橘子汽水的事。";
+    let mut spoken = 0;
+    for (index, room, viewer, nickname, actor, text, recalls) in [
+        (0, 'a', Some('b'), "观众甲", "pet", first, false),
+        (
+            1,
+            'c',
+            Some('b'),
+            "改过的名字",
+            "pet",
+            "刚才那段先歇会儿，换个话题。",
+            true,
+        ),
+        (
+            2,
+            'd',
+            Some('b'),
+            "改过的名字",
+            "pet",
+            "说说上次的心情吧。",
+            true,
+        ),
+        (
+            3,
+            'e',
+            Some('e'),
+            "改过的名字",
+            "pet",
+            "你好，我刚到。",
+            false,
+        ),
+        (
+            4,
+            'f',
+            Some('b'),
+            "改过的名字",
+            "main",
+            "你好，跟我说句话。",
+            false,
+        ),
+        (5, '0', None, "改过的名字", "pet", "你好，我也来啦。", false),
+    ] {
+        if index == 1 {
+            // Same private fixture DB, fresh Rust and worker processes; no alias/backfill.
+            host.child.as_mut().unwrap().kill().unwrap();
+            host.child.as_mut().unwrap().wait().unwrap();
+            host.child = None;
+            fs::remove_file(host.root.join("public-event")).unwrap();
+            host.start();
+            assert_eq!(host.control("resume").0, 200);
+        }
+        profile["stage"] = json!({"cast":actor});
+        fs::write(&host.profile, serde_json::to_vec(&profile).unwrap()).unwrap();
+        let mut event = json!({"event_id":format!("identity-{index}"),"kind":"comment",
+            "username":nickname,"text":text,"quantity":1});
+        if let Some(id) = viewer {
+            event["viewer_key"] = json!(id.to_string().repeat(64));
+        }
+        let staged = host.root.join("public-event.pending");
+        fs::write(
+            &staged,
+            serde_json::to_vec(&json!({"room":room.to_string().repeat(64),"event":event})).unwrap(),
+        )
+        .unwrap();
+        fs::rename(staged, host.root.join("public-event")).unwrap();
+        spoken += 1;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let speeches = fs::read_to_string(host.root.join("speeches")).unwrap_or_default();
+            if speeches.lines().count() == spoken && host.status()["inflight"] == false {
+                let speech: Value = serde_json::from_str(speeches.lines().last().unwrap()).unwrap();
+                assert_eq!(speech["actor"], actor);
+                assert_eq!(speech["op"], "speech.priority");
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "public fixture did not speak: {}",
+                host.status()
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
+        let bodies = host.captured_bodies();
+        let current = bodies.last().unwrap().to_string();
+        if index == 2 {
+            // The original Q/A is outside the one-pair short-term window;
+            // the sourced Event quote, not a nickname match, supplies it.
+            assert!(current.contains("观众过去的自述，不是当前状态"));
+        }
+        if index > 0 {
+            assert_eq!(
+                current.contains(first),
+                recalls,
+                "viewer/role boundary failed at {index}"
+            );
+        }
+    }
+    assert_eq!(host.control("pause").0, 200);
+    let db = Connection::open(&host.database).unwrap();
+    assert_eq!(
+        db.query_row(
+            "SELECT COUNT(*) FROM conversation_turns WHERE character_id='pet' AND session_id=?1",
+            [format!("companion_viewer:{}", "b".repeat(64))],
+            |row| row.get::<_, i64>(0)
+        )
+        .unwrap(),
+        3
+    );
+    assert_eq!(
+        db.query_row(
+            "SELECT COUNT(*) FROM conversation_turns WHERE character_id='main' AND session_id=?1",
+            [format!("companion_viewer:{}", "b".repeat(64))],
+            |row| row.get::<_, i64>(0)
+        )
+        .unwrap(),
+        1
+    );
+    assert_eq!(
+        db.query_row(
+            "SELECT COUNT(*) FROM conversation_turns WHERE session_id LIKE 'companion_event:%'",
+            [],
+            |row| row.get::<_, i64>(0)
+        )
+        .unwrap(),
+        1
+    );
+    assert_eq!(
+        db.query_row(
+            "SELECT COUNT(*) FROM conversation_turns WHERE id<=3",
+            [],
+            |row| row.get::<_, i64>(0)
+        )
+        .unwrap(),
+        3
+    );
+    assert_eq!(db.query_row("SELECT COUNT(*) FROM memory_nodes WHERE character_id='pet' AND session_id=?1 AND kind='event' AND status='confirmed'",[format!("companion_viewer:{}", "b".repeat(64))],|row|row.get::<_,i64>(0)).unwrap(),1);
+    for kind in ["comment", "entrance", "gift"] {
+        let (status, _) = host.request("POST", "/send", json!({"type":kind,"data":{"speaker":"pet","username":"操作者","session_id":format!("companion_viewer:{}", "b".repeat(64)),"content":"不能写入平台观众范围"}}));
+        assert_eq!(status, 422);
+    }
+}
+
+#[test]
+fn a_slow_song_receipt_cannot_block_polling_or_other_audience_reactions() {
+    for stage in ["music", "speech"] {
+        let mut host = Host::new();
+        host.fault_worker(&format!("public_song_{stage}"));
+        let mut profile: Value = serde_json::from_slice(&fs::read(&host.profile).unwrap()).unwrap();
+        profile["companion_events"] = json!({"enabled":true});
+        profile["game_agent"]["broadcast_tools"] = json!({"enable":true});
+        fs::write(&host.profile, serde_json::to_vec(&profile).unwrap()).unwrap();
+        host.migrate();
+        host.start();
+        host.control("resume");
+        host.wait_blocked();
+        let before = fs::read_to_string(host.root.join("operations"))
+            .unwrap()
+            .lines()
+            .filter(|s| *s == "broadcast.poll")
+            .count();
+        fs::write(
+            host.root.join("emit-followup"),
+            "synthetic public arrivals during delayed song receipt",
+        )
+        .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            let state = host.status();
+            if state["model_requests"] == 3 && state["inflight"] == false && state["pending"] == 0 {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "slow {stage} receipt blocked audience: {state}"
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
+        let ops = fs::read_to_string(host.root.join("operations")).unwrap();
+        assert!(ops.lines().filter(|s| *s == "broadcast.poll").count() >= before + 2);
+        assert_eq!(ops.lines().filter(|s| *s == "music.play").count(), 1);
+        assert_eq!(ops.lines().filter(|s| *s == "provider.complete").count(), 3);
+        assert_eq!(ops.lines().filter(|s| *s == "speech.gift").count(), 1);
+        let feed = host.request("GET", "/broadcast/status", Value::Null).1;
+        assert_eq!(feed["data"]["today"]["fish_food"], 1);
+        assert_eq!(feed["data"]["today"]["entries"], 1);
+        fs::write(
+            host.root.join("release-song"),
+            "release owned delayed fixture",
+        )
+        .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !host.root.join("song-receipt").exists()
+            || fs::read_to_string(host.root.join("operations"))
+                .unwrap()
+                .lines()
+                .filter(|s| *s == "speech.priority")
+                .count()
+                < 4
+        {
+            assert!(
+                Instant::now() < deadline,
+                "song acknowledgement did not finish"
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(host.status()["mode"], "running");
+        let ops = fs::read_to_string(host.root.join("operations")).unwrap();
+        assert_eq!(ops.lines().filter(|s| *s == "music.play").count(), 2);
+        assert_eq!(ops.lines().filter(|s| *s == "provider.complete").count(), 3);
+        host.control("pause");
+    }
+}
+
+#[test]
+fn a_delayed_song_acknowledgement_is_revoked_by_control_or_offline_without_retry() {
+    for stage in ["music", "speech"] {
+        for action in ["pause", "estop", "offline"] {
+            let mut host = Host::new();
+            host.fault_worker(&format!("public_song_{stage}"));
+            let mut profile: Value =
+                serde_json::from_slice(&fs::read(&host.profile).unwrap()).unwrap();
+            profile["companion_events"] = json!({"enabled":true});
+            profile["game_agent"]["broadcast_tools"] = json!({"enable":true});
+            fs::write(&host.profile, serde_json::to_vec(&profile).unwrap()).unwrap();
+            host.migrate();
+            host.start();
+            host.control("resume");
+            host.wait_blocked();
+            if action == "offline" {
+                fs::write(
+                    host.root.join("close-live"),
+                    "owned source finished before receipt",
+                )
+                .unwrap();
+                let deadline = Instant::now() + Duration::from_secs(2);
+                while host.status()["public_source_state"] != "waiting_live" {
+                    assert!(
+                        Instant::now() < deadline,
+                        "offline source was not observed during media wait"
+                    );
+                    thread::sleep(Duration::from_millis(10));
+                }
+            } else {
+                let started = Instant::now();
+                assert_eq!(host.control(action).0, 200);
+                assert!(
+                    started.elapsed() < Duration::from_secs(1),
+                    "media wait held operator control"
+                );
+            }
+            fs::write(
+                host.root.join("release-song"),
+                "late success from synthetic uncooperative worker",
+            )
+            .unwrap();
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while !host.root.join("song-receipt").exists() {
+                assert!(Instant::now() < deadline, "fixture receipt did not finish");
+                thread::sleep(Duration::from_millis(10));
+            }
+            if action == "offline" {
+                // Observe two more bounded poll cycles while the owned delayed
+                // receipt is released; no fresh room permits a late TTS ack.
+                let before = fs::read_to_string(host.root.join("operations"))
+                    .unwrap()
+                    .lines()
+                    .filter(|s| *s == "broadcast.poll")
+                    .count();
+                let deadline = Instant::now() + Duration::from_secs(3);
+                while fs::read_to_string(host.root.join("operations"))
+                    .unwrap()
+                    .lines()
+                    .filter(|s| *s == "broadcast.poll")
+                    .count()
+                    < before + 2
+                {
+                    assert!(Instant::now() < deadline, "offline poller stopped");
+                    thread::sleep(Duration::from_millis(10));
+                }
+            }
+            let ops = fs::read_to_string(host.root.join("operations")).unwrap();
+            assert_eq!(ops.lines().filter(|s| *s == "music.play").count(), 1);
+            assert_eq!(
+                ops.lines().filter(|s| *s == "speech.priority").count(),
+                usize::from(stage == "speech")
+            );
+            if action == "offline" {
+                assert_eq!(host.status()["mode"], "running");
+                assert_eq!(host.status()["public_source_state"], "waiting_live");
+                continue;
+            }
+            if action == "estop" {
+                host.control("reset");
+            }
+            host.control("resume");
+            fs::write(
+                host.root.join("emit-followup"),
+                "fresh public events after explicit recovery",
+            )
+            .unwrap();
+            let deadline = Instant::now() + Duration::from_secs(4);
+            loop {
+                let state = host.status();
+                if state["model_requests"] == 3
+                    && state["pending"] == 0
+                    && state["inflight"] == false
+                {
+                    break;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "recovery did not answer new audience: {state}"
+                );
+                thread::sleep(Duration::from_millis(10));
+            }
+            // An accepted-but-stale speech receipt is not shared as an answer
+            // in the new epoch, even when the fake worker ignores cancellation.
+            assert!(
+                !host
+                    .captured_bodies()
+                    .iter()
+                    .any(|body| body.to_string().contains("好，我给你找《let me go》。"))
+            );
+            let ops = fs::read_to_string(host.root.join("operations")).unwrap();
+            assert_eq!(ops.lines().filter(|s| *s == "music.play").count(), 2);
+            host.control("pause");
+        }
+    }
 }

@@ -10,6 +10,7 @@ mod game_learning;
 mod gift_queue;
 mod planning;
 mod room_context;
+mod song_lane;
 use crate::{
     broadcast::{BroadcastStore, FeedConnection, InteractionKind, ManualEvent, clock_seconds},
     completion,
@@ -61,6 +62,24 @@ struct PendingTurn {
     reply: Option<mpsc::Sender<Result<String, &'static str>>>,
 }
 impl PendingTurn {
+    fn memory_session(&self) -> String {
+        // Only the owned durable poller sets public_room. Keep the room-bound
+        // event session for provenance/batching, but a proven platform viewer
+        // retains their own actor/channel memory after the room reader restarts.
+        if !self.autonomous
+            && !self.game
+            && let Some(room) = self.public_room.as_deref()
+            && room_context::event_room(&self.session).as_deref() == Some(room)
+            && let Some(viewer) = self.session.strip_prefix(&format!("companion:{room}:"))
+            && viewer.len() == 64
+            && viewer
+                .bytes()
+                .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
+        {
+            return format!("companion_viewer:{viewer}");
+        }
+        self.session.clone()
+    }
     fn viewer_display_name(&self) -> Option<&str> {
         (!self.autonomous
             && !self.game
@@ -378,7 +397,7 @@ impl App {
         if !self.policy.check(&pending.username).allowed {
             return Err(Response::error(422, "private_display_name"));
         }
-        let scope = MemoryScope::new(actor_name(pending.actor), "live", pending.session.clone())
+        let scope = MemoryScope::new(actor_name(pending.actor), "live", pending.memory_session())
             .map_err(|_| Response::error(422, "invalid_session"))?;
         let mut core = self.core.lock().unwrap();
         let lease = core
@@ -1440,7 +1459,7 @@ impl App {
                     }
                     _ => return Response::error(422, "invalid_session"),
                 };
-                if session.starts_with("__") {
+                if session.starts_with("__") || session.starts_with("companion_viewer:") {
                     return Response::error(422, "reserved_session");
                 }
                 let mut interaction_recorded = false;
@@ -1972,5 +1991,57 @@ mod autonomy_fairness_tests {
             rotation.record(next[0], false);
             assert_eq!(rotation.candidates(), next);
         }
+    }
+}
+
+#[cfg(test)]
+mod audience_memory_tests {
+    use super::*;
+    fn turn(session: String, room: Option<String>) -> PendingTurn {
+        PendingTurn {
+            actor: Character::Pet,
+            username: "同名显示".into(),
+            session,
+            question: "你好".into(),
+            speak: true,
+            show: true,
+            autonomous: false,
+            game: false,
+            game_generation: 0,
+            public_room: room,
+            reply: None,
+        }
+    }
+    #[test]
+    fn only_an_exact_proven_viewer_key_gets_a_room_independent_memory_scope() {
+        let room = "a".repeat(64);
+        let viewer = "b".repeat(64);
+        let session = format!("companion:{room}:{viewer}");
+        assert_eq!(
+            turn(session.clone(), Some(room.clone())).memory_session(),
+            format!("companion_viewer:{viewer}")
+        );
+        assert_eq!(turn(session.clone(), None).memory_session(), session);
+        assert_eq!(
+            turn(session.clone(), Some("c".repeat(64))).memory_session(),
+            session
+        );
+        for session in [
+            format!("companion:{room}:nickname"),
+            format!("companion:{room}:{}", "B".repeat(64)),
+            format!("companion:{room}:{viewer}:extra"),
+            format!("companion_event:{room}:{viewer}"),
+        ] {
+            assert_eq!(
+                turn(session.clone(), Some(room.clone())).memory_session(),
+                session
+            );
+        }
+        let mut autonomous = turn(session.clone(), Some(room.clone()));
+        autonomous.autonomous = true;
+        assert_eq!(autonomous.memory_session(), session);
+        autonomous.autonomous = false;
+        autonomous.game = true;
+        assert_eq!(autonomous.memory_session(), session);
     }
 }
