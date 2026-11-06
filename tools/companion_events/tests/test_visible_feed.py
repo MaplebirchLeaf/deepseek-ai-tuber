@@ -89,6 +89,25 @@ def test_silent_identity_enrichment_preserves_new_sender_combo_boundary():
     assert second['events'][0]['combo_key']!=first['events'][0]['combo_key']
 
 
+@pytest.mark.parametrize('gap_quantity',[None,2])
+def test_silent_identity_enrichment_after_an_anonymous_revision_cannot_merge_proven_senders(gap_quantity):
+    f=feed();f.accept(snapshot())
+    gift=row(kind='gift',text='小心心',quantity=1,price=1);gift['viewer_key']='a'*64
+    f.accept(snapshot(gift));first=f.poll();old_combo=first['events'][0]['combo_key'];f.ack(first['batch_id'])
+    gap={key:value for key,value in gift.items() if key!='viewer_key'};gap['quantity']=gap_quantity
+    f.accept(snapshot(gap));pending=f.poll()
+    if pending['events']:
+        assert all('viewer_key' not in event for event in pending['events'])
+        f.ack(pending['batch_id'])
+    gap['viewer_key']='b'*64;f.accept(snapshot(gap))
+    assert f.poll()['events']==[]  # Current metadata cannot attach itself to the old anonymous fact.
+    if gap_quantity is None:
+        gap['quantity']=1;f.accept(snapshot(gap));assert f.poll()['events']==[]
+    gap['quantity']=3 if gap_quantity==2 else 2
+    f.accept(snapshot(gap));event=f.poll()['events'][0]
+    assert event['quantity']==1 and event['combo_key']!=old_combo and event['viewer_key']=='b'*64
+
+
 def test_unknown_units_are_not_credited_even_when_sender_identity_changes():
     f=feed();f.accept(snapshot())
     gift=row(kind='gift',text='小心心',quantity=None,price=1)
@@ -134,6 +153,75 @@ def test_unknown_gift_quantity_is_only_a_thank_you_notice_without_gift_accountin
     first=f.poll();f.ack(first['batch_id'])
     f.accept(snapshot(row(kind='gift',text='玫瑰',quantity=3,price=99)))
     assert f.poll()['events']==[]  # First known count is a baseline, not three new gifts.
+
+
+@pytest.mark.parametrize('initial_quantity',[None,1])
+def test_same_gift_body_metadata_loss_cannot_repeat_a_thank_you(initial_quantity):
+    f=feed();f.accept(snapshot())
+    gift=row(kind='gift',text='送出 小心心 x1',quantity=initial_quantity,price=1)
+    if initial_quantity is not None:gift['gift_identity']='a'*64
+    f.accept(snapshot(gift));first=f.poll();f.ack(first['batch_id'])
+    changed={**gift,'quantity':None,'value_diamonds':None};changed.pop('gift_identity',None)
+    f.accept(snapshot(changed))
+    assert f.poll()['events']==[]
+
+
+def test_unchanged_known_count_keeps_its_latest_body_for_metadata_loss_dedup():
+    f=feed();f.accept(snapshot())
+    gift=row(kind='gift',text='小心心 x1',quantity=1,price=1);gift['gift_identity']='a'*64
+    f.accept(snapshot(gift));first=f.poll();f.ack(first['batch_id'])
+    gift['text']+=' synthetic decoration';f.accept(snapshot(gift));assert f.poll()['events']==[]
+    missing={**gift,'quantity':None};missing.pop('gift_identity')
+    f.accept(snapshot(missing));assert f.poll()['events']==[]
+
+
+@pytest.mark.parametrize('boundary',['viewer','gift'])
+def test_unknown_gift_from_a_proven_new_sender_or_gift_gets_its_own_baseline(boundary):
+    f=feed();f.accept(snapshot())
+    gift=row(kind='gift',text='小心心',quantity=5,price=1)
+    gift['viewer_key']='a'*64
+    f.accept(snapshot(gift));first=f.poll();old_combo=first['events'][0]['combo_key'];f.ack(first['batch_id'])
+    changed={**gift,'quantity':None}
+    if boundary=='viewer':changed['viewer_key']='b'*64
+    else:changed['text']='玫瑰'
+    f.accept(snapshot(changed));unknown=f.poll()
+    assert len(unknown['events'])==1 and unknown['events'][0]['kind']=='comment'
+    f.ack(unknown['batch_id'])
+    changed['quantity']=1;f.accept(snapshot(changed))
+    assert f.poll()['events']==[]  # Do not backfill units from the unknown phase.
+    changed['quantity']=2;f.accept(snapshot(changed));new=f.poll()['events'][0]
+    assert new['kind']=='gift' and new['quantity']==1 and new['combo_key']!=old_combo
+    assert new['viewer_key']==changed['viewer_key']
+
+
+def test_same_proven_viewer_renaming_during_metadata_loss_does_not_restart_a_combo():
+    f=feed();f.accept(snapshot())
+    gift=row(kind='gift',text='小心心',quantity=1,price=1);gift['viewer_key']='a'*64
+    f.accept(snapshot(gift));first=f.poll();combo=first['events'][0]['combo_key'];f.ack(first['batch_id'])
+    renamed={**gift,'nickname':'更新后的展示名','quantity':None}
+    f.accept(snapshot(renamed));assert f.poll()['events']==[]
+    renamed['quantity']=2;f.accept(snapshot(renamed));new=f.poll()['events'][0]
+    assert new['combo_key']==combo and new['quantity']==2 and new['viewer_key']=='a'*64
+
+
+def test_known_counter_survives_a_catalogue_and_count_span_gap_without_losing_its_increment(monkeypatch):
+    from tools.companion_events import visible_native as native,gift_catalog
+    prices=[{'小心心':1}]
+    monkeypatch.setattr(gift_catalog,'load_prices',lambda _:prices[0])
+    config={'prefix':'/private/prefix','gift_catalog':'/private/prefix/drive_c/users/fixture/AppData/Roaming/webcast_mate/WBStore/giftStore.json'}
+    def version(count,typed):
+        item=row(kind='gift',text=f'送出 小心心 x{count}')
+        value=snapshot(item);spans=[{'kind':'name','text':'小心心'}]
+        if typed:spans.append({'kind':'count','text':f'x{count}'})
+        native.gift_values(value,config,{item['row_id']:spans})
+        return value
+    f=feed();f.accept(snapshot());f.accept(version(1,True))
+    first=f.poll();combo=first['events'][0]['combo_key'];f.ack(first['batch_id'])
+    prices[0]={};f.accept(version(2,False));unknown=f.poll()
+    assert unknown['events'][0]['kind']=='comment' and 'combo_key' not in unknown['events'][0]
+    f.ack(unknown['batch_id']);prices[0]={'小心心':1}
+    f.accept(version(2,True));confirmed=f.poll()['events']
+    assert len(confirmed)==1 and confirmed[0]['quantity']==2 and confirmed[0]['combo_key']==combo
 
 
 def test_unknown_count_cannot_be_recredited_when_structural_identity_becomes_available():
@@ -571,3 +659,57 @@ def test_queue_loss_stays_degraded_until_new_observation_boundary():
     current['live_state']='offline';f.accept(current)
     current['live_state']='live';f.accept(current)
     assert f.poll()['degraded'] is False and f.poll()['events']==[]
+
+
+def test_full_batches_survive_slow_reads_delayed_ack_and_short_identity_safe_gaps():
+    from tools.companion_events.visible_native import ReadTemporarilyUnavailable
+    now=[1000.9]
+    f=VisibleFeed(lambda:None,clock=lambda:now[0],background=False)
+    f.accept(snapshot())
+    delivered=set();counts={'comment':0,'gift':0,'entrance':0};pending=None
+    def drain():
+        nonlocal pending
+        while (batch:=validate(f.poll()))['events']:
+            assert not batch['degraded'] and len(batch['events'])<=32
+            for event in batch['events']:
+                assert event['event_id'] not in delivered
+                delivered.add(event['event_id']);counts[event['kind']]+=1
+                assert event['viewer_key'] in ('a'*64,'b'*64)
+            assert not f.ack('wrong-batch')['acknowledged']
+            assert f.poll()==batch
+            assert f.ack(batch['batch_id'])['acknowledged']
+        pending=None
+    for revision in range(1,65):
+        # A complete virtual read taking 4.9s stays inside the exact 5s gate.
+        now[0]+=4.9
+        assert f.poll()['connection']=='live'
+        rows=[]
+        for slot in range(32):
+            kind='gift' if slot%8==0 else 'entrance' if slot%8==1 else 'comment'
+            text=f'synthetic {revision}/{slot}'
+            if slot%8==2:text='点歌 synthetic song '+str(revision)
+            item=row(f'ia2:-{slot+1}',kind=kind,text=text,
+                quantity=revision if kind=='gift' else None,price=1 if kind=='gift' else None)
+            item['viewer_key']=('a' if slot%2 else 'b')*64
+            if kind=='gift':item['gift_identity']='c'*64
+            rows.append(item)
+        f.accept(snapshot(*rows))
+        batch=validate(f.poll())
+        if pending is not None:
+            assert batch['batch_id']==pending['batch_id'] and batch['events']==pending['events']
+        else:pending=batch
+        if revision in (16,32):
+            heartbeat=batch['heartbeat_at']
+            if revision==16:f.accept(snapshot(*rows,live='unknown'))
+            else:f._failed_read(ReadTemporarilyUnavailable('native_timeout','a'*64))
+            assert f.poll()['events']==[] and f.poll()['heartbeat_at']==heartbeat
+            now[0]+=.1
+            f.accept(snapshot(*rows))
+            restored=f.poll()
+            assert restored['batch_id']==pending['batch_id'] and restored['events']==pending['events']
+        assert len(f._queue)<=128
+        if revision%4==0:drain()
+    drain()
+    assert counts=={'comment':1536,'gift':256,'entrance':256}
+    assert len(delivered)==2048 and f._queue==[] and len(f.reader._seen)==32
+    assert len(f._gift_tracks)==4 and f.poll()['degraded'] is False

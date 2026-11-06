@@ -43,7 +43,7 @@ static void IServiceProvider_Release(IServiceProvider *value) { assert(value==&s
 static ULONG release(VisibleDomNode *node) { (void)node;doms_released++;return 1; }
 static HRESULT node_info(VisibleDomNode *node,BSTR *tag,SHORT *ns,BSTR *value,UINT *children,UINT *unique,USHORT *type) {
     (void)node;*tag=string(mode==2?u"span":u"a");*ns=0;*value=string(u"discarded value");
-    *children=1;*unique=17;*type=1;return S_OK;
+    *children=1;*unique=17;*type=1;return mode==9?E_FAIL:S_OK;
 }
 static HRESULT attributes(VisibleDomNode *node,USHORT limit,BSTR *names,SHORT *ns,BSTR *values,USHORT *count) {
     (void)node;assert(limit==32);attribute_calls++;
@@ -57,7 +57,9 @@ static const struct VisibleDomVtbl vtable={NULL,NULL,release,node_info,attribute
 static VisibleDomNode node={&vtable};
 static HRESULT IServiceProvider_QueryService(IServiceProvider *value,REFIID sid,REFIID iid,void **out) {
     assert(value==&service);assert(sid==&ACC);assert(iid==&VISIBLE_DOM_NODE);queries++;
-    *out=&node;doms_acquired++;return S_OK;
+    *out=mode==10?NULL:&node;
+    if(*out)doms_acquired++;
+    return mode==10?E_FAIL:S_OK;
 }
 int main(void) {
     IAccessible anchor={0};char output[21];HRESULT query=E_FAIL,provided=E_FAIL;
@@ -67,10 +69,10 @@ int main(void) {
     assert(visible_viewer_uid(&anchor,output));assert(!strcmp(output,"18446744073709551615"));
     assert(visible_uid_last_failure==0);
     assert(allocated==released);
-    for(mode=1;mode<=8;mode++) {
+    for(mode=1;mode<=10;mode++) {
         memset(output,'x',sizeof(output));
         assert(!visible_viewer_uid(&anchor,output));
-        const unsigned expected[]={0,1,3,5,4,6,6,6,4};
+        const unsigned expected[]={0,1,3,5,4,6,6,6,4,2,1};
         assert(visible_uid_last_failure==expected[mode]);
         for(unsigned i=0;i<sizeof(output);i++)assert(output[i]==0);
         assert(allocated==released);

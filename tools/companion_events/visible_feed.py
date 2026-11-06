@@ -43,6 +43,12 @@ class VisibleFeed:
         identity = 'rtf:'+row['gift_identity'] if 'gift_identity' in row else 'body:'+row['text']
         return row['nickname'].strip(' :：\t\r\n'), identity
 
+    @classmethod
+    def _gift_track(cls, row, count, generation=0):
+        return {'base':count,'last':count,'generation':generation,
+            'signature':cls._gift_signature(row),'viewer_key':row.get('viewer_key'),
+            'body_hash':digest(row['text'])}
+
     def _disconnect(self):
         # Caller holds _lock. A hard identity/protocol failure, explicit offline
         # boundary or expired uncertainty invalidates the old observation.
@@ -89,8 +95,7 @@ class VisibleFeed:
                 self._queue.clear()
                 self._pending = None
                 self._lost_rows = False
-                self._gift_tracks = {row['row_id']:{'base':row['quantity'], 'last':row['quantity'], 'generation':0,
-                    'signature':self._gift_signature(row),'viewer_key':row.get('viewer_key')}
+                self._gift_tracks = {row['row_id']:self._gift_track(row,row['quantity'])
                     for row in snapshot['rows'] if row['kind']=='gift'}
                 self._room = digest('companion-visible-session-v1', self.reader.observer_session,
                                     snapshot['identity'], str(self._sequence))
@@ -122,10 +127,25 @@ class VisibleFeed:
                         continue
                 if row['kind'] == 'gift':
                     quantity = row['quantity']
+                    body_hash=digest(row['text'])
                     if quantity is None:
-                        if len(self._gift_tracks)<4096:
-                            self._gift_tracks.setdefault(row['row_id'],{'base':None,'last':None,'generation':0,
-                                'signature':self._gift_signature(row),'viewer_key':row.get('viewer_key')})
+                        track=self._gift_tracks.get(row['row_id'])
+                        signature=self._gift_signature(row)
+                        if track is None:
+                            if len(self._gift_tracks)<4096:
+                                self._gift_tracks[row['row_id']]=self._gift_track(row,None)
+                        else:
+                            viewer=row.get('viewer_key')
+                            different_viewer=viewer and track.get('viewer_key') and viewer!=track['viewer_key']
+                            same_body=track['body_hash']==body_hash
+                            same_sender=(track['signature'][0]==signature[0]
+                                or viewer and viewer==track.get('viewer_key'))
+                            if different_viewer or track['signature']!=signature and not (same_body and same_sender):
+                                self._gift_tracks[row['row_id']]=self._gift_track(row,None,track['generation']+1)
+                            elif same_body and same_sender:
+                                continue  # Missing metadata is not a second gift or thank-you.
+                            else:
+                                track['body_hash']=body_hash
                         # This is a visible gift notice, not a known number of gift units.
                         # Route a thank-you without creating gift/price ledger facts.
                         event['kind'] = 'comment'
@@ -142,11 +162,16 @@ class VisibleFeed:
                             if len(self._gift_tracks)>=4096:
                                 self._degraded = True
                                 continue
-                            track = self._gift_tracks[row['row_id']] = {'base':0,'last':0,'generation':0,
-                                'signature':self._gift_signature(row),'viewer_key':row.get('viewer_key')}
+                            track = self._gift_tracks[row['row_id']] = self._gift_track(row,0)
                         signature = self._gift_signature(row)
                         viewer=row.get('viewer_key')
                         different_viewer=viewer and track.get('viewer_key') and viewer!=track['viewer_key']
+                        if (track['last'] is not None and not different_viewer
+                                and track['body_hash']==body_hash
+                                and (track['signature'][0]==signature[0] or viewer and viewer==track.get('viewer_key'))):
+                            # A proven unchanged visible fact can gain/lose a
+                            # structural identity without becoming a new combo.
+                            track['signature']=signature
                         if track['last'] is None:
                             # An unknown count cannot become new units merely
                             # because a later RTF snapshot proves its identity.
@@ -157,12 +182,14 @@ class VisibleFeed:
                             track['generation'] += 1
                             track['signature'] = signature
                         elif quantity==track['last']:
+                            track['body_hash']=body_hash
                             continue  # Representation/price metadata is not new gift units.
                         if viewer:
                             track['viewer_key']=viewer
                         if track['base'] is None:
                             track['base'] = quantity  # No known baseline: never credit its old units.
                         track['last'] = quantity
+                        track['body_hash']=body_hash
                         event['quantity'] = quantity-track['base']
                         if event['quantity']<=0:
                             continue
@@ -183,7 +210,14 @@ class VisibleFeed:
                 if row['kind']=='gift' and row.get('viewer_key'):
                     track=self._gift_tracks.get(row['row_id'])
                     if track is not None:
-                        track['viewer_key']=row['viewer_key']
+                        if track.get('viewer_key') and track['viewer_key']!=row['viewer_key']:
+                            # A new proven sender may arrive only as metadata
+                            # after an anonymous revision. Do not attach their
+                            # identity to that fact or inherit the old combo.
+                            self._gift_tracks[row['row_id']]=self._gift_track(
+                                row,row['quantity'],track['generation']+1)
+                        else:
+                            track['viewer_key']=row['viewer_key']
 
     def _watch(self):
         while not self._stop.is_set():

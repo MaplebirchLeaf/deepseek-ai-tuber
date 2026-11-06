@@ -210,10 +210,11 @@ def gift_values(snapshot, config, spans=None):
             if type(price) is int and 1<=price<=1_000_000_000 and row['value_diamonds'] is None:
                 row['value_diamonds'] = price
         shape=_system_gift_shape(row)
-        if (shape is not None and row.get('quantity')==shape[0]
+        if (shape is not None and row.get('quantity') in (None,shape[0])
                 and (not names or shape[3] in names)):
             # The same complete template keeps its identity when AX exposes
             # or drops a count span, or the optional catalogue becomes stale.
+            # This hash proves no quantity or price; unknown units stay None.
             row['gift_identity']=shape[1]
             if not row['nickname'].strip(' :：\t\r\n'):
                 row['nickname']=shape[2]
