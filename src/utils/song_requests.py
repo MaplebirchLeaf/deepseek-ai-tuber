@@ -164,7 +164,7 @@ class SongRequests:
                 item = self.pending.pop(0) if self.pending else None
                 if item is None and self._daily_enabled() and not self.recommendations_stopped and epoch is not None:
                     state, daily = self.audio.song_status(), self.daily.status()
-                    if (state['available'] and not state['playing'] and not state['queued_count']
+                    if (state['available'] and not state['playing'] and not state.get('preparing') and not state['queued_count']
                             and not daily['retry_seconds'] and not daily['blocked_today']):
                         label='热歌榜' if getattr(self.daily,'source','daily')=='popular' else '每日推荐'
                         item = {'keyword':label, 'username':label, 'cancelled':False,
@@ -197,9 +197,6 @@ class SongRequests:
                     with self.lock:
                         if not self.closed and not item['cancelled'] and item['epoch']==self._runtime_epoch():
                             if not self.audio.song_status()['available']: raise ValueError('独立歌曲通道暂不可用，未打断聊天。')
-                            if item['origin']=='request':
-                                prioritize = getattr(self.audio, 'prioritize_requested_song', None)
-                                if prioritize is not None: prioritize()
                             message = build(self.config, 'song', item['username'], path, song_title=title)
                             message['song_origin'] = item['origin']
                             result = self.audio.audio_synthesis(message)

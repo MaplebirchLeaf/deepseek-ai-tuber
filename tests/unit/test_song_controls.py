@@ -30,6 +30,7 @@ class SilentStream:
     def play(self, prepared_sound=None):
         self.volume_at_play = self.volumes[-1] if self.volumes else None
         self.played.append(self.loaded[-1])
+        return 'silent-playback'
 
     def init(self):
         pass
@@ -82,7 +83,7 @@ def audio(monkeypatch, tmp_path):
 
 
 def test_status_covers_all_song_stages_without_exposing_paths(audio):
-    Audio.song_current = song("正在播放")
+    Audio.song_current = song("正在播放", _song_started=True)
     Audio.song_playing = True
     Audio.song_queue = [song("下一首")]
     Audio.voice_tmp_path_queue = [{"type": "comment", "voice_path": "/private/chat.wav"}, song("待播放")]
@@ -90,7 +91,7 @@ def test_status_covers_all_song_stages_without_exposing_paths(audio):
 
     state = audio.song_status()
     assert state == {"available": True, "mode": "overlap", "playing": True,
-                     "stopping": False, "current_title": "正在播放",
+                     "preparing": False, "stopping": False, "current_title": "正在播放",
                      "queued_titles": ["下一首", "待播放", "待调度"], "queued_count": 3,
                      "current_source": "request", "queued_requests": 3,
                      "queue_limit": 5}
@@ -111,6 +112,109 @@ def test_requested_song_only_replaces_recommendations_without_touching_speech(au
     assert Audio.message_queue == [{'type':'comment','content':'等着回复'}]
     assert Audio.mixer_normal.busy and Audio.mixer_normal.stops == 0
     assert Audio.mixer_song.fades == [300]
+
+
+@pytest.mark.parametrize('origin', ['recommendation', 'request'])
+def test_ready_request_interrupts_current_music_and_goes_first_without_touching_speech(audio, origin):
+    current = song('正在播', song_origin=origin)
+    queued = song('之前排队', song_origin='request')
+    Audio.song_current, Audio.song_playing = current, True
+    Audio.song_queue = [song('待播推荐', song_origin='recommendation'), queued]
+    speech = {'type': 'comment', 'voice_path': 'pet.wav', 'speaker': 'pet'}
+    Audio.voice_tmp_path_queue = [speech]
+    Audio.message_queue = [{'type': 'comment', 'content': '下一条回复'}]
+    Audio.mixer_normal.busy = True
+    requested = song('新插播', song_origin='request')
+
+    assert audio._enqueue_song(requested)['code'] == 200
+
+    assert current.get('_song_cancelled') is True
+    assert Audio.song_queue == [requested, queued]
+    assert Audio.mixer_song.fades == [300]
+    assert Audio.voice_tmp_path_queue == [speech]
+    assert Audio.message_queue == [{'type': 'comment', 'content': '下一条回复'}]
+    assert Audio.mixer_normal.busy and Audio.mixer_normal.stops == 0
+
+
+def test_rejected_request_does_not_cancel_current_song_or_drop_any_waiting_song(audio):
+    audio.config.config['choose_song']['queue_limit'] = 1
+    current, queued = song('继续播放', song_origin='request'), song('已排队', song_origin='request')
+    Audio.song_current, Audio.song_playing = current, True
+    Audio.song_queue = [queued]
+    assert audio._enqueue_song(song('队列已满', song_origin='request'))['code'] != 200
+    assert not current.get('_song_cancelled') and Audio.song_queue == [queued]
+    assert Audio.mixer_song.fades == []
+
+
+def test_recommendations_do_not_use_up_the_requested_song_queue(audio):
+    audio.config.config['choose_song']['queue_limit'] = 1
+    Audio.song_queue = [song('自动推荐', song_origin='recommendation')]
+    requested = song('新插播', song_origin='request')
+    assert audio._enqueue_song(requested)['code'] == 200
+    assert Audio.song_queue == [requested]
+
+
+def test_background_resume_does_not_interrupt_the_current_requested_song(audio):
+    current = song('新点歌', song_origin='request')
+    queued = song('待播', song_origin='request')
+    resumed = song('旧曲续播', song_origin='request', resumed=True)
+    Audio.song_current, Audio.song_playing = current, True
+    Audio.song_queue = [queued]
+    assert audio._enqueue_song(resumed)['code'] == 200
+    assert not current.get('_song_cancelled') and Audio.mixer_song.fades == []
+    assert Audio.song_queue == [queued, resumed]
+
+
+def test_loading_song_is_preparing_until_playback_has_actually_started(audio):
+    phases = []
+    Audio.mixer_song.on_load = lambda: phases.append(audio.song_status())
+    audio.song_playback_result = lambda _message, started: phases.append(audio.song_status()) if started else None
+    audio._play_song(song('本地曲', song_origin='request'))
+    assert phases[0]['preparing'] is True and phases[0]['playing'] is False
+    assert phases[1]['preparing'] is False and phases[1]['playing'] is True
+
+
+def test_rejected_stream_start_is_not_reported_as_playing(audio):
+    Audio.mixer_song.play = lambda **_: None
+    results = []
+    audio.song_playback_result = lambda _message, started: results.append(started)
+    audio._play_song(song('未开始', song_origin='request'))
+    assert results == [False]
+    assert not audio.song_status()['playing'] and not audio.song_status()['preparing']
+
+
+@pytest.mark.parametrize('fails', [False, True])
+def test_request_keeps_current_music_until_resolution_succeeds(audio, fails):
+    from utils.netease_music import NeteaseError
+    from utils.song_requests import SongRequests
+    entered, release = threading.Event(), threading.Event()
+    audio.config.config['audio_synthesis_type'] = 'test_tone'
+    audio.config.config['choose_song'].update(enable=True, request_cooldown=0)
+    current = song('原曲', song_origin='request', _song_started=True)
+    Audio.song_current, Audio.song_playing = current, True
+    Audio.mixer_song.busy = Audio.mixer_normal.busy = True
+    def resolve(*_):
+        entered.set()
+        assert release.wait(2)
+        if fails:
+            raise NeteaseError('这首暂无完整播放权限。')
+        return '/tmp/insert.mp3', '新插播'
+    service = SongRequests(audio.config, audio, resolver=resolve)
+    try:
+        service.request('新插播', '观众')
+        assert entered.wait(1)
+        status = service.status()
+        assert status['resolving'] == '新插播' and status['current_title'] == '原曲'
+        assert status['playing'] and not current.get('_song_cancelled')
+        release.set()
+        service.worker.join(2)
+        assert not service.worker.is_alive()
+        assert bool(current.get('_song_cancelled')) is not fails
+        assert audio.song_status()['queued_titles'] == ([] if fails else ['新插播'])
+        assert Audio.mixer_normal.busy and Audio.mixer_normal.stops == 0
+    finally:
+        release.set()
+        service.close()
 
 
 @pytest.mark.parametrize("overlap", [True, False])

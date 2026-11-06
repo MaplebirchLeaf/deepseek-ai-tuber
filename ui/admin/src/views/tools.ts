@@ -23,7 +23,11 @@ export function toolsPage(ctx: Context): HTMLElement {
     try {
       const value = object(await api('/api/music/status'));
       if (!current.isConnected) return;
-      current.textContent = value.current_title ? `正在播放：${string(value.current_title)}` : value.resolving ? `正在获取：${string(value.resolving)}` : value.cancelling ? '正在等待取消请求结束' : '当前没有播放歌曲';
+      const title = string(value.current_title);
+      current.textContent = value.stopping || value.cancelling ? '正在切换歌曲…'
+        : value.playing === true && title ? `正在播放：${title}`
+        : value.preparing === true && title ? `正在准备：${title}`
+        : value.resolving ? `正在获取：${string(value.resolving)}` : '当前没有播放歌曲';
       const waiting = [...array(value.queued_titles), ...array(value.pending_requests)].map(value => string(value));
       queue.textContent = waiting.length ? `歌曲队列\n${waiting.map((title, index) => `${index + 1}. ${title}`).join('\n')}` : '歌曲队列：空';
       const daily = object(value.recommendations);
@@ -41,7 +45,7 @@ export function toolsPage(ctx: Context): HTMLElement {
     if (result !== undefined) {if (action === 'request') keyword.input.value = ''; await refreshMusic();}
   }
   music.append(current, queue, recommendationStatus, musicError, keyword.wrapper,
-    row(button('加入歌曲队列', () => control('request'), 'primary'), button('下一首', () => control('skip')), button('停止歌曲并清空队列', () => control('stop')), button('刷新歌曲状态', refreshMusic)));
+    row(button('点播这首', () => control('request'), 'primary'), button('下一首', () => control('skip')), button('停止歌曲并清空队列', () => control('stop')), button('刷新歌曲状态', refreshMusic)));
   const settings = el('details'); settings.append(el('summary', '', '点歌与音乐工具设置'));
   settings.append(grid(bound(ctx, '启用点歌', ['choose_song', 'enable'], {kind: 'checkbox'}),
     bound(ctx, '无人点歌时自动播放', ['choose_song', 'daily_recommendations', 'enabled'], {kind: 'checkbox', fallback: false,

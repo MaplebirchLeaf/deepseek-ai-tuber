@@ -59,6 +59,23 @@ def test_popular_uses_its_own_public_label_without_changing_the_shared_player():
     finally:service.close()
 
 
+def test_recommendations_wait_while_a_requested_song_is_decoding(monkeypatch):
+    service, played, daily, state = setup(lambda *_: pytest.fail('song is already preparing'))
+    state.update(preparing=True, playing=False)
+    waiting = threading.Event()
+    original_wait = service.wake.wait
+    def idle(timeout):
+        waiting.set()
+        return original_wait(timeout)
+    monkeypatch.setattr(service.wake, 'wait', idle)
+    service.start()
+    try:
+        assert waiting.wait(1)
+        assert not played and daily.calls == 0
+    finally:
+        service.close()
+
+
 def test_viewer_requests_discard_inflight_recommendation_and_keep_fifo():
     entered,release=threading.Event(),threading.Event()
     def resolve(*_):entered.set();assert release.wait(1);return '/tmp/recommend.mp3','推荐曲'

@@ -2072,7 +2072,14 @@ class Audio:
             if rejected:
                 self._drop_temp_files([data_json])
                 return rejected
-            Audio.song_queue.append(data_json)
+            if data_json.get('song_origin') == 'request' and not data_json.get('resumed'):
+                # Only a ready, admitted clip may interrupt music. Keep chat and
+                # older requested clips; replace recommendations and the current song.
+                self.prioritize_requested_song()
+                self._cancel_current_song(300)
+                Audio.song_queue.insert(0, data_json)
+            else:
+                Audio.song_queue.append(data_json)
             Audio.song_queue_cond.notify()
             return {"code": 200, "msg": "歌曲已加入播放队列"}
 
@@ -2091,7 +2098,10 @@ class Audio:
     def _admit_song(self, item):
         """首次入队计数，队列间转移保留代数；清空前已出队的歌不能再次入队。"""
         if "_song_queue_epoch" not in item:
-            if len(self._pending_songs()) >= self._song_queue_limit():
+            pending = self._pending_songs()
+            if item.get('song_origin') == 'request':
+                pending = [song for song in pending if song.get('song_origin') != 'recommendation']
+            if len(pending) >= self._song_queue_limit():
                 return {"code": 1, "msg": "歌曲等待队列已满"}
             item["_song_queue_epoch"] = Audio.song_queue_epoch
         if item["_song_queue_epoch"] != Audio.song_queue_epoch or item.get("_song_cancelled"):
@@ -2121,7 +2131,8 @@ class Audio:
                 mode = "unavailable"
             titles = [self._song_display_title(item) for item in self._pending_songs()]
             return {"available": available, "mode": mode,
-                    "playing": bool(Audio.song_current or Audio.song_playing or Audio.normal_playing_song),
+                    "playing": bool((Audio.song_current or {}).get('_song_started') or Audio.normal_playing_song),
+                    "preparing": bool(Audio.song_current and not Audio.song_current.get('_song_started')),
                     "stopping": bool(Audio.song_current and Audio.song_current.get("_song_cancelled")),
                     "current_title": self._song_display_title(Audio.song_current),
                     "current_source": (Audio.song_current or {}).get("song_origin", "request"),
@@ -2302,7 +2313,11 @@ class Audio:
                         return
                     stream.init()
                     stream.set_volume(volume)
-                    stream.play(prepared_sound=prepared_sound)
+                    playback_id = stream.play(prepared_sound=prepared_sound)
+                    data_json['_song_started'] = bool(playback_id)
+            if not playback_id:
+                self._song_playback_result(data_json, False)
+                return
             self._song_playback_result(data_json, True)
             started = time.monotonic()
 
