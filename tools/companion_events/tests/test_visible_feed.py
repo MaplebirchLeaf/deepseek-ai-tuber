@@ -34,6 +34,73 @@ def test_first_snapshot_seeds_history_then_new_public_row_uses_poll_ack_contract
     f.close()
 
 
+def test_proven_identity_reaches_all_typed_events_and_song_request_without_raw_id():
+    f=feed();f.accept(snapshot())
+    rows=[row('ia2:-1',text='点歌 let me go'),row('ia2:-2',kind='gift',text='小心心',quantity=1,price=1),
+          row('ia2:-3',kind='entrance',text='来了')]
+    for item in rows:item['viewer_key']='b'*64
+    f.accept(snapshot(*rows));batch=validate(f.poll())
+    assert [e['kind'] for e in batch['events']]==['comment','gift','entrance']
+    assert all(e['viewer_key']=='b'*64 for e in batch['events'])
+    assert all('viewer_uid' not in e for e in batch['events'])
+    assert f.poll()==batch
+    assert f.ack(batch['batch_id'])=={'acknowledged':True}
+
+
+def test_identity_enrichment_and_dropout_cannot_recredit_gifts():
+    f=feed();f.accept(snapshot())
+    gift=row(kind='gift',text='小心心',quantity=1,price=1)
+    f.accept(snapshot(gift));first=f.poll();f.ack(first['batch_id'])
+    gift['viewer_key']='a'*64
+    f.accept(snapshot(gift));assert not f.poll()['events']
+    del gift['viewer_key']
+    f.accept(snapshot(gift));assert not f.poll()['events']
+    gift['quantity']=2
+    f.accept(snapshot(gift));second=f.poll()
+    assert second['events'][0]['quantity']==2
+    assert 'viewer_key' not in second['events'][0]
+    assert second['events'][0]['combo_key']==first['events'][0]['combo_key']
+    f.ack(second['batch_id'])
+    gift['viewer_key']='a'*64
+    f.accept(snapshot(gift));assert not f.poll()['events']
+
+
+def test_different_proven_gift_senders_with_same_nickname_get_different_combos():
+    f=feed();f.accept(snapshot())
+    gift=row(kind='gift',text='小心心',quantity=1,price=1)
+    gift['viewer_key']='a'*64
+    f.accept(snapshot(gift));first=f.poll();f.ack(first['batch_id'])
+    gift['viewer_key']='b'*64
+    f.accept(snapshot(gift));second=f.poll()
+    assert second['events'][0]['combo_key']!=first['events'][0]['combo_key']
+    assert second['events'][0]['quantity']==1
+    assert second['events'][0]['viewer_key']=='b'*64
+
+
+def test_silent_identity_enrichment_preserves_new_sender_combo_boundary():
+    f=feed();f.accept(snapshot())
+    gift=row(kind='gift',text='小心心',quantity=1,price=1)
+    f.accept(snapshot(gift));first=f.poll();f.ack(first['batch_id'])
+    gift['viewer_key']='a'*64
+    f.accept(snapshot(gift));assert not f.poll()['events']
+    gift['viewer_key']='b'*64
+    f.accept(snapshot(gift));second=f.poll()
+    assert second['events'][0]['quantity']==1
+    assert second['events'][0]['combo_key']!=first['events'][0]['combo_key']
+
+
+def test_unknown_units_are_not_credited_even_when_sender_identity_changes():
+    f=feed();f.accept(snapshot())
+    gift=row(kind='gift',text='小心心',quantity=None,price=1)
+    gift['viewer_key']='a'*64
+    f.accept(snapshot(gift));first=f.poll();f.ack(first['batch_id'])
+    gift.update(quantity=4,viewer_key='b'*64)
+    f.accept(snapshot(gift));assert not f.poll()['events']
+    gift['quantity']=5
+    f.accept(snapshot(gift));event=f.poll()['events'][0]
+    assert event['quantity']==1 and event['viewer_key']=='b'*64
+
+
 def test_offline_unknown_self_and_identity_boundaries_never_import_history():
     f=feed();f.accept(snapshot(live='offline'))
     assert f.poll()['connection']=='waiting_live'

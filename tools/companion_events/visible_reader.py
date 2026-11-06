@@ -1,4 +1,4 @@
-"""Project verified, visible Companion rows; no platform IDs or native I/O here.
+"""Project verified visible Companion rows; no raw platform IDs or native I/O.
 
 The native adapter owns HWND/process/hash/lock checks and public DOM isolation.
 This projector never authenticates an arbitrary JSON producer by its fields.
@@ -22,9 +22,14 @@ class VisibleReader:
 
     @staticmethod
     def _row_key(row):
-        fingerprint = hashlib.sha256(json.dumps(row, ensure_ascii=False, sort_keys=True,
+        # Optional identity metadata becoming available is not a new message.
+        # Keep it separate so a transient missing field neither repeats a gift
+        # nor makes a nickname an identity. Two proven different senders still
+        # distinguish a recycled UI row, even when its visible text is equal.
+        content = {key:value for key,value in row.items() if key!='viewer_key'}
+        fingerprint = hashlib.sha256(json.dumps(content, ensure_ascii=False, sort_keys=True,
                                                separators=(',', ':')).encode()).hexdigest()
-        return row['row_id'], fingerprint
+        return row['row_id'], (fingerprint,row.get('viewer_key'))
 
     @staticmethod
     def _validate(snapshot):
@@ -48,7 +53,7 @@ class VisibleReader:
             raise ValueError('invalid_visible_rows')
         ids = set()
         for row in rows:
-            if (type(row) is not dict or set(row)-{'gift_identity'} != {'row_id', 'kind', 'nickname', 'text', 'quantity', 'self', 'value_diamonds'}
+            if (type(row) is not dict or set(row)-{'gift_identity','viewer_key'} != {'row_id', 'kind', 'nickname', 'text', 'quantity', 'self', 'value_diamonds'}
                     or type(row['row_id']) is not str or not re.fullmatch(r'ia2:-?[1-9][0-9]{0,18}', row['row_id'])
                     or row['row_id'] in ids or row['kind'] not in ('comment', 'gift', 'entrance', 'notice')
                     or row['self'] is not None and type(row['self']) is not bool
@@ -61,6 +66,9 @@ class VisibleReader:
             if ('gift_identity' in row and (row['kind']!='gift' or type(row['gift_identity']) is not str
                     or not re.fullmatch('[a-f0-9]{64}',row['gift_identity']))):
                 raise ValueError('invalid_visible_gift_identity')
+            if ('viewer_key' in row and (row['kind']=='notice' or type(row['viewer_key']) is not str
+                    or not re.fullmatch('[a-f0-9]{64}',row['viewer_key']))):
+                raise ValueError('invalid_visible_viewer_identity')
             if (row['kind'] == 'gift' and 'gifts' not in panels
                     or row['kind'] != 'gift' and 'comments' not in panels):
                 raise ValueError('row_outside_verified_panel')
@@ -83,14 +91,23 @@ class VisibleReader:
         events = []
         if not baseline and snapshot['live_state'] == 'live':
             for row in snapshot['rows']:
-                row_id, fingerprint = self._row_key(row)
-                if self._seen.get(row_id) == fingerprint or not row['text'].strip():
+                row_id, (fingerprint,viewer) = self._row_key(row)
+                previous = self._seen.get(row_id)
+                same_content = previous is not None and previous[0]==fingerprint
+                different_viewer = previous is not None and previous[1] and viewer and previous[1]!=viewer
+                if (same_content and not different_viewer) or not row['text'].strip():
                     continue
                 self._revision += 1
                 local_id = hashlib.sha256((self.observer_session + '\0' + snapshot['identity']
                                            + '\0' + row_id + '\0' + str(self._revision) + '\0' + fingerprint).encode()).hexdigest()
                 events.append({**row, 'source': 'companion_visible_ui', 'local_id': 'visible:' + local_id})
         self._boundary = boundary
+        for row_id,(fingerprint,viewer) in keys.items():
+            previous=self._seen.get(row_id)
+            if not viewer and previous is not None and previous[0]==fingerprint:
+                # Retain only dedup evidence. Events above always use the
+                # current row and never acquire a previously observed key.
+                keys[row_id]=(fingerprint,previous[1])
         self._seen.update(keys)
         if len(self._seen) > 4096:
             # Retain current visible revisions; the queue owns delivery/ACK.

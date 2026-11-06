@@ -448,7 +448,7 @@ def test_actual_c_cached_path_requires_public_ancestors_and_exact_root(tmp_path)
     source=Path(native.__file__).with_suffix('.c').read_text()
     flags=source[source.index('enum { CHAT='):source.index('static const WCHAR *CLASS_NAMES')]
     start=source.index('static int cached_public_path(')
-    logic=source[start:source.index('/* Revalidate the node itself',start)]
+    logic=source[start:source.index('\nstatic ',start+1)]
     harness=r'''
 #include <stdint.h>
 #include <stddef.h>
@@ -938,6 +938,9 @@ def test_actual_c_control_probe_is_bounded_scoped_and_transition_safe_without_te
 #include <stddef.h>
 #include <stdint.h>
 typedef int LONG;typedef int HRESULT;typedef struct {int tag;} IAccessible;
+typedef unsigned long long ULONGLONG;
+static unsigned control_checks;static ULONGLONG control_ms;
+static ULONGLONG GetTickCount64(void){static ULONGLONG ticks;return ticks++;}
 typedef struct {int vt;IAccessible *dispatch;} VARIANT;
 #define VT_DISPATCH 9
 #define V_VT(v) ((v)->vt)
@@ -1053,6 +1056,8 @@ static IAccessible primary=1, alternate=2;
 static void *root=(void*)123;
 static int ACC, state_only, alive=1, fallback_available=1;
 static unsigned phase_nodes, main_fallback_attempted, main_fallback_nodes;
+typedef unsigned long long ULONGLONG;static ULONGLONG discovery_ms;
+static ULONGLONG GetTickCount64(void){static ULONGLONG ticks;return ticks++;}
 static IAccessible *control_ref, *panel_refs[2];
 static unsigned primary_nodes=19, alternate_nodes=55, roots_requested, releases;
 static int fill_primary, wrong_request;
@@ -1065,8 +1070,8 @@ static int AccessibleObjectFromWindow(void *window,int object,void *iid,void **r
     return fallback_available ? 0 : -1;
 }
 static void IAccessible_Release(IAccessible *value) {if(value==&alternate)releases++;}
-static void scan(IAccessible *value,unsigned depth,int inherited,void *row,void *span) {
-    (void)depth;(void)inherited;(void)row;(void)span;
+static void scan(IAccessible *value,unsigned depth,int inherited,void *row,void *span,IAccessible *parent) {
+    (void)depth;(void)inherited;(void)row;(void)span;(void)parent;
     phase_nodes+=value==&primary ? primary_nodes : alternate_nodes;
     if(value==&alternate || fill_primary) {
         control_ref=&alternate;panel_refs[0]=panel_refs[1]=&alternate;

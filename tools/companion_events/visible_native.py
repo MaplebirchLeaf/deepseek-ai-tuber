@@ -176,7 +176,16 @@ def gift_values(snapshot, config, spans=None):
 def _envelope(raw):
     if len(raw) > 1024 * 1024:
         raise ReaderRejected('native_output_limit')
-    frames = [json.loads(line) for line in raw.splitlines()]
+    def unique(pairs):
+        value = {}
+        for key, item in pairs:
+            if key in value:
+                raise ReaderRejected('duplicate_native_field')
+            value[key] = item
+        return value
+    frames = [json.loads(line, object_pairs_hook=unique) for line in raw.splitlines()]
+    if not frames or any(type(frame) is not dict for frame in frames):
+        raise ReaderRejected('invalid_native_frame')
     identities = [item['identity'] for item in frames if set(item) == {'identity'}]
     summaries = [item['summary'] for item in frames if set(item) == {'summary'}]
     if len(identities) != 1 or len(summaries) != 1 or frames[-1] != {'summary': summaries[0]}:
@@ -191,7 +200,7 @@ def _envelope(raw):
 
 PROGRESS_STEPS = {'unknown','object','cache_lookup','metadata','state','role','name',
     'childcount','children','child_query','clear_children','release_child','control_before','control_after',
-    'release_control','uninitialize','verify_target','summary','parent','trace_limit'}
+    'release_control','uninitialize','verify_target','summary','parent','trace_limit','viewer_id'}
 
 
 def fixed_progress(value):
@@ -232,7 +241,8 @@ def timeout_summary_count(raw):
     counts={'nodes','ia2_objects','attrs_objects','public_panels','private_skipped','scoped_name_reads',
         'control_groups','control_buttons','control_cache_hit','truncated','discovery_nodes','public_nodes',
         'discovery_cuts','public_cuts','incomplete_rows','tail_windows','rows_emitted','row_quota_per_panel',
-        'cache_hits','main_fallback_attempted','main_fallback_nodes'}
+        'cache_hits','main_fallback_attempted','main_fallback_nodes','control_checks',
+        'control_ms','cache_ms','discovery_ms','public_ms'}
     flags={'state_only','comments_empty','gifts_empty','start_button','end_button','control_verified',
         'target_verified','verified','deadline_exhausted'}
     required={'nodes','start_button','end_button','control_verified','verified','live_state_source'}
@@ -334,6 +344,48 @@ def _control_state(summary, control):
     return live
 
 
+def public_native_row(value):
+    """Discard the raw sender attribute before it reaches feed/memory/logging.
+
+    C obtains this only from the immediate sender anchor in an owned, visible,
+    typed public row. Neither a prehashed field nor nickname/text can supply it.
+    Older helpers remain valid and simply cannot establish a durable identity.
+    """
+    required = {'row_id','kind','nickname','text','quantity','self','value_diamonds'}
+    if type(value) is not dict or set(value)-{'viewer_uid'} != required:
+        raise ReaderRejected('invalid_native_row')
+    row = dict(value)
+    if 'viewer_uid' in row:
+        uid = row.pop('viewer_uid')
+        if (row['kind'] not in ('comment','gift','entrance') or type(uid) is not str
+                or not re.fullmatch('[1-9][0-9]{0,19}', uid)):
+            raise ReaderRejected('invalid_native_viewer_identity')
+        row['viewer_key'] = hashlib.sha256(('douyin-viewer\0'+uid).encode()).hexdigest()
+    return row
+
+
+def compat_files(config):
+    """Attest only the optional standard COM dependency from this private build."""
+    if 'simpledom_compat' not in config:
+        return []
+    value = config['simpledom_compat']
+    fields = {'schema','proxy_path','proxy_sha256','registry_helper_path',
+              'registry_helper_sha256','registry_helper_so_sha256'}
+    if (type(value) is not dict or set(value) != fields or type(value['schema']) is not int
+            or value['schema'] != 1
+            or any(type(value[key]) is not str or not re.fullmatch('[a-f0-9]{64}', value[key])
+                   for key in ('proxy_sha256','registry_helper_sha256','registry_helper_so_sha256'))):
+        raise ReaderRejected('invalid_simpledom_compat')
+    for key, name in (('proxy_path','visible_dom_proxy.dll.so'),
+                      ('registry_helper_path','simpledom_registry.exe')):
+        path = value[key]
+        if type(path) is not str or not Path(path).is_absolute() or '..' in Path(path).parts or Path(path).name != name:
+            raise ReaderRejected('invalid_simpledom_compat')
+    return [(Path(value['proxy_path']),value['proxy_sha256'],False),
+            (Path(value['registry_helper_path']),value['registry_helper_sha256'],False),
+            (Path(value['registry_helper_path']+'.so'),value['registry_helper_so_sha256'],False)]
+
+
 def parse_frames(raw, processes, image_sha, *, cache_out=None, gift_out=None):
     frames, identity, summary = _envelope(raw)
     panels, rows, ids, gifts, control = {}, [], {}, {}, None
@@ -350,7 +402,7 @@ def parse_frames(raw, processes, image_sha, *, cache_out=None, gift_out=None):
             # Other-region discovery limits do not invalidate complete public
             # rows. Incomplete row bodies must never reach the event queue.
             if frame['complete']:
-                rows.append(frame['row'])
+                rows.append(public_native_row(frame['row']))
                 if 'gift_spans' in frame:
                     parts = frame['gift_spans']
                     if (frame['row'].get('kind')!='gift' or type(parts) is not list or len(parts)>16
@@ -599,7 +651,7 @@ class NativeReader:
         config, digest = private_json(self.manifest)
         required = {'schema', 'scope', 'image_path', 'image_sha256', 'prefix', 'runtime_env',
                     'helper_path', 'helper_sha256', 'helper_so_sha256'}
-        if (set(config) - required - {'media_transport','gift_catalog'} or not required <= config.keys()
+        if (set(config) - required - {'media_transport','gift_catalog','simpledom_compat'} or not required <= config.keys()
                 or type(config['schema']) is not int or config['schema'] != 1
                 or config['scope'] != 'companion_visible_ui'
                 or any(type(config[key]) is not str or not re.fullmatch('[a-f0-9]{64}', config[key])
@@ -608,10 +660,11 @@ class NativeReader:
         image, helper = Path(config['image_path']), Path(config['helper_path'])
         if image.name != '直播伴侣.exe' or helper.name != 'visible_native.exe' or not Path(config['prefix']).is_absolute():
             raise ReaderRejected('manifest_target_rejected')
+        dependencies = compat_files(config)
         def verify_files():
-            for path, expected, external in ((image, config['image_sha256'], True),
+            for path, expected, external in [(image, config['image_sha256'], True),
                     (helper, config['helper_sha256'], False),
-                    (Path(str(helper) + '.so'), config['helper_so_sha256'], False)):
+                    (Path(str(helper) + '.so'), config['helper_so_sha256'], False), *dependencies]:
                 if file_hash(path, image=external) != expected:
                     raise ReaderRejected('target_or_helper_changed')
         desktop_unlocked()

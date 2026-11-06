@@ -102,3 +102,36 @@ def test_recycled_row_updates_have_distinct_local_ids_but_redraws_do_not_repeat(
     returned = reader.observe(view)['events'][0]
     assert returned['local_id'] not in (first['local_id'], updated['local_id'], text_update['local_id'])
     assert not reader.observe(view)['events']
+
+
+def test_optional_identity_metadata_does_not_replay_a_row_or_guess_its_sender():
+    reader=VisibleReader()
+    reader.observe(snapshot(row()))
+    assert not reader.observe(snapshot(row(viewer_key='a'*64)))['events']
+    assert not reader.observe(snapshot(row()))['events']
+    # A new body without metadata must remain anonymous, despite a previously
+    # proven sender on this UI object. The key is retained only for dedup.
+    changed=reader.observe(snapshot(row(text='我今天加班很累')))['events'][0]
+    assert 'viewer_key' not in changed
+    assert not reader.observe(snapshot(row(text='我今天加班很累',viewer_key='a'*64)))['events']
+
+
+def test_two_proven_accounts_with_equal_names_and_text_are_not_merged():
+    reader=VisibleReader()
+    reader.observe(snapshot())
+    first=reader.observe(snapshot(row(viewer_key='a'*64)))['events'][0]
+    assert not reader.observe(snapshot(row()))['events']
+    second=reader.observe(snapshot(row(viewer_key='b'*64)))['events'][0]
+    assert first['local_id']!=second['local_id']
+    assert first['viewer_key']=='a'*64 and second['viewer_key']=='b'*64
+
+
+@pytest.mark.parametrize('key',[None,True,'',123,'A'*64,'a'*63,'a'*65,'123456789'])
+def test_viewer_key_has_only_the_privileged_hash_shape(key):
+    with pytest.raises(ValueError):
+        VisibleReader().observe(snapshot(row(viewer_key=key)))
+
+
+def test_generic_notices_cannot_assign_a_viewer_identity():
+    with pytest.raises(ValueError):
+        VisibleReader().observe(snapshot(row(kind='notice',viewer_key='a'*64)))

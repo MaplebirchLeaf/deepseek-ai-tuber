@@ -85,7 +85,7 @@ class VisibleFeed:
                 self._pending = None
                 self._lost_rows = False
                 self._gift_tracks = {row['row_id']:{'base':row['quantity'], 'last':row['quantity'], 'generation':0,
-                    'signature':self._gift_signature(row)}
+                    'signature':self._gift_signature(row),'viewer_key':row.get('viewer_key')}
                     for row in snapshot['rows'] if row['kind']=='gift'}
                 self._room = digest('companion-visible-session-v1', self.reader.observer_session,
                                     snapshot['identity'], str(self._sequence))
@@ -104,6 +104,8 @@ class VisibleFeed:
                     continue  # Never truncate away a suffix before the Rust content guard.
                 event = dict(event_id=row['local_id'], kind=row['kind'], username=name,
                              text=text, quantity=1, received_at=self._heartbeat)
+                if 'viewer_key' in row:
+                    event['viewer_key']=row['viewer_key']
                 if row['kind']=='notice':
                     # Shared public rich-text rows are not proof of an entry,
                     # gift or price. They can still be heard by the host.
@@ -117,7 +119,7 @@ class VisibleFeed:
                     if quantity is None:
                         if len(self._gift_tracks)<4096:
                             self._gift_tracks.setdefault(row['row_id'],{'base':None,'last':None,'generation':0,
-                                'signature':self._gift_signature(row)})
+                                'signature':self._gift_signature(row),'viewer_key':row.get('viewer_key')})
                         # This is a visible gift notice, not a known number of gift units.
                         # Route a thank-you without creating gift/price ledger facts.
                         event['kind'] = 'comment'
@@ -135,17 +137,21 @@ class VisibleFeed:
                                 self._degraded = True
                                 continue
                             track = self._gift_tracks[row['row_id']] = {'base':0,'last':0,'generation':0,
-                                'signature':self._gift_signature(row)}
+                                'signature':self._gift_signature(row),'viewer_key':row.get('viewer_key')}
                         signature = self._gift_signature(row)
+                        viewer=row.get('viewer_key')
+                        different_viewer=viewer and track.get('viewer_key') and viewer!=track['viewer_key']
                         if track['last'] is None:
                             # An unknown count cannot become new units merely
                             # because a later RTF snapshot proves its identity.
                             track['base'] = quantity
                             track['signature'] = signature
-                        elif track['signature']!=signature or quantity<track['last']:
+                        elif track['signature']!=signature or different_viewer or quantity<track['last']:
                             track['base'] = 0
                             track['generation'] += 1
                             track['signature'] = signature
+                        if viewer:
+                            track['viewer_key']=viewer
                         if track['base'] is None:
                             track['base'] = quantity  # No known baseline: never credit its old units.
                         track['last'] = quantity
@@ -162,6 +168,14 @@ class VisibleFeed:
                     self._degraded = self._lost_rows = True
                     break
                 self._queue.append(event)
+            # Identity enrichment alone is deliberately not a fresh event.
+            # Retain it only as same-row combo dedup evidence so a subsequent
+            # proven different sender cannot inherit the anonymous combo.
+            for row in snapshot['rows']:
+                if row['kind']=='gift' and row.get('viewer_key'):
+                    track=self._gift_tracks.get(row['row_id'])
+                    if track is not None:
+                        track['viewer_key']=row['viewer_key']
 
     def _watch(self):
         while not self._stop.is_set():
@@ -202,15 +216,20 @@ class VisibleFeed:
         def count(key):
             value = diagnostic.get(key)
             return value if type(value) is int and 0<=value<=4096 else -1
+        def milliseconds(key):
+            value = diagnostic.get(key)
+            return value if type(value) is int and 0<=value<=60000 else -1
         deadline = diagnostic.get('deadline_exhausted')
         deadline = int(deadline) if type(deadline) is bool else -1
         phase = diagnostic.get('phase')
         phase = phase if phase in ('initial','object','cache','discovery','public') else 'unknown'
         LOGGER.warning('companion_visible_reader snapshot state=%s elapsed_ms=%d deadline=%d phase=%s nodes=%d '
-            'discovery_nodes=%d public_nodes=%d discovery_cuts=%d public_cuts=%d cache_hits=%d control_cache_hit=%d',
+            'discovery_nodes=%d public_nodes=%d discovery_cuts=%d public_cuts=%d cache_hits=%d control_cache_hit=%d '
+            'control_checks=%d control_ms=%d cache_ms=%d discovery_ms=%d public_ms=%d',
             state,max(0,min(60000,int(elapsed*1000))),deadline,phase,count('nodes'),
             count('discovery_nodes'),count('public_nodes'),count('discovery_cuts'),count('public_cuts'),
-            count('cache_hits'),count('control_cache_hit'))
+            count('cache_hits'),count('control_cache_hit'),count('control_checks'),milliseconds('control_ms'),
+            milliseconds('cache_ms'),milliseconds('discovery_ms'),milliseconds('public_ms'))
 
     def _diagnostic_slot(self):
         now = time.monotonic()

@@ -10,7 +10,7 @@ from tools.companion_events.visible_native import ReadTemporarilyUnavailable, gi
 
 def row(identifier, kind, text):
     return dict(row_id=identifier, kind=kind, nickname='合成观众', text=text,
-                quantity=None, self=None, value_diamonds=None)
+                quantity=None, self=None, value_diamonds=None, viewer_uid='9007199254740993')
 
 
 def snapshot(item=None, count=None):

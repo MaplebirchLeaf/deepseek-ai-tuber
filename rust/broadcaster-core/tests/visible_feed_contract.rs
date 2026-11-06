@@ -46,6 +46,16 @@ fn visible_rtf_gift_counts_and_typed_entries_survive_the_language_boundary() {
         accepted.extend(items);
     }
     assert_eq!(accepted.len(), 5);
+    // The exact original decimal is beyond JS safe-integer precision. The
+    // native boundary hashes it before any feed/storage/model route sees it.
+    assert!(!String::from_utf8_lossy(&output.stdout).contains("9007199254740993"));
+    let viewer = "c9a027b887d06c59f70453c656cd4954e29c548634f4964d380726b0a81c3fb3";
+    assert!(accepted.iter().all(|event| event.session.ends_with(viewer)));
+    assert!(
+        accepted
+            .iter()
+            .all(|event| event.session == accepted[0].session)
+    );
     assert_eq!(
         accepted
             .iter()

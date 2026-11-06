@@ -30,8 +30,9 @@ static long child_index(struct ChildWindow window, long index) {
 static const IID ACC = {0x618736e0, 0x3c3d, 0x11cf, {0x81,0x0c,0,0xaa,0,0x38,0x9b,0x71}};
 static const IID SERVICE = {0x6d5140c1, 0x7436, 0x11ce, {0x80,0x34,0,0xaa,0,0x60,9,0xfa}};
 static const IID IA2 = {0xe89f726e, 0xc4f4, 0x4c19, {0xbb,0x19,0xb6,0x47,0xd7,0xfa,0x84,0x78}};
+#include "visible_viewer_uid.h"
 enum { CHAT=1u, SCROLL=2u, SECRET=0x3cu|(0xfu<<19), TEST=1u<<6, MESSAGE=1u<<7,
-       COMMENT=1u<<8, GIFT=1u<<9, GIFT_ROW=1u<<11, CONTENT=1u<<14, NICK=1u<<15,
+       COMMENT=1u<<8, GIFT=1u<<9, GIFT_SCROLL=1u<<10, GIFT_ROW=1u<<11, CONTENT=1u<<14, NICK=1u<<15,
        GIFT_NAME=1u<<16, GIFT_COUNT=1u<<17, DISPLAY_TEXT=1u<<18,
        BUTTON_GROUP=1u<<23, LIVE_BTN=1u<<24, START_BTN=1u<<25, OVER_BTN=1u<<26,
        DISABLED_BTN=1u<<27, WAITING_BTN=1u<<28 };
@@ -62,12 +63,14 @@ static unsigned panels, private_skipped, names_read, rows_emitted, truncated;
  * dropped before serialization. Tail windows intentionally omit older rows. */
 static unsigned phase_nodes, discovery_nodes, public_nodes, incomplete_rows, tail_windows, rows_started, row_quota;
 static unsigned discovery_cuts, public_cuts;
-static int discovering=1, state_only;
+static int discovering=1, state_only, viewer_proxy_registered;
 static IAccessible *panel_refs[2];
 static LONG panel_ids[2];
 static IAccessible *control_ref;
 static LONG control_group_id;
 static unsigned control_cache_hit, main_fallback_attempted, main_fallback_nodes;
+static unsigned control_checks;
+static ULONGLONG control_ms, cache_ms, discovery_ms, public_ms;
 static int comments_empty, gifts_empty;
 static const char *read_phase="initial", *read_step="initial";
 /* Separate, fixed diagnostics: never mix trace records with public row data.
@@ -180,11 +183,24 @@ struct Row {
     const char *kind;
     WCHAR text[4096], nickname[256];
     unsigned text_length, nickname_length, nickname_spans;
+    char viewer_uid[21];
+    int viewer_uid_invalid;
+    IAccessible *viewer_anchor;
     int folded_entry_candidate;
     struct GiftSpan spans[16];
     unsigned span_count;
     int complete;
 };
+/* Identity is optional: a missing or conflicting sender anchor never drops
+ * valid public chat, but must not borrow another span's stable identity. */
+static void merge_viewer_uid(struct Row *row, const char uid[21], int valid) {
+    if(row->viewer_uid_invalid || !valid || (row->viewer_uid[0] && strcmp(row->viewer_uid,uid))) {
+        row->viewer_uid_invalid=1;
+        SecureZeroMemory(row->viewer_uid,sizeof row->viewer_uid);
+        return;
+    }
+    memcpy(row->viewer_uid,uid,sizeof row->viewer_uid);
+}
 static void cut(struct Row *row) {
     truncated++;
     if (discovering) discovery_cuts++; else public_cuts++;
@@ -232,6 +248,12 @@ static int skip_fold_branch(ClassBits bits, ClassBits inherited) {
     return ((inherited&FOLD_WRAPPER) && !(inherited&FOLD_VISIBLE) && !(bits&FOLD_VISIBLE))
         || ((bits&FOLD_ITEM) && (!(bits&FOLD_APPEAR) || (bits&FOLD_DISAPPEAR)));
 }
+/* Role/Name outside a row cannot contribute an event body on these exact
+ * structural containers. Ownership, class/private pruning and visible state
+ * have already passed; descendants still run their original full checks. */
+static int skip_structural_role(ClassBits bits, int in_row) {
+    return !in_row && !(bits&MESSAGE) && (bits&(CHAT|GIFT|SCROLL|GIFT_SCROLL));
+}
 static void emit_row(struct Row *row) {
     if (!row->complete) { incomplete_rows++; return; }
     if (!row->text_length) return;
@@ -240,7 +262,10 @@ static void emit_row(struct Row *row) {
     printf("{\"row\":{\"row_id\":\"ia2:%d\",\"kind\":\"%s\",\"nickname\":", row->id, row->kind);
     json_text(row->nickname);
     printf(",\"text\":"); json_text(row->text);
-    printf(",\"quantity\":null,\"self\":null,\"value_diamonds\":null},\"complete\":true");
+    printf(",\"quantity\":null,\"self\":null,\"value_diamonds\":null");
+    if(!row->viewer_uid_invalid && row->nickname_spans && row->viewer_uid[0] && strcmp(row->kind,"notice"))
+        printf(",\"viewer_uid\":\"%s\"",row->viewer_uid);
+    printf("},\"complete\":true");
     if (!strcmp(row->kind,"gift")) {
         printf(",\"gift_spans\":[");
         for (unsigned i=0;i<row->span_count;i++) {
@@ -302,6 +327,22 @@ static int cached_public_path(IAccessible *candidate, IAccessible *lookup_root) 
     for(unsigned i=0;i<count;i++)IUnknown_Release(seen[i]);
     IUnknown_Release(expected);
     return safe;
+}
+/* The UI may recycle a row while its body is being read. Recheck the exact
+ * retained sender anchor after the complete body, including its current path
+ * back to this row, before associating a stable identity with that body. */
+static void finish_viewer_uid(struct Row *row, IAccessible *row_acc) {
+    if(!row->complete || !row->text_length || row->viewer_uid_invalid || !row->viewer_uid[0] || !row->viewer_anchor)return;
+    char uid[21]={0};
+    VARIANT self,state;
+    VariantInit(&self);V_VT(&self)=VT_I4;V_I4(&self)=CHILDID_SELF;VariantInit(&state);
+    int valid=target(root) && cached_public_path(row->viewer_anchor,row_acc)
+        && SUCCEEDED(IAccessible_get_accState(row->viewer_anchor,self,&state)) && V_VT(&state)==VT_I4
+        && !(V_I4(&state)&(STATE_SYSTEM_INVISIBLE|STATE_SYSTEM_OFFSCREEN))
+        && visible_viewer_uid(row->viewer_anchor,uid) && target(root) && !strcmp(row->viewer_uid,uid);
+    VariantClear(&state);
+    if(!valid)merge_viewer_uid(row,uid,0);
+    SecureZeroMemory(uid,sizeof uid);
 }
 /* Revalidate the node itself and the complete public path before any Name. */
 static IAccessible *resolve_panel(IAccessible *acc, LONG id, unsigned index) {
@@ -372,7 +413,8 @@ static int control_kind(ClassBits bits, LONG state) {
     return 0;
 }
 struct ControlState { LONG group_id,button_id; int kind; };
-static struct ControlState inspect_control(IAccessible *group, LONG group_id) {
+static struct ControlState selected_control;
+static struct ControlState read_control(IAccessible *group, LONG group_id) {
     struct ControlState result={0}; ClassBits bits=0; LONG id=0,state=0,total=0,obtained=0;
     if(!group||!control_metadata(group,&bits,&id,&state)||id!=group_id
       ||!(bits&BUTTON_GROUP)||(bits&(LIVE_BTN|START_BTN|OVER_BTN|DISABLED_BTN|WAITING_BTN))
@@ -394,13 +436,26 @@ static struct ControlState inspect_control(IAccessible *group, LONG group_id) {
     VariantClear(&child);
     return result;
 }
+static struct ControlState inspect_control(IAccessible *group,LONG group_id) {
+    ULONGLONG started=GetTickCount64();
+    struct ControlState result=read_control(group,group_id);
+    control_checks++;
+    control_ms+=GetTickCount64()-started;
+    return result;
+}
 static struct ControlState observe_control(void) {
     return inspect_control(control_ref,control_group_id);
 }
 /* A matching class is only a candidate. Hidden/transitional/stale groups must
  * not stop discovery before a usable control in this same owned window. */
 static int select_control(IAccessible *candidate, LONG id) {
-    if(control_ref || id>=0 || !inspect_control(candidate,id).kind)return 0;
+    if(control_ref || id>=0)return 0;
+    struct ControlState observed=inspect_control(candidate,id);
+    if(!observed.kind)return 0;
+    /* This is already the strict before proof. Keep it across discovery and
+     * the public read; re-reading immediately would add another synchronous
+     * cross-process control traversal without strengthening the final proof. */
+    selected_control=observed;
     control_ref=candidate; control_group_id=id; IAccessible_AddRef(candidate);
     return 1;
 }
@@ -408,7 +463,7 @@ static int same_control(struct ControlState before,struct ControlState after) {
     return before.kind && before.kind==after.kind && before.group_id==after.group_id
         && before.button_id==after.button_id;
 }
-static void scan(IAccessible *acc, unsigned depth, ClassBits inherited, struct Row *parent_row, struct GiftSpan *parent_span) {
+static void scan(IAccessible *acc, unsigned depth, ClassBits inherited, struct Row *parent_row, struct GiftSpan *parent_span, IAccessible *parent_acc) {
     if (discovering && control_ref && (state_only || (panel_refs[0] && panel_refs[1]))) return;
     if (phase_nodes>=512 || depth>16 || !target(root)) { cut(parent_row); return; }
     nodes++; phase_nodes++;
@@ -493,7 +548,31 @@ static void scan(IAccessible *acc, unsigned depth, ClassBits inherited, struct R
         span=&row->spans[row->span_count++];
         span->kind=bits&GIFT_NAME ? 1 : 2;
     }
-    if (row && (bits&NICK)) row->nickname_spans++;
+    if (row && (bits&NICK)) {
+        row->nickname_spans++;
+        if(!row->viewer_uid_invalid) {
+            /* Name/badge spans can share one sender anchor. Reuse only that
+             * exact retained parent from this traversal; another parent is
+             * ambiguous. The fresh post-body identity proof still runs. */
+            char uid[21]={0};
+            int valid=viewer_proxy_registered && parent_acc && target(root);
+            if(valid && row->viewer_anchor) {
+                valid=parent_acc==row->viewer_anchor;
+                if(valid)memcpy(uid,row->viewer_uid,sizeof uid);
+            } else if(valid) {
+                trace_step("viewer_id");
+                valid=visible_viewer_uid(parent_acc,uid);
+            }
+            valid=valid && target(root);
+            merge_viewer_uid(row,uid,valid);
+            if(valid && !row->viewer_uid_invalid && !row->viewer_anchor) {
+                row->viewer_anchor=parent_acc;
+                IAccessible_AddRef(parent_acc);
+            }
+            SecureZeroMemory(uid,sizeof uid);
+        }
+    }
+    if(skip_structural_role(bits,row!=NULL)) goto children;
     trace_step("role");
     hr=IAccessible_get_accRole(acc, self, &role);
     int role_id=SUCCEEDED(hr) && V_VT(&role)==VT_I4 ? V_I4(&role) : -1;
@@ -538,7 +617,7 @@ children:
                     IAccessible *child=NULL;
                     trace_step("child_query");
                     if (SUCCEEDED(IDispatch_QueryInterface(V_DISPATCH(&children[i]), &ACC, (void**)&child)) && child) {
-                        scan(child, depth+1, flags, row, span);
+                        scan(child, depth+1, flags, row, span, acc);
                         trace_step("release_child");
                         IAccessible_Release(child);
                     } else cut(row);
@@ -548,7 +627,12 @@ children:
         trace_step("clear_children");
         for (LONG i=0; i<count; i++) VariantClear(&children[i]);
     }
-    if (row==&own_row) { emit_row(row); SecureZeroMemory(&own_row, sizeof own_row); }
+    if (row==&own_row) {
+        finish_viewer_uid(row,acc);
+        emit_row(row);
+        if(row->viewer_anchor)IAccessible_Release(row->viewer_anchor);
+        SecureZeroMemory(&own_row,sizeof own_row);
+    }
 }
 /* Chromium can expose a renderer-local AX subtree without the main UI after
  * a view transition. If its fixed anchors are missing, inspect the same owned
@@ -558,18 +642,20 @@ static int discovery_complete(void) {
     return control_ref && (state_only || (panel_refs[0] && panel_refs[1]));
 }
 static void discover_roots(IAccessible *primary) {
+    ULONGLONG started=GetTickCount64();
     progress("discovery");
-    if (primary) scan(primary,0,0,NULL,NULL);
+    if (primary) scan(primary,0,0,NULL,NULL,NULL);
     if (!discovery_complete() && phase_nodes<512 && target(root)) {
         IAccessible *main_acc=NULL;
         main_fallback_attempted=1;
         unsigned before=phase_nodes;
         if (SUCCEEDED(AccessibleObjectFromWindow(root,OBJID_CLIENT,&ACC,(void**)&main_acc)) && main_acc) {
-            scan(main_acc,0,0,NULL,NULL);
+            scan(main_acc,0,0,NULL,NULL,NULL);
             IAccessible_Release(main_acc);
         }
         main_fallback_nodes=phase_nodes-before;
     }
+    discovery_ms+=GetTickCount64()-started;
 }
 int main(int argc, char **argv) {
     int probe=argc>1 && !strcmp(argv[1],"resolve-cache");
@@ -599,6 +685,11 @@ int main(int argc, char **argv) {
     EnumChildWindows(root, find_renderer, 0);
     if (renderer_count!=1) return 2;
     if (FAILED(CoInitializeEx(NULL, COINIT_APARTMENTTHREADED))) return 2;
+    /* This helper is outside the Companion process. An unregistered optional
+     * proxy cannot marshal a sender interface; avoid doomed remote queries
+     * for every nickname when it is absent. Registration is not identity proof. */
+    CLSID viewer_proxy={0};
+    viewer_proxy_registered=SUCCEEDED(CoGetPSClsid(&VISIBLE_DOM_NODE,&viewer_proxy));
     IAccessible *acc=NULL;
     progress("object");
     trace_step("object");
@@ -617,7 +708,7 @@ int main(int argc, char **argv) {
             }
         }
         if(!control_ref)discover_roots(acc);
-        control_before=observe_control();control_after=observe_control();
+        control_before=selected_control;control_after=observe_control();
         int control_verified=same_control(control_before,control_after)&&target(root);
         if(control_verified)printf("{\"control_anchor\":{\"group_id\":%d,\"button_id\":%d}}\n",control_after.group_id,control_after.button_id);
         if(control_ref)IAccessible_Release(control_ref);
@@ -632,6 +723,7 @@ int main(int argc, char **argv) {
         return verified?0:2;
     }
     if (SUCCEEDED(hr) && acc) {
+        ULONGLONG started=GetTickCount64();
         progress("cache");
         trace_step("cache_lookup");
         unsigned long long cached_root=0;
@@ -657,10 +749,22 @@ int main(int argc, char **argv) {
             }
         }
         if (probe) {
-            for (unsigned i=0; i<2; i++) if (panel_refs[i]) IAccessible_Release(panel_refs[i]);
+            unsigned simpledom_panels=0, interface_probed=0;
+            HRESULT query_hr=E_NOINTERFACE,service_hr=E_NOINTERFACE;
+            CLSID proxy={0};
+            HRESULT proxy_hr=CoGetPSClsid(&VISIBLE_DOM_NODE,&proxy);
+            for (unsigned i=0; i<2; i++) if (panel_refs[i]) {
+                /* Probe interface support only on already verified public
+                 * containers. Never read node info, attributes or Name here. */
+                HRESULT query=E_NOINTERFACE,service=E_NOINTERFACE;
+                simpledom_panels+=visible_dom_interface_status(panel_refs[i],&query,&service) ? 1u : 0u;
+                if(!interface_probed) {query_hr=query;service_hr=service;interface_probed=1;}
+                IAccessible_Release(panel_refs[i]);
+            }
             if(control_ref)IAccessible_Release(control_ref);
             IAccessible_Release(acc); CoUninitialize();
-            printf("{\"cache_probe\":{\"validated_panels\":%u,\"scoped_name_reads\":0}}\n",cache_hits);
+            printf("{\"cache_probe\":{\"validated_panels\":%u,\"simpledom_panels\":%u,\"simpledom_query_hr\":%u,\"simpledom_service_hr\":%u,\"simpledom_proxy_hr\":%u,\"scoped_name_reads\":0}}\n",
+                cache_hits,simpledom_panels,(unsigned)(uint32_t)query_hr,(unsigned)(uint32_t)service_hr,(unsigned)(uint32_t)proxy_hr);
             return target_identity(root) && cache_hits ? 0 : 2;
         }
         if (cache_hits) {
@@ -668,24 +772,27 @@ int main(int argc, char **argv) {
                 IAccessible_Release(panel_refs[i]); panel_refs[i]=NULL;
             }
         }
+        cache_ms+=GetTickCount64()-started;
     }
     if(probe) { /* No primary object: the text-free cache probe must stay inert. */
         if(acc)IAccessible_Release(acc);
         CoUninitialize();
-        puts("{\"cache_probe\":{\"validated_panels\":0,\"scoped_name_reads\":0}}");
+        puts("{\"cache_probe\":{\"validated_panels\":0,\"simpledom_panels\":0,\"scoped_name_reads\":0}}");
         return 2;
     }
     if(!discovery_complete())discover_roots(acc);
-    trace_step("control_before");control_before=observe_control();
+    trace_step("control_before");control_before=selected_control;
     if(acc)IAccessible_Release(acc);
     discovering=0;
     if (panels) progress("public");
     row_quota=panel_refs[0] && panel_refs[1] ? 16 : 32;
+    ULONGLONG public_started=GetTickCount64();
     for (unsigned i=0; i<2; i++) if (panel_refs[i]) {
         phase_nodes=rows_started=0;
-        scan(panel_refs[i],0,0,NULL,NULL);
+        scan(panel_refs[i],0,0,NULL,NULL,NULL);
         IAccessible_Release(panel_refs[i]);
     }
+    public_ms+=GetTickCount64()-public_started;
     trace_step("control_after");control_after=observe_control();
     int control_verified=same_control(control_before,control_after) && target(root);
     /* Selection was strict, but this ID is only a future lookup hint when
@@ -707,12 +814,12 @@ int main(int argc, char **argv) {
            "\"start_button\":%s,\"end_button\":%s,\"control_verified\":%s,\"control_groups\":%u,\"control_buttons\":%u,\"control_cache_hit\":%u,\"control_group_hint\":%d,\"live_state_source\":\"companion_main_live_control\",\"truncated\":%u,"
            "\"discovery_nodes\":%u,\"public_nodes\":%u,\"discovery_cuts\":%u,\"public_cuts\":%u,"
            "\"incomplete_rows\":%u,\"tail_windows\":%u,\"rows_emitted\":%u,\"row_quota_per_panel\":%u,\"cache_hits\":%u,"
-           "\"main_fallback_attempted\":%u,\"main_fallback_nodes\":%u,\"target_verified\":%s,\"verified\":%s,\"phase\":\"%s\",\"last_step\":\"%s\",\"deadline_exhausted\":%s}}\n",
+           "\"main_fallback_attempted\":%u,\"main_fallback_nodes\":%u,\"control_checks\":%u,\"control_ms\":%llu,\"cache_ms\":%llu,\"discovery_ms\":%llu,\"public_ms\":%llu,\"target_verified\":%s,\"verified\":%s,\"phase\":\"%s\",\"last_step\":\"%s\",\"deadline_exhausted\":%s}}\n",
            nodes,ia2_count,attributes_count,panels,private_skipped,names_read,
            comments_empty?"true":"false",gifts_empty?"true":"false",
            start_button?"true":"false",end_button?"true":"false",control_verified?"true":"false",control_verified?1u:0u,control_verified?1u:0u,control_cache_hit,control_group_hint,truncated,
            discovery_nodes,public_nodes,discovery_cuts,public_cuts,incomplete_rows,tail_windows,rows_emitted,row_quota,cache_hits,
-           main_fallback_attempted,main_fallback_nodes,target_verified?"true":"false",verified?"true":"false",read_phase,read_step,now()>=deadline?"true":"false");
+           main_fallback_attempted,main_fallback_nodes,control_checks,(unsigned long long)control_ms,(unsigned long long)cache_ms,(unsigned long long)discovery_ms,(unsigned long long)public_ms,target_verified?"true":"false",verified?"true":"false",read_phase,read_step,now()>=deadline?"true":"false");
     return verified ? 0 : target_verified && !panels ? 3 : 2;
 }
 #endif
