@@ -4,6 +4,14 @@
 
 ## 当前入口：公开界面读取
 
+11月6日本地修复：点歌和语音确认不再同步阻塞Rust观众轮询；只有一个有界点歌工作线程，
+忙时歌曲保留原队列与期限，弹幕、礼物和欢迎继续派发。原生读取减少重复控制证明和无用
+容器role查询；身份只读公开发送者锚点，并在正文完成后复核。Wine缺少的SimpleDOM标准
+封送依赖可在独立前缀内构建、安装和卸载；本机公开栏接口实际从0/2恢复2/2，不修改原厂文件。
+可选`viewer_key`立即哈希后沿原poll/ACK进入Rust稳定观众记忆；身份元数据波动不重放旧事件。
+安装与范围见[观众身份说明](../../docs/COMPANION_VIEWER_IDENTITY.md)。这些本地验证不能代替
+Live高负载下新弹幕、礼物、进场、点歌和真实用户身份的验收。
+
 11月5日下午公开试播未通过：伴侣已有真实评论，但读取器只得到19节点的未完整主树，未验证Live，也未交付任何新观众事件；不能把本地模拟通过当成已接通。本轮新增同一精确主窗口的 `OBJID_CLIENT` 备用发现，仅在原renderer树缺少固定锚点时尝试；两次发现共用原512节点与7秒预算，仍只接受原公开栏类和前后相同Live控制。真实离线对照中原树47节点、备用主树55节点；人为令renderer入口不可用的本地对照可由备用树恢复START/offline证明，全程0次Name读取。149项入口相关检查及Wine严格编译通过；这证明备用路径可用，不证明当时Live19节点的根因或新的真实弹幕、礼物、进场已验收。
 
 - `visible_native.c` / `visible_native.py`：核验当前用户、Wine前缀、官方映像、进程代际与公开容器，仅读取其中完整可见行。
@@ -121,7 +129,7 @@ poll 固定字段：
 
 ```bash
 node --test tools/companion_events/tests/events.test.cjs
-.venv/bin/python -m unittest discover -s tools/companion_events/tests -p 'test_*.py'
+.venv/bin/python -m pytest tools/companion_events/tests
 ```
 
 这些测试覆盖字段与身份隔离、礼物累计/结束重复、两种正常公开 looper 来源、共享私密频道拒绝、跨房间与停止后的晚回调、长文/短文分包、来源/owner限制、peek/ACK、队列溢出、旧 app 无 token probe、禁用时无进程、超时与关闭；不能替代安装后正常公开房间的真消息验收。
