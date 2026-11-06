@@ -26,7 +26,7 @@ use crate::{
     memory::{MemoryScope, MemoryStore},
     rpc::{RpcClient, WorkerRpc},
     runtime::{Character, ControlAction, EventKind, Mode, RuntimeError},
-    thinking::{TaskKind, ThinkingLevel, ThinkingSession},
+    thinking::{TaskKind, ThinkingError, ThinkingLevel, ThinkingSession},
 };
 use game_learning::GameLearning;
 use planning::GamePlanning;
@@ -132,6 +132,17 @@ struct App {
 fn speech_dispatched(receipt: &Value) -> bool {
     receipt.get("accepted").and_then(Value::as_bool) == Some(true)
         && receipt.get("state").and_then(Value::as_str) == Some("dispatched")
+}
+fn provider_data_error(error: ThinkingError) -> bool {
+    matches!(
+        error,
+        ThinkingError::Codec(_)
+            | ThinkingError::InvalidReasoning
+            | ThinkingError::InvalidPreface
+            | ThinkingError::TraceLimit
+            | ThinkingError::DuplicateTool
+            | ThinkingError::UnauthorizedTool
+    )
 }
 fn actor_name(actor: Character) -> &'static str {
     if actor == Character::Pet {
@@ -448,7 +459,20 @@ impl App {
             && matches!(
                 *self.last_error.lock().unwrap(),
                 "thinking_invalid_completion_message"
+                    | "thinking_invalid_completion_response"
+                    | "thinking_invalid_completion_choice"
+                    | "thinking_incomplete_completion"
+                    | "thinking_refused_completion"
+                    | "thinking_unsupported_finish_reason"
+                    | "thinking_invalid_reasoning"
+                    | "thinking_invalid_preface"
+                    | "thinking_trace_limit"
+                    | "thinking_duplicate_tool"
+                    | "thinking_unauthorized_tool"
                     | "thinking_invalid_tool_call"
+                    | "thinking_unknown_tool"
+                    | "thinking_invalid_tool_arguments"
+                    | "provider_response_rejected"
                     | "rpc_provider_failed"
             )
         {
@@ -944,7 +968,7 @@ impl App {
                 Err(code) => {
                     // Planning has not delivered any game input. A provider
                     // failure can revoke game autonomy without silencing Pet.
-                    if pending.game && code == "rpc_provider_failed" {
+                    if pending.game {
                         self.fail_game_observation(request.id, pending, code);
                     } else if code == "rpc_provider_failed" {
                         // A follow-up starts only after an accepted, matching tool
@@ -958,7 +982,11 @@ impl App {
                 }
             };
             let Some(value) = raw.get("completion") else {
-                self.fail_turn(request.id, pending, "invalid_provider_receipt");
+                if pending.game {
+                    self.fail_game_observation(request.id, pending, "invalid_provider_receipt");
+                } else {
+                    self.fail_turn(request.id, pending, "invalid_provider_receipt");
+                }
                 return;
             };
             if !self.config.mock_provider
@@ -978,30 +1006,42 @@ impl App {
             {
                 eprintln!("usage_record_failed");
             }
+            let mut provider_data_rejected = false;
             let mut recoverable_reply = false;
             let reply = match &mut thinking {
                 Some(session) => session
                     .parse_completion(request.id, value)
                     .map_err(|error| {
-                        recoverable_reply = crate::thinking::recoverable_empty_final(error, value)
-                            || crate::thinking::recoverable_initial_invalid_tool_reply(
-                                &request, error, value,
-                            );
+                        provider_data_rejected = provider_data_error(error);
+                        recoverable_reply = if pending.game {
+                            crate::thinking::recoverable_empty_final(error, value)
+                                || crate::thinking::recoverable_initial_invalid_tool_reply(
+                                    &request, error, value,
+                                )
+                        } else {
+                            // Round zero has not executed any tool. Discard bad
+                            // provider data, never host/session-state failures.
+                            request.id.round() == 0 && provider_data_rejected
+                        };
                         eprintln!(
                             "THINKING_REJECTION {}",
                             crate::thinking::rejection_diagnostic(error, value)
                         );
                         error.code()
                     }),
-                None => {
-                    completion::parse_completion(value).map_err(|_| "provider_response_rejected")
-                }
+                None => completion::parse_completion(value).map_err(|_| {
+                    provider_data_rejected = true;
+                    recoverable_reply = !pending.game && request.id.round() == 0;
+                    "provider_response_rejected"
+                }),
             };
             let mut reply = match reply {
                 Ok(value) => value,
                 Err(code) => {
                     if recoverable_reply && self.rpc.is_healthy() {
                         self.skip_unusable_reply(request.id, pending, code);
+                    } else if pending.game && provider_data_rejected {
+                        self.fail_game_observation(request.id, pending, code);
                     } else {
                         self.fail_turn(request.id, pending, code);
                     }
@@ -1014,18 +1054,18 @@ impl App {
                     return;
                 }
                 let ModelReply::Final(text) = reply else {
-                    self.fail_turn(request.id, pending, "game_plan_expected");
+                    self.fail_game_observation(request.id, pending, "game_plan_expected");
                     return;
                 };
                 let plan = match game::GamePlan::parse(&text, frame) {
                     Ok(plan) => plan,
                     Err(error) => {
-                        self.fail_turn(request.id, pending, error.code());
+                        self.fail_game_observation(request.id, pending, error.code());
                         return;
                     }
                 };
                 if !self.policy.check(&plan.commentary).allowed {
-                    self.fail_turn(request.id, pending, "game_commentary_rejected");
+                    self.fail_game_observation(request.id, pending, "game_commentary_rejected");
                     return;
                 }
                 let action_result = if let Some((op, mut args)) = plan.action().to_rpc() {
@@ -1972,6 +2012,42 @@ pub fn run(mut config: HostConfig) -> Result<(), Box<dyn std::error::Error>> {
         let _ = source.join();
     }
     Err(io::Error::other("capability_owner_stopped").into())
+}
+
+#[cfg(test)]
+mod provider_failure_tests {
+    use super::*;
+
+    #[test]
+    fn provider_data_errors_never_include_host_session_invariants() {
+        for error in [
+            ThinkingError::Inactive,
+            ThinkingError::WrongTurn,
+            ThinkingError::WrongRound,
+            ThinkingError::UnexpectedReply,
+            ThinkingError::InvalidContext,
+        ] {
+            assert!(
+                !provider_data_error(error),
+                "host error was isolated: {error:?}"
+            );
+        }
+        for error in [
+            ThinkingError::Codec(completion::CodecError::InvalidResponse),
+            ThinkingError::Codec(completion::CodecError::Incomplete),
+            ThinkingError::Codec(completion::CodecError::Refused),
+            ThinkingError::InvalidReasoning,
+            ThinkingError::InvalidPreface,
+            ThinkingError::TraceLimit,
+            ThinkingError::DuplicateTool,
+            ThinkingError::UnauthorizedTool,
+        ] {
+            assert!(
+                provider_data_error(error),
+                "provider data error escalated: {error:?}"
+            );
+        }
+    }
 }
 
 #[cfg(test)]

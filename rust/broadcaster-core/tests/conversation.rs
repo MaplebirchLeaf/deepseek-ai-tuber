@@ -771,6 +771,118 @@ fn real_rust_policy_protects_the_complete_memory_and_speech_boundary() {
 }
 
 #[test]
+fn only_comment_and_talk_fts_recall_old_answers_while_facts_and_recent_history_remain() {
+    use deepseek_broadcaster_core::{
+        extraction::{MemoryEngine, MemoryUpdate},
+        history_search::{self, HistorySearch},
+        knowledge::{self, LongTermStore},
+    };
+    for kind in [
+        EventKind::Autonomous,
+        EventKind::Gift,
+        EventKind::Entrance,
+        EventKind::Follow,
+        EventKind::Schedule,
+        EventKind::Comment,
+        EventKind::Talk,
+    ] {
+        let f = Fixture::new();
+        knowledge::install_schema(&f.0).unwrap();
+        history_search::install_schema(&f.0).unwrap();
+        let mut core = ConversationCore::new(
+            RuntimeConfig {
+                min_input_interval: Duration::ZERO,
+                ..Default::default()
+            },
+            CoreConfig {
+                history_turns: 1,
+                ..Default::default()
+            },
+            ["主角色".into(), "搭档".into()],
+            MemoryStore::open(&f.0).unwrap(),
+            Policy,
+        )
+        .unwrap();
+        core.attach_memory_engine(
+            MemoryEngine::new(LongTermStore::open_existing(&f.0).unwrap())
+                .with_history_search(HistorySearch::open_existing(&f.0).unwrap()),
+        )
+        .unwrap();
+        let session = if kind == EventKind::Autonomous {
+            "__autonomous__"
+        } else {
+            "viewer1"
+        };
+        let query = if kind == EventKind::Autonomous {
+            "继续根据当前画面推进店铺经营，只做一个可核验的小动作。"
+        } else {
+            "海边小贝壳"
+        };
+        core.admit(
+            Character::Main,
+            EventKind::Autonomous,
+            scope("main", session),
+            query.into(),
+            Duration::ZERO,
+        )
+        .unwrap();
+        let old = core.start_next(Duration::ZERO).unwrap();
+        core.accept_reply(old.id, final_reply("OLD_AUTONOMOUS_NARRATION"))
+            .unwrap();
+        let preference = start(&mut core, Character::Main, session, "我喜欢海苔饭团");
+        let NextStep::Completed(done) = core
+            .accept_reply(preference.id, final_reply("记住这个偏好啦。"))
+            .unwrap()
+        else {
+            panic!()
+        };
+        assert_eq!(done.memory_update, MemoryUpdate::Updated { nodes: 1 });
+        MemoryStore::open(&f.0)
+            .unwrap()
+            .save_turn(
+                &scope("main", session),
+                "新的无关话题",
+                "RECENT_RETAINED_REPLY",
+            )
+            .unwrap();
+        core.admit(
+            Character::Main,
+            kind,
+            scope("main", session),
+            query.into(),
+            Duration::ZERO,
+        )
+        .unwrap();
+        let next = core.start_next(Duration::ZERO).unwrap();
+        let quoted_fts = next.messages.iter().any(|message| {
+            matches!(
+                message, Message::User(text) if text.contains("OLD_AUTONOMOUS_NARRATION")
+            )
+        });
+        assert_eq!(
+            quoted_fts,
+            matches!(kind, EventKind::Comment | EventKind::Talk),
+            "internal/events must not revive narration through FTS: {kind:?}"
+        );
+        assert!(
+            next.messages
+                .contains(&Message::Assistant("RECENT_RETAINED_REPLY".into()))
+        );
+        assert!(next.messages.iter().any(|message| matches!(
+            message, Message::User(text) if text.contains("观众明确自述：喜欢海苔饭团")
+        )));
+        assert_eq!(next.messages.last(), Some(&Message::User(query.into())));
+        assert_eq!(
+            MemoryStore::open(&f.0)
+                .unwrap()
+                .count(&scope("main", session))
+                .unwrap(),
+            3
+        );
+    }
+}
+
+#[test]
 fn rust_core_automatically_extracts_and_recalls_a_preference_outside_the_recent_window() {
     let f = Fixture::new();
     deepseek_broadcaster_core::knowledge::install_schema(&f.0).unwrap();

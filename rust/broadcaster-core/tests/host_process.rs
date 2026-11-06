@@ -530,7 +530,7 @@ CONTEXT_POLLS=0
 ACTIVE=False
 PLANNING=None
 MODE='__FAULT_MODE__'
-GAME_MODE=MODE.startswith(('game_state_','game_provider_','game_empty_')) or MODE in ('public_game_preempt','game_capture','game_silent','game_empty_once','game_empty_three','game_observe_failed','game_observe_pause_failed','game_observe_pause_wrong_mode')
+GAME_MODE=MODE.startswith(('game_state_','game_provider_','game_empty_','game_plan_')) or MODE in ('public_game_preempt','game_capture','game_silent','game_empty_once','game_empty_three','game_observe_failed','game_observe_pause_failed','game_observe_pause_wrong_mode')
 GAME_FRAME={'simulated':False,'width':100,'height':100,'game_result':'unverified','image':{'type':'image_url','image_url':{'url':'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVQIHWP4z8DwHwAFgAI/ScLbtAAAAABJRU5ErkJggg==','detail':'original'}}}
 def game_session(): return (ROOT/'game-session').read_text() if (ROOT/'game-session').exists() else 'c'*64
 def send(request, result=None, error=None):
@@ -581,6 +581,30 @@ for line in sys.stdin:
         elif MODE in ('chat_provider_failed','chat_provider_queued','public_degraded') and request.get('actor')=='pet' and not (ROOT/'valid').exists():send(request,error='provider_failed')
         elif MODE=='game_provider_late_failed' and PROVIDERS==1:threading.Thread(target=late,args=(request,op),daemon=True).start()
         elif MODE.startswith('game_provider_') and PROVIDERS==1: send(request,error='provider_failed')
+        elif MODE.startswith('chat_reply_') and request.get('actor')=='pet' and not (ROOT/'valid').exists():
+            message={'role':'assistant','content':'PRIVATE_BAD_REPLY'}
+            finish='length' if MODE.endswith('_length') else 'stop'
+            if MODE.endswith('_empty'):message['content']=None
+            if MODE.endswith('_array'):message['content']=[{'PRIVATE':'BAD'}]
+            if MODE.endswith('_reasoning'):message['reasoning_content']=7
+            if MODE.endswith('_refused'):message['refusal']='PRIVATE_REFUSAL'
+            if MODE.endswith(('_unauthorized','_unknown_tool')):
+                finish='tool_calls'
+                message={'role':'assistant','content':None,'tool_calls':[{'id':'PRIVATE_CALL','type':'function','function':{'name':'music_pause' if MODE.endswith('_unauthorized') else 'fixture_unknown_tool','arguments':'{}'}}]}
+            send(request,{'completion':{'choices':[{'index':0,'finish_reason':finish,'message':message}]}})
+        elif MODE.startswith('game_plan_') and request.get('actor')=='main':
+            plan={'commentary':'正在看眼前的东西。','action':{'kind':'move','x':4,'y':5}}
+            if MODE.startswith('game_plan_malformed'): content='not a JSON plan'
+            else:
+                if MODE=='game_plan_coordinates': plan['action']['x']=100
+                if MODE=='game_plan_commentary': plan['commentary']='FIXTURE_PRIVATE_COMMENTARY'
+                content=json.dumps(plan,ensure_ascii=False)
+            message={'role':'assistant','content':content}
+            if MODE=='game_plan_thinking':message['reasoning_content']=7
+            if MODE=='game_plan_tool':message={'role':'assistant','content':None,'tool_calls':[{'id':'game_unexecuted_tool','type':'function','function':{'name':'music_volume','arguments':'{"percent":20}'}}]}
+            completion={'choices':[{'index':0,'finish_reason':'tool_calls' if MODE=='game_plan_tool' else 'stop','message':message}]}
+            if MODE=='game_plan_completion':completion['choices']=[]
+            send(request,{} if MODE=='game_plan_receipt' else {'completion':completion})
         elif MODE=='public_autonomy_tool': send(request,{'completion':{'choices':[{'index':0,'finish_reason':'tool_calls','message':{'role':'assistant','content':None,'tool_calls':[{'id':'call_music','type':'function','function':{'name':'music_volume','arguments':'{"percent":20}'}}]}}]}})
         elif MODE.startswith('game_empty_') and request.get('actor')=='main':
             empty=PROVIDERS<=(1 if MODE=='game_empty_once' else 3)
@@ -596,13 +620,15 @@ for line in sys.stdin:
             send(request,{'completion':{'choices':[{'index':0,'finish_reason':'tool_calls' if PROVIDERS==1 else 'stop','message':message}]}})
         elif MODE.startswith('thinking_invalid_tool') or MODE=='thinking_unauthorized_tool':
             good=(MODE=='thinking_invalid_tool_recoverable' and (ROOT/'valid').exists())
-            initial_tool=MODE=='thinking_invalid_tool_followup' and PROVIDERS==1
+            initial_tool=MODE in ('thinking_invalid_tool_followup','thinking_invalid_tool_followup_empty') and PROVIDERS==1
+            empty=MODE=='thinking_invalid_tool_followup_empty' and PROVIDERS>1
             if good: message={'role':'assistant','content':'本轮正常回复。'}
+            elif empty: message={'role':'assistant','content':None}
             else:
                 call={'id':f'PRIVATE_CALL_{PROVIDERS}','type':'function','function':{'name':'music_pause' if MODE=='thinking_unauthorized_tool' else 'music_volume','arguments':'{}' if MODE=='thinking_unauthorized_tool' else '{"percent":20}'}}
                 if not initial_tool and MODE!='thinking_unauthorized_tool': call['index']=1
                 message={'role':'assistant','content':None,'tool_calls':[call]}
-            send(request,{'completion':{'choices':[{'index':0,'finish_reason':'stop' if good else 'tool_calls','message':message}]}})
+            send(request,{'completion':{'choices':[{'index':0,'finish_reason':'stop' if good or empty else 'tool_calls','message':message}]}})
         elif MODE.startswith('thinking_'):
             finish='length' if MODE=='thinking_length' else 'PRIVATE_FINISH' if MODE=='thinking_finish' else 'stop'
             reasoning=7 if MODE=='thinking_reasoning' else 'PRIVATE_CHAIN'
@@ -627,7 +653,7 @@ for line in sys.stdin:
         if MODE.startswith('public_song_') and request['text'].startswith('好，我给你找') and MODE.endswith('_speech'):
             threading.Thread(target=slow_public_song,args=(request,{'accepted':True,'state':'dispatched'}),daemon=True).start()
             continue
-        if MODE.startswith('public_identity'):
+        if MODE.startswith(('public_identity','game_plan_','chat_reply_')):
             with (ROOT/'speeches').open('a') as record: record.write(json.dumps({'actor':request['actor'],'text':request['text'],'op':op})+'\n')
         if MODE=='public_context_cancelled': send(request,{'accepted':False,'state':'cancelled'})
         elif MODE=='blocked_speech': threading.Thread(target=late,args=(request,op),daemon=True).start()
@@ -689,12 +715,12 @@ for line in sys.stdin:
         with (ROOT/'songs').open('a') as record: record.write(json.dumps({'query':request['query']},ensure_ascii=False)+'\n')
         send(request,{'status':'queued'})
     elif op=='music.volume' and MODE=='public_autonomy_tool':threading.Thread(target=music_after_offline,args=(request,),daemon=True).start()
-    elif op=='music.volume' and MODE in ('thinking_indexed_tool','thinking_invalid_tool_followup','provider_failed_after_tool'):send(request,{'status':'volume','percent':request['percent']})
+    elif op=='music.volume' and MODE in ('thinking_indexed_tool','thinking_invalid_tool_followup','thinking_invalid_tool_followup_empty','provider_failed_after_tool'):send(request,{'status':'volume','percent':request['percent']})
     elif op=='game.control' and GAME_MODE:
-        if MODE in ('game_observe_pause_failed','game_provider_pause_failed','game_empty_three_pause_failed') and request['action']=='pause':send(request,error='game_failed')
+        if (MODE in ('game_observe_pause_failed','game_provider_pause_failed','game_empty_three_pause_failed') or MODE=='game_plan_malformed_pause_failed') and request['action']=='pause':send(request,error='game_failed')
         elif (ROOT/'stale-game-control').exists():send(request,{'mode':'manual','game_generation':request['game_generation']-1})
         elif (ROOT/'wrong-game-control-mode').exists():send(request,{'mode':'manual' if request['action']=='resume' else 'auto','game_generation':request['game_generation']})
-        else:send(request,{'mode':'auto' if request['action']=='resume' or MODE in ('game_observe_pause_wrong_mode','game_provider_pause_wrong_mode','game_empty_three_pause_wrong_mode') else 'manual','simulated':True,'game_generation':request['game_generation']})
+        else:send(request,{'mode':'auto' if request['action']=='resume' or MODE in ('game_observe_pause_wrong_mode','game_provider_pause_wrong_mode','game_empty_three_pause_wrong_mode','game_plan_malformed_pause_wrong_mode') else 'manual','simulated':True,'game_generation':request['game_generation']})
     elif op=='game.status' and GAME_MODE: send(request,{'running':True,'ready':True,'degraded':False,'width':100,'height':100,'session_id':game_session()})
     elif op=='game.state' and MODE.startswith('game_state_'):
         value={'schema_version':1,'status':'ok','source':'live_process','observed_at_ms':int(time.time()*1000),
@@ -1156,6 +1182,124 @@ fn provider_failure_after_a_confirmed_tool_discards_only_reply_and_never_replays
 }
 
 #[test]
+fn initial_chat_reply_rejections_trip_only_that_actor_and_keep_peer_speech_and_memory() {
+    for (mode, cause) in [
+        ("chat_reply_length", "thinking_incomplete_completion"),
+        ("chat_reply_refused", "thinking_refused_completion"),
+        ("chat_reply_reasoning", "thinking_invalid_reasoning"),
+        ("chat_reply_array", "thinking_invalid_completion_message"),
+        ("chat_reply_unauthorized", "thinking_unauthorized_tool"),
+        ("chat_reply_plain_empty", "provider_response_rejected"),
+        ("chat_reply_plain_length", "provider_response_rejected"),
+        ("chat_reply_plain_refused", "provider_response_rejected"),
+        (
+            "chat_reply_plain_unknown_tool",
+            "provider_response_rejected",
+        ),
+    ] {
+        let mut host = Host::new();
+        host.fault_worker(mode);
+        if !mode.starts_with("chat_reply_plain_") {
+            let mut profile: Value =
+                serde_json::from_slice(&fs::read(&host.profile).unwrap()).unwrap();
+            profile["chatgpt"]["model"] = json!("deepseek-fixture");
+            fs::write(&host.profile, serde_json::to_vec(&profile).unwrap()).unwrap();
+        }
+        host.migrate();
+        host.start();
+        assert_eq!(host.control("resume").0, 200);
+        let epoch = host.status()["epoch"].clone();
+        for attempt in 1..=3 {
+            assert_ne!(
+                host.llm("pet", "纯格式故障新请求", "本地验证").0,
+                200,
+                "{mode}"
+            );
+            let status = host.status();
+            assert_eq!(status["mode"], "running", "{mode}: {status}");
+            assert_eq!(status["epoch"], epoch);
+            assert_eq!(status["last_error"], cause);
+            assert_eq!(status["provider_failures"], json!({"main":0,"pet":attempt}));
+        }
+        assert_eq!(host.status()["model_requests"], 3);
+        assert_eq!(host.llm("pet", "不能穿透熔断", "本地验证").0, 503);
+        let operations = || fs::read_to_string(host.root.join("operations")).unwrap();
+        assert_eq!(
+            operations()
+                .lines()
+                .filter(|op| *op == "provider.complete")
+                .count(),
+            3
+        );
+        assert!(!operations().lines().any(|op| op.starts_with("speech.")
+            || op.starts_with("music.")
+            || op.starts_with("game.")));
+        let (code, response) = host.request("POST", "/send", json!({
+            "type":"comment","data":{"actor":"main","content":"健康搭档仍能接话。","username":"本地验证"}
+        }));
+        assert_eq!(code, 200, "{mode}: {response}");
+        let deadline = Instant::now() + Duration::from_secs(4);
+        while !host.root.join("speeches").exists() || host.status()["inflight"] != false {
+            assert!(
+                Instant::now() < deadline,
+                "healthy peer did not speak: {mode}"
+            );
+            thread::sleep(Duration::from_millis(20));
+        }
+        let speeches: Vec<Value> = fs::read_to_string(host.root.join("speeches"))
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(speeches.len(), 1);
+        assert_eq!(speeches[0]["actor"], "main");
+        assert_eq!(speeches[0]["op"], "speech.priority");
+        assert_eq!(
+            host.status()["provider_failures"],
+            json!({"main":0,"pet":3})
+        );
+        let db = Connection::open(&host.database).unwrap();
+        assert_eq!(
+            db.query_row("SELECT COUNT(*) FROM conversation_turns", [], |row| row
+                .get::<_, i64>(0))
+                .unwrap(),
+            4
+        );
+        assert_eq!(db.query_row("SELECT COUNT(*) FROM conversation_turns WHERE question='纯格式故障新请求' OR answer LIKE '%PRIVATE%'", [], |row|row.get::<_,i64>(0)).unwrap(), 0);
+        assert_eq!(db.query_row("SELECT COUNT(*) FROM conversation_turns WHERE character_id='main' AND question='健康搭档仍能接话。' AND answer='新一轮回复。'", [], |row|row.get::<_,i64>(0)).unwrap(), 1);
+        assert!(
+            !operations()
+                .lines()
+                .any(|op| op.starts_with("music.") || op.starts_with("game."))
+        );
+        assert!(
+            !fs::read_to_string(host.root.join("process.stderr"))
+                .unwrap()
+                .contains("PRIVATE")
+        );
+        fs::write(
+            host.root.join("valid"),
+            "operator rearm then a new request, never retry",
+        )
+        .unwrap();
+        assert_eq!(host.control("resume").0, 200);
+        assert_eq!(host.llm("pet", "人工恢复后的新请求", "本地验证").0, 200);
+        assert_eq!(host.status()["last_error"], "");
+        assert_eq!(
+            host.status()["provider_failures"],
+            json!({"main":0,"pet":0})
+        );
+        assert_eq!(
+            operations()
+                .lines()
+                .filter(|op| *op == "provider.complete")
+                .count(),
+            5
+        );
+    }
+}
+
+#[test]
 fn chat_provider_failure_isolates_actor_and_requires_manual_rearm_after_three() {
     let mut host = Host::new();
     host.fault_worker("chat_provider_failed");
@@ -1276,11 +1420,12 @@ fn indexed_provider_tool_completes_once_and_keeps_the_final_reply() {
 }
 
 #[test]
-fn initial_invalid_tool_replies_isolate_actor_but_post_tool_and_unauthorized_faults_pause() {
+fn initial_invalid_and_unauthorized_tools_isolate_actor_but_post_tool_faults_pause() {
     for mode in [
         "thinking_invalid_tool_recoverable",
         "thinking_invalid_tool_three",
         "thinking_invalid_tool_followup",
+        "thinking_invalid_tool_followup_empty",
         "thinking_unauthorized_tool",
     ] {
         let mut host = Host::new();
@@ -1300,10 +1445,7 @@ fn initial_invalid_tool_replies_isolate_actor_but_post_tool_and_unauthorized_fau
         };
         for n in 1..=attempts {
             assert_ne!(host.llm("pet", "本地格式故障夹具", "验证观众").0, 200);
-            let should_pause = matches!(
-                mode,
-                "thinking_invalid_tool_followup" | "thinking_unauthorized_tool"
-            );
+            let should_pause = mode.starts_with("thinking_invalid_tool_followup");
             assert_eq!(
                 host.status()["mode"],
                 if should_pause { "paused" } else { "running" },
@@ -1321,14 +1463,14 @@ fn initial_invalid_tool_replies_isolate_actor_but_post_tool_and_unauthorized_fau
                 .lines()
                 .filter(|op| *op == "music.volume")
                 .count(),
-            usize::from(mode == "thinking_invalid_tool_followup")
+            usize::from(mode.starts_with("thinking_invalid_tool_followup"))
         );
         assert_eq!(
             operations
                 .lines()
                 .filter(|op| *op == "provider.complete")
                 .count(),
-            attempts + usize::from(mode == "thinking_invalid_tool_followup")
+            attempts + usize::from(mode.starts_with("thinking_invalid_tool_followup"))
         );
         let archived = || {
             Connection::open(&host.database)
@@ -1406,13 +1548,10 @@ fn rejected_thinking_replies_keep_static_causes_and_finish_summaries_without_raw
         let (status, reply) = host.llm("main", "本地诊断夹具。", "观众甲");
         assert_ne!(status, 200, "{reply}");
         assert_eq!(host.status()["last_error"], expected_code);
+        assert_eq!(host.status()["mode"], "running");
         assert_eq!(
-            host.status()["mode"],
-            if mode == "thinking_blank" {
-                "running"
-            } else {
-                "paused"
-            }
+            host.status()["provider_failures"],
+            json!({"main":1,"pet":0})
         );
         assert_eq!(host.status()["model_requests"], 1);
         let log = fs::read_to_string(host.root.join("process.stderr")).unwrap();
@@ -1924,6 +2063,155 @@ fn game_observation_failure_stops_only_game_when_worker_acknowledges_pause() {
         } else {
             assert_eq!(host.status()["last_error"], "game_pause_failed");
         }
+    }
+}
+
+#[test]
+fn rejected_game_plans_stop_only_game_before_input_and_pet_still_speaks_and_remembers() {
+    for (fault, cause, expected_mode) in [
+        ("game_plan_malformed", "game_invalid_plan", "running"),
+        (
+            "game_plan_coordinates",
+            "game_invalid_coordinates",
+            "running",
+        ),
+        (
+            "game_plan_commentary",
+            "game_commentary_rejected",
+            "running",
+        ),
+        ("game_plan_tool", "game_plan_expected", "running"),
+        (
+            "game_plan_thinking",
+            "thinking_invalid_reasoning",
+            "running",
+        ),
+        (
+            "game_plan_completion",
+            "provider_response_rejected",
+            "running",
+        ),
+        ("game_plan_receipt", "invalid_provider_receipt", "running"),
+        (
+            "game_plan_malformed_pause_failed",
+            "game_invalid_plan",
+            "paused",
+        ),
+        (
+            "game_plan_malformed_pause_wrong_mode",
+            "game_invalid_plan",
+            "paused",
+        ),
+    ] {
+        let mut host = Host::new();
+        host.fault_worker(fault);
+        let mut profile: Value = serde_json::from_slice(&fs::read(&host.profile).unwrap()).unwrap();
+        profile["game_agent"] = json!({
+            "autonomy":{"enabled":true,"interval_seconds":1,"goal":"观察现有存档。"},
+            "broadcast_tools":{"enable":true}
+        });
+        profile["content_safety"] = json!({"private_terms":["FIXTURE_PRIVATE_COMMENTARY"]});
+        if fault == "game_plan_thinking" {
+            profile["chatgpt"]["model"] = json!("deepseek-fixture");
+        }
+        fs::write(&host.profile, serde_json::to_vec(&profile).unwrap()).unwrap();
+        host.migrate();
+        host.start();
+        assert_eq!(host.control("resume").0, 200);
+        let epoch = host.status()["epoch"].clone();
+        assert_eq!(
+            host.request("POST", "/game/control", json!({"action":"resume"}))
+                .0,
+            200
+        );
+        let deadline = Instant::now() + Duration::from_secs(8);
+        loop {
+            let status = host.status();
+            if status["last_error"] != "" && status["inflight"] == false {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "game plan was not rejected: {fault}: {status}"
+            );
+            thread::sleep(Duration::from_millis(20));
+        }
+        // Confirm no automatic planning retry after the asynchronous pause receipt.
+        thread::sleep(Duration::from_millis(1200));
+        let status = host.status();
+        assert_eq!(status["mode"], expected_mode, "{fault}: {status}");
+        assert_eq!(status["game_last_error"], cause, "{fault}");
+        assert_eq!(
+            host.request("GET", "/game/status", Value::Null).1["data"]["mode"],
+            "manual"
+        );
+        let db = Connection::open(&host.database).unwrap();
+        assert_eq!(
+            db.query_row("SELECT COUNT(*) FROM conversation_turns", [], |r| r
+                .get::<_, i64>(0))
+                .unwrap(),
+            3
+        );
+        let operations = || fs::read_to_string(host.root.join("operations")).unwrap();
+        assert_eq!(
+            operations()
+                .lines()
+                .filter(|op| *op == "provider.complete")
+                .count(),
+            1
+        );
+        assert!(!operations().lines().any(|op| matches!(
+            op,
+            "game.move"
+                | "game.click"
+                | "game.drag"
+                | "game.right_click"
+                | "music.volume"
+                | "speech.priority"
+                | "speech.background"
+        )));
+        if expected_mode == "running" {
+            assert_eq!(status["epoch"], epoch);
+            let (code, response) = host.request("POST", "/send", json!({
+                "type":"comment","data":{"actor":"pet","content":"游戏暂停后请听我这一句。","username":"本地验证"}
+            }));
+            assert_eq!(code, 200, "{fault}: {response}");
+            let deadline = Instant::now() + Duration::from_secs(4);
+            loop {
+                if host.root.join("speeches").exists() && host.status()["inflight"] == false {
+                    break;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "pet did not dispatch speech: {fault}"
+                );
+                thread::sleep(Duration::from_millis(20));
+            }
+            let speeches: Vec<Value> = fs::read_to_string(host.root.join("speeches"))
+                .unwrap()
+                .lines()
+                .map(|line| serde_json::from_str(line).unwrap())
+                .collect();
+            assert_eq!(speeches.len(), 1, "{fault}");
+            assert_eq!(speeches[0]["actor"], "pet");
+            assert_eq!(speeches[0]["op"], "speech.priority");
+            assert_eq!(db.query_row("SELECT COUNT(*) FROM conversation_turns WHERE character_id='pet' AND question='游戏暂停后请听我这一句。' AND answer='新一轮回复。'", [], |r|r.get::<_, i64>(0)).unwrap(), 1);
+            assert_eq!(host.status()["game_last_error"], cause);
+            assert_eq!(host.status()["mode"], "running");
+            assert_eq!(
+                operations()
+                    .lines()
+                    .filter(|op| *op == "provider.complete")
+                    .count(),
+                2
+            );
+        } else {
+            assert_eq!(status["last_error"], "game_pause_failed");
+        }
+        assert!(!operations().lines().any(|op| matches!(
+            op,
+            "game.move" | "game.click" | "game.drag" | "game.right_click" | "music.volume"
+        )));
     }
 }
 
