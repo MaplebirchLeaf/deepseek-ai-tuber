@@ -15,3 +15,5 @@ ui/admin/assets/admin.js linguist-generated=true
 ui/admin/assets/admin.css linguist-generated=true
 src/protobuf/*_pb2.py linguist-generated=true
 vendor/** linguist-vendored=true
+# Keep the pinned third-party IDL byte-identical to its recorded upstream SHA.
+tools/companion_events/vendor/isimpledom/ISimpleDOMNode.idl -text -whitespace linguist-vendored=true
