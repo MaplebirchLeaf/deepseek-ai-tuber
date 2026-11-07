@@ -70,6 +70,8 @@ for line in sys.stdin:
         pass
     elif mode == 'classified_error':
         emit({'protocol':1,'rpc_id':request['rpc_id'],'ok':False,'error':request['reason']})
+    elif mode == 'custom_reply':
+        emit({'protocol':1,'rpc_id':request['rpc_id'],**request['response']})
     elif mode == 'error' and request['op'] == 'reject':
         emit({'protocol':1,'rpc_id':request['rpc_id'],'ok':False,'error':'not_ready'})
     else:
@@ -77,6 +79,66 @@ for line in sys.stdin:
 if mode == 'graceful':
     pathlib.Path(marker).write_text('closed')
 "#;
+
+#[test]
+fn only_429_accepts_a_bounded_typed_cooldown_without_closing_the_pipe() {
+    let fixture = Fixture::new();
+    let worker = fixture.spawn("custom_reply", false);
+    let client = worker.client();
+    for seconds in [1, 300] {
+        let error = client
+            .call(
+                "provider",
+                json!({"response":{
+            "ok":false,"error":"provider_rate_limited","retry_after_seconds":seconds}}),
+                WAIT,
+            )
+            .unwrap_err();
+        assert_eq!(error.code(), "rpc_provider_rate_limited");
+        assert_eq!(error, RpcError::WorkerProviderRateLimited(seconds));
+        assert!(client.is_healthy());
+    }
+}
+
+#[test]
+fn welcome_deadline_is_a_typed_rejection_on_a_healthy_pipe() {
+    let fixture = Fixture::new();
+    let worker = fixture.spawn("classified_error", false);
+    let client = worker.client();
+    let error = client
+        .call(
+            "provider.complete",
+            json!({"reason":"welcome_timeout"}),
+            WAIT,
+        )
+        .unwrap_err();
+    assert_eq!(error.code(), "rpc_welcome_timeout");
+    assert!(client.is_healthy());
+}
+
+#[test]
+fn retry_metadata_is_rejected_for_missing_extra_or_unbounded_error_shapes() {
+    for response in [
+        json!({"ok":false,"error":"provider_rate_limited"}),
+        json!({"ok":false,"error":"provider_rate_limited","retry_after_seconds":0}),
+        json!({"ok":false,"error":"provider_rate_limited","retry_after_seconds":301}),
+        json!({"ok":false,"error":"provider_rate_limited","retry_after_seconds":true}),
+        json!({"ok":false,"error":"provider_rate_limited","retry_after_seconds":"30"}),
+        json!({"ok":false,"error":"provider_rate_limited","retry_after_seconds":30.5}),
+        json!({"ok":false,"error":"provider_rate_limited","retry_after_seconds":30,"other":1}),
+        json!({"ok":false,"error":"provider_failed","retry_after_seconds":30}),
+        json!({"ok":true,"result":{},"retry_after_seconds":30}),
+    ] {
+        let fixture = Fixture::new();
+        let worker = fixture.spawn("custom_reply", false);
+        let client = worker.client();
+        assert_eq!(
+            client.call("provider", json!({"response":response}), WAIT),
+            Err(RpcError::InvalidFrame)
+        );
+        assert!(!client.is_healthy());
+    }
+}
 
 struct Fixture(PathBuf);
 impl Fixture {
@@ -436,6 +498,8 @@ fn known_worker_failure_codes_remain_diagnostic_without_echoing_arbitrary_text()
     let client = worker.client();
     for (reason, expected) in [
         ("provider_failed", "rpc_provider_failed"),
+        ("provider_unavailable", "rpc_provider_unavailable"),
+        ("provider_cooling_down", "rpc_provider_cooling_down"),
         ("provider_unconfigured", "rpc_provider_unconfigured"),
         ("invalid_provider_request", "rpc_invalid_provider_request"),
         ("game_failed", "rpc_game_failed"),

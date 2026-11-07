@@ -10,6 +10,8 @@
     window.__songroomLipSync = 0;
     window.__songroomLipStatus = { ready: false, playing: false, sourcePid: 0, sessionCount: 0, raw: 0 };
     function receive(data) {
+      if (data?.actors)
+        data = data.actors[actor] || null;
       const age = Date.now() / 1000 - (data?.updated_at || 0);
       const raw = Math.max(0, Math.min(1, Number(data?.peak) || 0));
       const playing = !!data && age >= -2 && age < 1.5 && data.source_pid > 0 && data.session_count > 0;
@@ -90,7 +92,7 @@
         const parent = window.parent;
         if (parent && parent !== window && parent.StageClient?.subscribeMouth) {
           source = "shared";
-          unsubscribe = parent.StageClient.subscribeMouth(receive);
+          unsubscribe = parent.StageClient.subscribeMouth(receive, actor);
         }
       } catch {}
       if (!unsubscribe) {

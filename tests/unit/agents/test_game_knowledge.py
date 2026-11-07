@@ -8,8 +8,9 @@ from utils.game_agent import GameAgent
 
 def test_runtime_game_skill_loads_authored_guidance_not_codex_files():
     skill=probably_stolen_skill()
-    assert skill and skill['version']=='1.0-REV6'
-    assert '固定坐标' in skill['guidance'] and '便笺屏' in skill['guidance']
+    assert skill and skill['version']=='1.0-REV12'
+    assert '谈判台面' in skill['guidance'] and 'wiki_search' in skill['guidance']
+    assert '不能替代当前版本的新观察' in skill['guidance']
     assert 'http' not in skill['guidance']  # Source metadata is not a model instruction.
 
 

@@ -145,9 +145,16 @@ def test_caption_carries_only_the_actual_playback_identity_and_clear_has_no_iden
     message = {'speaker': 'pet', 'runtime_playback_epoch': audio.runtime_control.playback_epoch,
                'playback_id': 'f'*32}  # Message data cannot choose a playback identity.
     assert audio._publish_caption('欢迎坐坐。', message, playback_id='a'*32)
-    assert published[-1] == {'content': '欢迎坐坐。', 'speaker': 'pet', 'playback_id': 'a'*32}
+    first_order = published[-1]['order']
+    assert type(first_order) is int and first_order > 0
+    assert published[-1] == {'content': '欢迎坐坐。', 'speaker': 'pet', 'playback_id': 'a'*32, 'order': first_order}
     assert audio._publish_caption('', message)
-    assert published[-1] == {'content': '', 'speaker': 'pet'}
+    second_order = published[-1]['order']
+    assert second_order > first_order
+    assert published[-1] == {'content': '', 'speaker': 'pet', 'order': second_order}
+    assert audio._publish_caption('', clear_all=True)
+    assert published[-1]['clear_all'] == 1 and published[-1]['order'] > second_order
+    assert 'playback_id' not in published[-1]
 
 
 def test_old_song_lyrics_cannot_reappear_after_emergency_and_resume(audio, monkeypatch):

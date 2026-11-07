@@ -72,6 +72,214 @@ fn high_priority_first_equal_priority_fifo_without_payload_ordering() {
 }
 
 #[test]
+fn typed_social_readiness_cannot_release_a_higher_priority_cooled_comment() {
+    let prepare = || {
+        let mut runtime = Runtime::new(config()).unwrap();
+        let mut leases = Vec::new();
+        for (kind, priority, text) in [
+            (EventKind::Comment, 60, "comment"),
+            (EventKind::Entrance, 40, "entry"),
+            (EventKind::Gift, 80, "gift"),
+        ] {
+            leases.push(
+                runtime
+                    .admit(
+                        Event {
+                            character: Character::Pet,
+                            kind,
+                            priority,
+                            payload: text.to_string(),
+                        },
+                        Duration::ZERO,
+                    )
+                    .unwrap(),
+            );
+        }
+        (runtime, leases)
+    };
+    // Control: the old actor-only exception releases the waiting comment as
+    // soon as the gift is finished, although only the entrance was eligible.
+    let (mut actor_only, _) = prepare();
+    let gift = actor_only
+        .start_next_ready(Duration::ZERO, [false, true])
+        .unwrap();
+    actor_only.finish(&gift).unwrap();
+    let wrongly_released = actor_only
+        .start_next_ready(Duration::ZERO, [false, true])
+        .unwrap();
+    assert_eq!(
+        actor_only.event(&wrongly_released).unwrap().kind,
+        EventKind::Comment
+    );
+    let (mut runtime, leases) = prepare();
+    for expected in [leases[2], leases[1]] {
+        assert_eq!(
+            runtime.start_next_social_ready(Duration::ZERO, [false; 2], [false, true]),
+            Ok(expected)
+        );
+        runtime.finish(&expected).unwrap();
+    }
+    assert_eq!(runtime.status().pending, 1);
+    assert_eq!(
+        runtime.start_next_social_ready(Duration::ZERO, [false; 2], [false, true]),
+        Err(RuntimeError::NoPending)
+    );
+    assert_eq!(
+        runtime.start_next_ready(Duration::ZERO, [false, true]),
+        Ok(leases[0])
+    );
+    assert_eq!(runtime.event(&leases[0]).unwrap().payload, "comment");
+    assert_eq!(runtime.status().model_requests, 0);
+}
+
+#[test]
+fn actor_ready_mask_keeps_original_main_leases_and_eligible_priority_fifo() {
+    let mut runtime = Runtime::new(config()).unwrap();
+    let main_first = runtime
+        .admit(event("main-first", 100, Character::Main), Duration::ZERO)
+        .unwrap();
+    let main_second = runtime
+        .admit(event("main-second", 100, Character::Main), Duration::ZERO)
+        .unwrap();
+    let pet_first = runtime
+        .admit(event("pet-first", 10, Character::Pet), Duration::ZERO)
+        .unwrap();
+    let pet_second = runtime
+        .admit(event("pet-second", 10, Character::Pet), Duration::ZERO)
+        .unwrap();
+    for expected in [pet_first, pet_second] {
+        assert_eq!(
+            runtime.start_next_ready(Duration::ZERO, [false, true]),
+            Ok(expected)
+        );
+        assert_eq!(
+            runtime.reserve_model_request(&main_first),
+            Err(RuntimeError::StaleLease)
+        );
+        assert_eq!(runtime.status().model_requests, 0);
+        runtime.finish(&expected).unwrap();
+    }
+    assert_eq!(runtime.status().pending, 2);
+    for expected in [main_first, main_second] {
+        assert_eq!(
+            runtime.start_next_ready(Duration::ZERO, [true, true]),
+            Ok(expected)
+        );
+        runtime.finish(&expected).unwrap();
+    }
+}
+
+#[test]
+fn all_false_actor_mask_returns_no_pending_without_consuming_a_lease_or_budget() {
+    let mut runtime = Runtime::new(config()).unwrap();
+    let main = runtime
+        .admit(event("main", 100, Character::Main), Duration::ZERO)
+        .unwrap();
+    let pet = runtime
+        .admit(event("pet", 10, Character::Pet), Duration::ZERO)
+        .unwrap();
+    for now in [
+        Duration::ZERO,
+        Duration::from_secs(1),
+        Duration::from_secs(60),
+    ] {
+        assert_eq!(
+            runtime.start_next_ready(now, [false, false]),
+            Err(RuntimeError::NoPending)
+        );
+        assert_eq!(runtime.status().pending, 2);
+        assert!(!runtime.status().inflight);
+        assert_eq!(runtime.status().model_requests, 0);
+    }
+    assert_eq!(
+        runtime.start_next_ready(Duration::from_secs(60), [true, false]),
+        Ok(main)
+    );
+    runtime.finish(&main).unwrap();
+    assert_eq!(runtime.start_next(Duration::from_secs(60)), Ok(pet));
+}
+
+#[test]
+fn masked_entries_are_revoked_by_existing_control_epochs_instead_of_returning_later() {
+    for action in [
+        ControlAction::ClearChat,
+        ControlAction::Pause,
+        ControlAction::Estop,
+    ] {
+        let mut runtime = Runtime::new(config()).unwrap();
+        let old = runtime
+            .admit(
+                event("cancelled-main", 100, Character::Main),
+                Duration::ZERO,
+            )
+            .unwrap();
+        assert_eq!(
+            runtime.start_next_ready(Duration::ZERO, [false, true]),
+            Err(RuntimeError::NoPending)
+        );
+        runtime.control(action).unwrap();
+        if action == ControlAction::Estop {
+            runtime.control(ControlAction::Reset).unwrap();
+        }
+        if action != ControlAction::ClearChat {
+            runtime.control(ControlAction::Resume).unwrap();
+        }
+        assert_eq!(
+            runtime.start_next_ready(Duration::ZERO, [true, true]),
+            Err(RuntimeError::NoPending)
+        );
+        let fresh = runtime
+            .admit(event("fresh-main", 100, Character::Main), Duration::ZERO)
+            .unwrap();
+        assert_eq!(
+            runtime.start_next_ready(Duration::ZERO, [true, true]),
+            Ok(fresh)
+        );
+        assert_ne!(fresh, old);
+        assert_eq!(
+            runtime.reserve_model_request(&old),
+            Err(RuntimeError::StaleLease)
+        );
+    }
+}
+
+#[test]
+fn actor_masks_keep_physical_inflight_and_speech_interval_guards() {
+    let mut runtime = Runtime::new(RuntimeConfig {
+        min_speech_interval: Duration::from_secs(10),
+        ..config()
+    })
+    .unwrap();
+    let pet = runtime
+        .admit(event("pet", 0, Character::Pet), Duration::ZERO)
+        .unwrap();
+    assert_eq!(
+        runtime.start_next_ready(Duration::ZERO, [false, true]),
+        Ok(pet)
+    );
+    let main = runtime
+        .admit(event("main", 100, Character::Main), Duration::ZERO)
+        .unwrap();
+    assert_eq!(
+        runtime.start_next_ready(Duration::ZERO, [true, true]),
+        Err(RuntimeError::InflightBusy)
+    );
+    runtime.finish(&pet).unwrap();
+    assert_eq!(
+        runtime.start_next_ready(Duration::from_secs(9), [false, false]),
+        Err(RuntimeError::NoPending)
+    );
+    assert_eq!(
+        runtime.start_next_ready(Duration::from_secs(9), [true, false]),
+        Err(RuntimeError::SpeechRateLimited)
+    );
+    assert_eq!(
+        runtime.start_next_ready(Duration::from_secs(10), [true, false]),
+        Ok(main)
+    );
+}
+
+#[test]
 fn capacity_counts_current_inflight_and_does_not_replace_old_events() {
     let mut runtime = Runtime::new(RuntimeConfig {
         max_pending: 2,

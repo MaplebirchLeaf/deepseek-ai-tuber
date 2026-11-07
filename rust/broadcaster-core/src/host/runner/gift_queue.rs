@@ -6,12 +6,14 @@ struct Batch {
     event: AcceptedInteraction,
     epoch: u64,
     first_seen: Duration,
+    reacted: bool,
 }
 
 #[derive(Default)]
 pub(super) struct GiftQueue {
     pending: VecDeque<Batch>,
     last_success: Option<Duration>,
+    last_reaction: Option<Duration>,
 }
 impl GiftQueue {
     fn prune(&mut self, epoch: u64, now: Duration) {
@@ -53,8 +55,13 @@ impl GiftQueue {
             event,
             epoch,
             first_seen: now,
+            reacted: false,
         });
         true
+    }
+    pub(super) fn has_pending(&mut self, epoch: u64, now: Duration) -> bool {
+        self.prune(epoch, now);
+        !self.pending.is_empty()
     }
     /// Inspection does not remove a batch or renew its dwell/expiry on a rejected admission.
     pub(super) fn ready(&mut self, epoch: u64, now: Duration) -> Option<&AcceptedInteraction> {
@@ -73,12 +80,40 @@ impl GiftQueue {
     pub(super) fn pop(&mut self) -> Option<AcceptedInteraction> {
         self.pending.pop_front().map(|batch| batch.event)
     }
+    /// Visual acknowledgement is independent of model admission and its cooldown.
+    pub(super) fn reaction_ready(
+        &mut self,
+        epoch: u64,
+        now: Duration,
+    ) -> Option<&AcceptedInteraction> {
+        self.prune(epoch, now);
+        if self
+            .last_reaction
+            .is_some_and(|last| now < last || now - last < Duration::from_millis(750))
+        {
+            return None;
+        }
+        self.pending
+            .iter()
+            .find(|batch| !batch.reacted)
+            .map(|batch| &batch.event)
+    }
+    pub(super) fn reacted(&mut self, now: Duration) {
+        if let Some(batch) = self.pending.iter_mut().find(|batch| !batch.reacted) {
+            batch.reacted = true;
+            self.last_reaction = Some(now);
+        }
+    }
+    pub(super) fn visual_reserved(&self) -> bool {
+        self.pending.front().is_some_and(|batch| batch.reacted)
+    }
     pub(super) fn delivered(&mut self, now: Duration) {
         self.last_success = Some(now);
     }
     pub(super) fn clear(&mut self) {
         self.pending.clear();
         self.last_success = None;
+        self.last_reaction = None;
     }
     #[cfg(test)]
     pub(super) fn len(&self) -> usize {
@@ -100,6 +135,42 @@ mod tests {
     }
     fn at(seconds: u64) -> Duration {
         Duration::from_secs(seconds)
+    }
+    #[test]
+    fn visual_ack_is_immediate_once_per_batch_without_waiting_for_speech_admission() {
+        let mut queue = GiftQueue::default();
+        queue.push(event("companion:r:a", "小心心", 1), 1, at(0));
+        assert!(queue.ready(1, at(0)).is_none());
+        assert!(queue.reaction_ready(1, at(0)).is_some());
+        queue.reacted(at(0));
+        queue.push(event("companion:r:a", "小心心", 2), 1, at(0));
+        assert!(queue.reaction_ready(1, at(1)).is_none());
+        assert_eq!(queue.ready(1, at(1)).unwrap().quantity, 3);
+        queue.push(event("companion:r:b", "鲜花", 1), 1, at(1));
+        assert_eq!(queue.reaction_ready(1, at(1)).unwrap().text, "鲜花");
+        queue.reacted(at(1));
+        assert!(queue.reaction_ready(1, at(2)).is_none());
+        assert_eq!(queue.len(), 2);
+    }
+    #[test]
+    fn visual_ack_respects_epoch_expiry_and_burst_cooldown() {
+        let mut queue = GiftQueue::default();
+        queue.push(event("companion:r:a", "小心心", 1), 7, at(0));
+        queue.reacted(at(0));
+        queue.push(event("companion:r:b", "鲜花", 1), 7, at(0));
+        assert!(
+            queue
+                .reaction_ready(7, Duration::from_millis(749))
+                .is_none()
+        );
+        assert!(
+            queue
+                .reaction_ready(7, Duration::from_millis(750))
+                .is_some()
+        );
+        assert!(queue.reaction_ready(8, at(1)).is_none());
+        queue.push(event("companion:r:b", "鲜花", 1), 8, at(1));
+        assert!(queue.reaction_ready(8, at(46)).is_none());
     }
     #[test]
     fn rate_limit_retry_retains_the_same_batch_until_success() {
@@ -126,6 +197,21 @@ mod tests {
         assert!(queue.ready(1, Duration::from_millis(2201)).is_some());
         assert!(queue.pop().is_some());
         assert!(queue.ready(1, at(3)).is_none());
+    }
+    #[test]
+    fn pending_priority_survives_dwell_cooldown_but_not_expiry_or_epoch_change() {
+        let mut queue = GiftQueue::default();
+        queue.push(event("companion:room:a", "花", 1), 7, Duration::ZERO);
+        assert!(queue.ready(7, Duration::ZERO).is_none());
+        assert!(queue.has_pending(7, Duration::ZERO));
+        queue.pop();
+        queue.delivered(at(1));
+        queue.push(event("companion:room:b", "花", 1), 7, at(1));
+        assert!(queue.ready(7, at(2)).is_none());
+        assert!(queue.has_pending(7, at(2)));
+        assert!(!queue.has_pending(8, at(2)));
+        queue.push(event("companion:room:b", "花", 1), 8, at(2));
+        assert!(!queue.has_pending(8, at(47)));
     }
     #[test]
     fn rapid_combo_merges_before_first_admission_without_renewing_the_dwell() {

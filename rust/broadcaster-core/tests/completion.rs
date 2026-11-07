@@ -60,6 +60,51 @@ fn tool(name: &str, arguments: &str) -> Value {
 }
 
 #[test]
+fn stage_tool_exposes_only_three_typed_talents_and_reports_sent_not_completed() {
+    let mut request = request(vec![Message::User("吹个泡泡吧".into())], false);
+    request.stage_tools = true;
+    let encoded = encode_request(&request);
+    assert_eq!(encoded["tools"].as_array().unwrap().len(), 1);
+    assert_eq!(encoded["tools"][0]["function"]["name"], "stage_perform");
+    assert_eq!(
+        encoded["tools"][0]["function"]["parameters"]["properties"]["name"]["enum"],
+        json!(["spray", "bubble", "selfie"])
+    );
+    for (name, talent) in [
+        ("spray", StageTalent::Spray),
+        ("bubble", StageTalent::Bubble),
+        ("selfie", StageTalent::Selfie),
+    ] {
+        let ModelReply::Tool(call) =
+            parse_completion(&tool("stage_perform", &json!({"name":name}).to_string())).unwrap()
+        else {
+            panic!("tool expected")
+        };
+        assert_eq!(call.action(), &ToolAction::StagePerform { name: talent });
+    }
+    for args in [
+        r#"{"name":"loop"}"#,
+        r#"{"name":"selfie","actor":"main"}"#,
+        r#"{"name":"../../private"}"#,
+    ] {
+        assert!(parse_completion(&tool("stage_perform", args)).is_err());
+    }
+    request.messages.push(Message::ToolResult {
+        id: "stage-1".into(),
+        outcome: ToolOutcome::Sent,
+    });
+    assert_eq!(
+        serde_json::from_str::<Value>(
+            encode_request(&request)["messages"][1]["content"]
+                .as_str()
+                .unwrap()
+        )
+        .unwrap(),
+        json!({"status":"sent","completion":"unverified"})
+    );
+}
+
+#[test]
 fn encode_preserves_rust_selected_persona_and_history_without_provider_credentials() {
     let mut request = request(
         vec![

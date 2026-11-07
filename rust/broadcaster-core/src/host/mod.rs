@@ -111,16 +111,45 @@ pub(crate) fn load_game_guidance(root: &Path) -> String {
     let Ok(value) = serde_json::from_slice::<serde_json::Value>(&raw) else {
         return String::new();
     };
-    value
+    let common = value
         .get("guidance")
         .and_then(|v| v.as_array())
-        .map(|items| {
-            items
-                .iter()
-                .filter_map(|v| v.as_str())
-                .take(20)
-                .collect::<Vec<_>>()
-                .join("\n")
-        })
-        .unwrap_or_default()
+        .into_iter()
+        .flatten();
+    let version = value
+        .get("version_guidance")
+        .and_then(|v| v.get(game_experience::GAME_VERSION))
+        .and_then(|v| v.as_array())
+        .into_iter()
+        .flatten();
+    common
+        .chain(version)
+        .filter_map(|v| v.as_str())
+        .take(20)
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+#[cfg(test)]
+mod guidance_tests {
+    use super::*;
+    #[test]
+    fn only_current_version_guidance_is_exposed_and_old_sources_remain_on_disk() {
+        let root = std::env::temp_dir().join(format!("game-guidance-{}", new_boot_id().unwrap()));
+        let folder = root.join("configs/game_skills");
+        fs::create_dir_all(&folder).unwrap();
+        let path = folder.join("probably-stolen.json");
+        let value = serde_json::json!({"guidance":["common"],"version_guidance":{
+            "probably-stolen-100-rev6:6398d44a":["old-stage-number"],
+            game_experience::GAME_VERSION:["current-layout"]}});
+        fs::write(&path, value.to_string()).unwrap();
+        let result = load_game_guidance(&root);
+        assert_eq!(result, "common\ncurrent-layout");
+        assert!(
+            fs::read_to_string(path)
+                .unwrap()
+                .contains("old-stage-number")
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
 }

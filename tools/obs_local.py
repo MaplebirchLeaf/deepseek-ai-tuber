@@ -337,13 +337,15 @@ async def verify(obs, args):
         requests.get('http://127.0.0.1:5500/thinking', params={'on': 1}, timeout=3).raise_for_status()
         await asyncio.sleep(1)
         requests.get('http://127.0.0.1:5500/thinking', params={'on': 0}, timeout=3).raise_for_status()
-        result = requests.post('http://127.0.0.1:8082/send', json={'type': 'replay', 'data': {'type': 'replay', 'file_path': str(args.audio.resolve()), 'content': args.text}}, timeout=5).json()
+        result = requests.post('http://127.0.0.1:8082/send', headers={'X-Dafeiyu-Operator': '1'}, json={'type': 'replay', 'data': {'type': 'replay', 'file_path': str(args.audio.resolve()), 'content': args.text}}, timeout=5).json()
         if result.get('code') != 200:
             raise RuntimeError('Original replay queue rejected audio')
         captured = gift_sent = gift_captured = False
         while time.monotonic() - start < 18:
             elapsed = time.monotonic() - start
-            mouth = json.loads((root / 'out/songroom/mouth.json').read_text())
+            signal = requests.get('http://127.0.0.1:5500/out/songroom/mouth.json', timeout=3)
+            signal.raise_for_status()
+            mouth = signal.json()
             rows.append({'elapsed': round(elapsed, 2), 'mouth': mouth})
             await obs.call('GetRecordStatus')
             if not captured and elapsed > 3.2 and mouth.get('session_count'):

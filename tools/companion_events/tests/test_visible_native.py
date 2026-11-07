@@ -232,6 +232,13 @@ def test_actual_native_child_window_prefers_latest_public_rows_but_preserves_row
         ' if(tail.start+child_index(tail,31)!=68) return 3;\n'
         ' struct ChildWindow row=child_window(100, 1);\n'
         ' if(row.start!=0 || row.count!=64 || row.reverse || child_index(row,0)!=0) return 4;\n'
+        ' struct ChildWindow latest=child_batch(tail,0), next=child_batch(tail,8);\n'
+        ' if(latest.start!=92 || latest.count!=8 || latest.start+child_index(latest,0)!=99) return 5;\n'
+        ' if(next.start!=84 || next.count!=8 || next.start+child_index(next,0)!=91) return 6;\n'
+        ' struct ChildWindow fragments=child_batch(row,8);\n'
+        ' if(fragments.start!=8 || fragments.count!=8 || fragments.reverse) return 7;\n'
+        ' struct ChildWindow short_tail=child_batch(child_window(9,0),8);\n'
+        ' if(short_tail.start!=0 || short_tail.count!=1 || !short_tail.reverse) return 8;\n'
         ' return 0; }\n')
     binary = tmp_path/'policy'
     subprocess.run(['/usr/bin/cc', '-std=c11', '-Wall', '-Wextra', '-Werror', str(harness), '-o', str(binary)], check=True)

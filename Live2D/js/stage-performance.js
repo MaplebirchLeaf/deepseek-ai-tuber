@@ -24,6 +24,20 @@
         sad: { expression: "悲伤", gesture: "recoil" }
       }
     };
+    const reactions = {
+      DeepSeekChan: {
+        nod: { expressions: ["脸红"] },
+        look: { expressions: ["爱心眼"] },
+        tilt: { expressions: ["兔牙"] },
+        bounce: { expressions: ["＞＜"], motion: "默认手切举手" }
+      },
+      DSWhale: {
+        nod: { expressions: ["脸红", "冒爱心"] },
+        look: { expressions: ["星星眼", "情绪花花"] },
+        tilt: { expressions: ["开心兴奋"] },
+        bounce: { expressions: ["星星眼", "情绪花花", "双手比耶"] }
+      }
+    };
     function activity(state, lip, actor) {
       if (lip.playing && lip.speaker === actor)
         return "speaking";
@@ -99,6 +113,7 @@
       pose,
       gesture,
       preset: (model, mood) => presets[model]?.[mood] || null,
+      reaction: (model, name) => reactions[model]?.[name] || null,
       api: `http://127.0.0.1:${/^\d{1,5}$/.test(port || "") && portNumber > 0 && portNumber <= 65535 ? portNumber : 5500}`
     };
   })();

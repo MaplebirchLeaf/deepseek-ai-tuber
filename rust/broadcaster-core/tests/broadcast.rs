@@ -1,6 +1,7 @@
 //! Synthetic SQLite only. No production profile/database or platform/provider I/O.
 use deepseek_broadcaster_core::{
     broadcast::{BroadcastStore, InteractionKind, ManualEvent, install_schema},
+    guard::Policy,
     memory::{MemoryScope, MemoryStore},
 };
 use rusqlite::{Connection, params};
@@ -326,5 +327,191 @@ fn shared_event_id_is_exact_case_sensitive_and_sql_metacharacters_are_data() {
         )
         .unwrap(),
         1
+    );
+}
+
+fn context_policy() -> Policy {
+    Policy::from_json(
+        &json!({"schema_version":1,"private_terms":["PRIVATE_CANARY"],"blocked_terms":["BLOCKED_CANARY"],"allowed_terms":[]}),
+        None,
+    )
+}
+
+fn context_row(db: &Connection, row: (&str, &str, u64, &str, &str, bool, &str)) {
+    let (id, source, at, name, text, simulated, kind) = row;
+    db.execute("INSERT INTO broadcast_events(source,event_id,kind,occurred_at,day_key,username,text,quantity,points,simulated) VALUES(?1,?2,?3,?4,'1970-01-01',?5,?6,1,0,?7)", params![source,id,kind,at as i64,name,text,simulated]).unwrap();
+}
+
+#[test]
+fn autonomous_received_context_expires_at_45_seconds_while_direct_replies_keep_600() {
+    let f = Fixture::new();
+    let store = f.store();
+    let db = Connection::open(&f.path).unwrap();
+    let room = "a".repeat(64);
+    context_row(
+        &db,
+        (
+            "only",
+            &format!("official_companion:{room}"),
+            1000,
+            "合成观众",
+            "一次已收到的旧留言",
+            false,
+            "comment",
+        ),
+    );
+    let policy = context_policy();
+    assert_eq!(
+        store
+            .recent_autonomous_comments(&room, 1044, &policy)
+            .unwrap()
+            .len(),
+        1
+    );
+    assert!(
+        store
+            .recent_autonomous_comments(&room, 1045, &policy)
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(
+        store.recent_comments(&room, 1045, &policy).unwrap().len(),
+        1
+    );
+    assert_eq!(
+        store.recent_comments(&room, 1599, &policy).unwrap().len(),
+        1
+    );
+    assert!(
+        store
+            .recent_comments(&room, 1600, &policy)
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(
+        db.query_row("SELECT COUNT(*) FROM broadcast_events", [], |row| row
+            .get::<_, i64>(0))
+            .unwrap(),
+        1
+    );
+    assert_eq!(
+        db.query_row("SELECT COUNT(*) FROM conversation_turns", [], |row| row
+            .get::<_, i64>(0))
+            .unwrap(),
+        1
+    );
+}
+
+#[test]
+fn autonomous_context_keeps_public_room_policy_time_and_capacity_bounds() {
+    let f = Fixture::new();
+    let store = f.store();
+    let db = Connection::open(&f.path).unwrap();
+    let room = "a".repeat(64);
+    let source = format!("official_companion:{room}");
+    context_row(
+        &db,
+        (
+            "old",
+            &source,
+            955,
+            "合成观众",
+            "过期留言",
+            false,
+            "comment",
+        ),
+    );
+    for index in 0..6 {
+        context_row(
+            &db,
+            (
+                &format!("valid-{index}"),
+                &source,
+                990 + index,
+                "合成观众",
+                &format!("有效留言{index}"),
+                false,
+                "comment",
+            ),
+        );
+    }
+    for (id, at, name, text, simulated, kind) in [
+        ("future", 1001, "合成观众", "未来留言", false, "comment"),
+        ("simulated", 999, "合成观众", "模拟留言", true, "comment"),
+        (
+            "private-name",
+            999,
+            "PRIVATE_CANARY",
+            "普通留言",
+            false,
+            "comment",
+        ),
+        (
+            "blocked-text",
+            999,
+            "合成观众",
+            "BLOCKED_CANARY",
+            false,
+            "comment",
+        ),
+        ("gift", 999, "合成观众", "不是评论", false, "gift"),
+    ] {
+        context_row(&db, (id, &source, at, name, text, simulated, kind));
+    }
+    context_row(
+        &db,
+        (
+            "manual",
+            "manual",
+            999,
+            "合成观众",
+            "手工留言",
+            true,
+            "comment",
+        ),
+    );
+    for index in 0..40 {
+        context_row(
+            &db,
+            (
+                &format!("foreign-{index}"),
+                &format!("official_companion:{}", "b".repeat(64)),
+                999,
+                "合成观众",
+                "他房留言",
+                false,
+                "comment",
+            ),
+        );
+    }
+    let policy = context_policy();
+    assert_eq!(
+        store
+            .recent_autonomous_comments(&room, 1000, &policy)
+            .unwrap(),
+        (2..6)
+            .map(|index| ("合成观众".into(), format!("有效留言{index}")))
+            .collect::<Vec<_>>()
+    );
+    assert!(
+        store
+            .recent_autonomous_comments(&room, 954, &policy)
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        store
+            .recent_autonomous_comments("bad room", 1000, &policy)
+            .is_err()
+    );
+    assert!(
+        store
+            .recent_autonomous_comments(&room, u64::MAX, &policy)
+            .is_err()
+    );
+    assert!(
+        store
+            .recent_autonomous_comments(&room, 1000, &Policy::from_json(&json!({}), None))
+            .is_err()
     );
 }

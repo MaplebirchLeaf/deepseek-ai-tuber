@@ -3,6 +3,7 @@ const {test} = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const vm = require('node:vm');
+const assets = process.env.DFY_STAGE_TEST_ASSETS || 'Live2D/js';
 
 async function harness(modelName='DSWhale', actor='pet', shared=false, options={}) {
   let now=100000, sequence=0;
@@ -19,9 +20,14 @@ async function harness(modelName='DSWhale', actor='pet', shared=false, options={
     expression('喵喵手','rhand','arm',1,{pairs:{sticker:'猫猫'}}),
     expression('桌面粉魔爪','claw','claw'),
     expression('魔爪换色','claw','clawColor',1,{layer:true,requires:['桌面粉魔爪']}),
+    expression('冒爱心','heart','heart'),expression('星星眼','eyes','star'),expression('情绪花花','flower','flower'),
+    expression('双手比耶','rhand','phone7',1,{breaks:['猫猫']}),
+    expression('爱心眼','eyes',modelName==='DSWhale'?'heartEye':'key4'),
+    expression('兔牙','teeth','key9'),expression('＞＜','eyes','key5'),
   ],motions:[motion('默认手切举手','Actions'),motion('掏出手机','OpenCase',['phone']),
     motion('自拍','Selfie',['phone5'],{requires:['掏出手机']}),
-    motion('挤番茄酱','Ketchup',['arm'],{requires:['蛋包饭']}),motion('待机','Idle')],aliases:{猫猫:'猫猫贴纸'}};
+    motion('挤番茄酱','Ketchup',['arm'],{requires:['蛋包饭']}),motion('待机','Idle'),
+    motion('吹泡泡糖','Bubble'),motion('鲸鱼喷水','SprayWater')],aliases:{猫猫:'猫猫贴纸'}};
   const location={search:`?actor=${actor}`};
   const window={model_name:modelName,location};
   const subscriptions=new Set(),events=new Map(),fetches=[];
@@ -35,10 +41,10 @@ async function harness(modelName='DSWhale', actor='pet', shared=false, options={
       body:{appendChild:element=>outputs.push(element)}},
     setTimeout:fn=>{timers.push(fn);return timers.length;},clearTimeout:()=>{},
     fetch:async url=>{fetches.push(url);return {ok:true,json:async()=>url.startsWith('./')?(options.profile ?? {LocalControls:catalog}):state};}};
-  vm.runInNewContext(fs.readFileSync('Live2D/js/stage-performance.js','utf8'),scope);
-  vm.runInNewContext(fs.readFileSync('Live2D/js/model-controls.js','utf8'),scope);
+  vm.runInNewContext(fs.readFileSync(`${assets}/stage-performance.js`,'utf8'),scope);
+  vm.runInNewContext(fs.readFileSync(`${assets}/model-controls.js`,'utf8'),scope);
   await new Promise(resolve=>setImmediate(resolve));
-  const ids=['key7','ParamCheek76','mood','rice','sticker','arm','phone','phone5','claw','clawColor','ParamAngleX','ParamAngleY',
+  const ids=['key7','key4','key5','key9','ParamCheek76','mood','rice','sticker','arm','phone','phone5','phone7','heart','star','flower','heartEye','claw','clawColor','ParamAngleX','ParamAngleY',
     'ParamAngleZ','ParamBodyAngleX','ParamBodyAngleZ','ParamEyeBallX','ParamEyeBallY','ParamBrowLY','ParamBrowRY','ParamMouthOpenY'];
   const values=ids.map(()=>0), baseline=values.slice();
   const core={parameters:{ids,defaultValues:ids.map(()=>0)}};
@@ -54,6 +60,7 @@ async function harness(modelName='DSWhale', actor='pet', shared=false, options={
       setIsLoop:value=>{loop=value;},setIsLoopFadeIn:value=>{loopFadeIn=value;},
     }];
   }));
+  for(const name of options.missingClips || []) clips.delete(name);
   const model={_model:{getModel:()=>core,
     setParameterValueById:rejectStringIds,
     setParameterValueByIndex:set,
@@ -86,7 +93,8 @@ async function harness(modelName='DSWhale', actor='pet', shared=false, options={
     lifecycle:type=>{for(const fn of events.get(type)||[])fn();},
     clipFlags:key=>({loop:clips.get(key).isLoop(),loopFadeIn:clips.get(key).isLoopFadeIn()}),
     value:id=>values[ids.indexOf(id)], expressions:()=>JSON.parse(outputs[0].dataset.expressions),
-    command:async(effect,target=actor)=>poll({effect,effect_actor:target,effect_at:now/1000,effect_seq:++sequence}),
+    command:async(effect,target=actor,expires=now+1500)=>poll({effect,effect_actor:target,effect_at:now/1000,
+      effect_expires_at_ms:effect==='talent:cancel'?undefined:expires,effect_seq:++sequence}),
     reply:async(text,speaker=actor)=>poll({id:sequence+1,at:now/1000,text,speaker}),
     complete:()=>{const callback=callbacks.shift();assert.ok(callback,'there is an active clip');callback();}};
 }
@@ -153,6 +161,159 @@ test('selfie uses its native groups in preparation order and restores on complet
   assert.deepEqual(h.calls.filter(call=>call[0]==='start'),[['start','OpenCase',0],['start','Selfie',0]]);
   h.complete();h.frame();h.frame();
   assert.match(h.output.dataset.phase,/完成/);assert.equal(h.value('arm'),0);
+});
+
+test('automatic selfie keeps native preparation and restores without manual takeover',async()=>{
+  const h=await harness();
+  await h.command('talent:selfie');h.frame();
+  assert.deepEqual(h.calls.filter(c=>c[0]==='start'),[['start','OpenCase',0]]);
+  h.complete();h.frame();h.complete();h.frame();
+  await h.reply('欢迎回来！');h.frame();h.frame(300);
+  assert.ok(h.expressions().includes('开心兴奋'),'talent does not reserve fifteen seconds of manual control');
+});
+
+test('automatic talent is bounded, role scoped and respects manual takeover',async()=>{
+  const h=await harness();
+  await h.command('talent:bubble');h.frame();h.complete();h.frame();
+  await h.command('talent:bubble');h.frame();
+  assert.equal(h.calls.filter(c=>c[0]==='start').length,1,'fresh sequence cannot spam the talent');
+  h.frame(8100);await h.command('talent:spray');h.frame();
+  assert.equal(h.calls.filter(c=>c[0]==='start').length,2);
+  const manual=await harness();
+  await manual.command('live2d:expression:脸红');manual.frame();
+  await manual.command('talent:selfie');manual.frame();
+  assert.equal(manual.calls.filter(c=>c[0]==='start').length,0);
+  const main=await harness('DeepSeekChan','main');
+  await main.command('talent:selfie');main.frame();
+  assert.equal(main.calls.filter(c=>c[0]==='start').length,0);
+});
+
+test('gift and cancellation interrupt automatic talent but preserve manual motion',async()=>{
+  for(const effect of ['gift:gesture:nod','talent:cancel']) {
+    const h=await harness();await h.command('talent:selfie');h.frame();
+    await h.command(effect);h.frame();h.frame();
+    assert.equal(h.value('arm'),0);
+    assert.equal(h.calls.filter(c=>c[0]==='start').length,1,'cancelled preparation cannot advance');
+    if(effect.startsWith('gift:')) assert.ok(h.expressions().includes('脸红'));
+  }
+  const manual=await harness();await manual.command('live2d:motion:自拍');manual.frame();
+  await manual.command('talent:cancel');manual.frame();manual.complete();manual.frame();
+  assert.equal(manual.calls.filter(c=>c[0]==='start').length,2);
+});
+
+test('disabled or queued-cancelled talent never reaches a native clip',async()=>{
+  for(const cancelled of [false,true]) {
+    const h=await harness();await h.command('talent:selfie');
+    if(cancelled) await h.command('talent:cancel');
+    else h.window.__stageReactionsEnabled=false;
+    h.frame();
+    assert.equal(h.calls.filter(c=>c[0]==='start').length,0);
+  }
+});
+
+test('gift happiness is brief and does not seize manual expressions',async()=>{
+  const h=await harness();await h.command('gift:gesture:tilt');h.frame();h.frame(300);
+  assert.ok(h.expressions().includes('开心兴奋'));
+  h.frame(1900);h.frame(300);assert.deepEqual(h.expressions(),[]);
+  await h.command('live2d:expression:脸红');h.frame();h.frame(300);
+  await h.command('gift:gesture:nod');h.frame();h.frame(300);
+  assert.deepEqual(h.expressions(),['脸红']);
+});
+
+test('gift gestures choose existing role-specific expression combinations',async()=>{
+  const choices={
+    DSWhale:{nod:['脸红','冒爱心'],look:['星星眼','情绪花花'],tilt:['开心兴奋'],bounce:['星星眼','情绪花花','双手比耶']},
+    DeepSeekChan:{nod:['脸红'],look:['爱心眼'],tilt:['兔牙'],bounce:['＞＜']},
+  };
+  for(const [modelName,reactions] of Object.entries(choices)) for(const [gesture,names] of Object.entries(reactions)) {
+    const h=await harness(modelName,modelName==='DSWhale'?'pet':'main');
+    await h.command(`gift:gesture:${gesture}`);h.frame();h.frame(300);
+    assert.deepEqual(h.expressions().sort(),names.slice().sort(),`${modelName}: ${gesture}`);
+    if(modelName==='DeepSeekChan' && gesture==='bounce') {
+      assert.deepEqual(h.calls.filter(c=>c[0]==='start'),[['start','Actions',0]]);
+      h.complete();h.frame();assert.deepEqual(h.expressions(),['＞＜']);
+    }
+  }
+});
+
+test('temporary gift restores displaced props and a new gift owns its own expiry',async()=>{
+  const h=await harness();await h.command('live2d:expression:猫猫贴纸');h.frame();h.frame(16000);
+  await h.command('gift:gesture:bounce');h.frame();h.frame(300);
+  assert.ok(!h.expressions().includes('猫猫贴纸'));
+  await h.command('gift:gesture:nod');h.frame();h.frame(1500);
+  assert.deepEqual(h.expressions().sort(),['猫猫贴纸','脸红','冒爱心'].sort(),'old expiry cannot erase the newer gift or its original prop');
+  h.frame(400);
+  assert.deepEqual(h.expressions(),['猫猫贴纸']);assert.equal(h.value('phone7'),0);
+});
+
+test('manual override and cancellation retire gift snapshots without later rollback',async()=>{
+  const h=await harness('DeepSeekChan','main');
+  await h.command('gift:gesture:bounce');h.frame();
+  await h.command('live2d:expression:脸红');h.frame();h.frame(2200);h.complete();h.frame();
+  assert.deepEqual(h.expressions(),['脸红']);assert.equal(h.value('arm'),0);
+  const cancelled=await harness();await cancelled.command('live2d:expression:猫猫贴纸');cancelled.frame();cancelled.frame(16000);
+  await cancelled.command('gift:gesture:bounce');cancelled.frame();
+  await cancelled.command('talent:cancel');cancelled.frame();cancelled.frame(2200);
+  assert.deepEqual(cancelled.expressions(),['猫猫贴纸']);
+});
+
+test('manual reset and clear retire the gift snapshot permanently',async()=>{
+  for(const command of ['live2d:reset','live2d:clear:猫猫贴纸']) {
+    const h=await harness();await h.command('live2d:expression:猫猫贴纸');h.frame();h.frame(16000);
+    await h.command('gift:gesture:bounce');h.frame();
+    await h.command(command);h.frame();h.frame(2200);
+    assert.deepEqual(h.expressions(),[],command);
+    assert.equal(h.value('sticker'),0);assert.equal(h.value('phone7'),0);
+  }
+});
+
+test('main celebration skips a missing native clip while keeping its brief expression',async()=>{
+  const h=await harness('DeepSeekChan','main',false,{missingClips:['Actions_0']});
+  await h.command('gift:gesture:bounce');h.frame();h.frame(300);
+  assert.equal(h.calls.filter(c=>c[0]==='start').length,0);assert.deepEqual(h.expressions(),['＞＜']);
+  h.frame(1800);assert.deepEqual(h.expressions(),[]);
+});
+
+test('gift snapshot keeps layered props and never revives an expired mood',async()=>{
+  const h=await harness();await h.command('live2d:expression:魔爪换色');h.frame();h.frame(16000);
+  await h.command('gift:gesture:bounce');h.frame();h.frame(1900);
+  assert.deepEqual(h.expressions().sort(),['桌面粉魔爪','魔爪换色'].sort());
+  const expired=await harness('DeepSeekChan','main');await expired.reply('谢谢你');expired.frame();expired.frame(3000);
+  await expired.command('gift:gesture:nod');expired.frame();expired.frame(1800);
+  assert.deepEqual(expired.expressions(),[],'the prior short mood expired during the gift');
+});
+
+test('gift feedback survives ordinary replies and discards stale replacement before cancellation',async()=>{
+  const h=await harness();await h.command('gift:gesture:look');h.frame();h.frame(300);
+  await h.reply('欢迎');h.frame();assert.deepEqual(h.expressions().sort(),['星星眼','情绪花花'].sort());
+  await h.command('gift:gesture:bounce');h.frame(1600);
+  assert.deepEqual(h.expressions(),[],'an expired pending reaction cannot extend the older gift');
+  assert.equal(h.value('phone7'),0);
+});
+
+test('disabling gift reactions restores original props and stops its native hand clip',async()=>{
+  const h=await harness('DeepSeekChan','main');await h.command('live2d:expression:猫猫贴纸');h.frame();h.frame(16000);
+  await h.command('gift:gesture:bounce');h.frame();h.window.__stageReactionsEnabled=false;h.frame();h.frame();
+  assert.deepEqual(h.expressions(),['猫猫贴纸']);assert.equal(h.value('arm'),0);
+  h.complete();h.frame(2200);assert.deepEqual(h.expressions(),['猫猫贴纸']);
+});
+
+test('legacy speech gift without expiry remains fresh-only and its combo is bounded',async()=>{
+  const h=await harness();await h.command('gift:gesture:nod','pet',null);h.frame();h.frame(300);
+  assert.deepEqual(h.expressions().sort(),['脸红','冒爱心'].sort());
+  h.frame(1800);assert.deepEqual(h.expressions(),[]);
+  await h.poll({effect:'gift:gesture:bounce',effect_actor:'pet',effect_seq:2,effect_at:80,effect_expires_at_ms:undefined});h.frame();
+  assert.deepEqual(h.expressions(),[],'old legacy gifts still fail the existing 12-second freshness guard');
+});
+
+test('expired or unbounded talent cannot start, including after a render stall',async()=>{
+  const h=await harness();
+  for(const expires of [99999, 200000, 0]) {
+    await h.command('talent:selfie','pet',expires);h.frame();
+    assert.equal(h.calls.filter(c=>c[0]==='start').length,0);
+  }
+  await h.command('talent:bubble');h.frame(1600);
+  assert.equal(h.calls.filter(c=>c[0]==='start').length,0,'pending automatic command also expires before apply');
 });
 
 test('manual Idle restores its shared cached loop flags after completion and interruption',async()=>{

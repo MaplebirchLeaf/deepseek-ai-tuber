@@ -43,6 +43,11 @@ class VisibleFeed:
         identity = 'rtf:'+row['gift_identity'] if 'gift_identity' in row else 'body:'+row['text']
         return row['nickname'].strip(' :：\t\r\n'), identity
 
+    @staticmethod
+    def _same_gift_signature(track, signature, viewer):
+        return (track['signature']==signature or viewer is not None and viewer==track.get('viewer_key')
+            and track['signature'][1]==signature[1])
+
     @classmethod
     def _gift_track(cls, row, count, generation=0):
         return {'base':count,'last':count,'generation':generation,
@@ -140,7 +145,8 @@ class VisibleFeed:
                             same_body=track['body_hash']==body_hash
                             same_sender=(track['signature'][0]==signature[0]
                                 or viewer and viewer==track.get('viewer_key'))
-                            if different_viewer or track['signature']!=signature and not (same_body and same_sender):
+                            same_signature=self._same_gift_signature(track,signature,viewer)
+                            if different_viewer or not same_signature and not (same_body and same_sender):
                                 self._gift_tracks[row['row_id']]=self._gift_track(row,None,track['generation']+1)
                             elif same_body and same_sender:
                                 continue  # Missing metadata is not a second gift or thank-you.
@@ -167,10 +173,11 @@ class VisibleFeed:
                         viewer=row.get('viewer_key')
                         different_viewer=viewer and track.get('viewer_key') and viewer!=track['viewer_key']
                         if (track['last'] is not None and not different_viewer
-                                and track['body_hash']==body_hash
-                                and (track['signature'][0]==signature[0] or viewer and viewer==track.get('viewer_key'))):
-                            # A proven unchanged visible fact can gain/lose a
-                            # structural identity without becoming a new combo.
+                                and (track['body_hash']==body_hash
+                                    and (track['signature'][0]==signature[0] or viewer and viewer==track.get('viewer_key'))
+                                    or self._same_gift_signature(track,signature,viewer))):
+                            # Same proven sender/type survives display-name
+                            # changes; metadata-only revisions also keep the combo.
                             track['signature']=signature
                         if track['last'] is None:
                             # An unknown count cannot become new units merely

@@ -13,6 +13,12 @@
   "platform": "dy",
   "room_display_id": "278333",
   "chat_type": "chatgpt",
+  "llm_failover": {
+    "mode": "off",
+    "api": "https://api.deepseek.com",
+    "api_key": "",
+    "model": "deepseek-flash"
+  },
   "need_lang": "none",
   "before_prompt": "请用简洁自然的中文口语回应以下观众，通常二十到六十字。\n",
   "after_prompt": "",

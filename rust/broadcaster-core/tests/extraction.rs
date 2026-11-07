@@ -141,6 +141,9 @@ fn uncertain_text_and_assistant_output_do_not_turn_into_preferences() {
         "你猜我喜欢白米饭？",
         "他说我喜欢白米饭",
         "如果我喜欢白米饭",
+        "我喜欢白米饭吗",
+        "我爱吃白米饭么。",
+        "我喜欢白米饭是不是有点奇怪",
         "今天聊点什么",
     ] {
         let turn = store.save_turn(&s, question, "我喜欢白米饭").unwrap();
@@ -213,6 +216,8 @@ fn experiences_do_not_infer_from_questions_fiction_or_assistant_text() {
     for question in [
         "你今天累吗？",
         "我今天累不累？",
+        "我今天要面试吗",
+        "我今天考试会不会紧张",
         "如果我今天被批评了",
         "我今天演个加班的故事",
         "他说他今天很累",
@@ -333,6 +338,8 @@ fn explicit_requests_not_to_remember_prevent_derived_notes() {
         "我今天特别开心，别把这个保存下来。",
         "我喜欢白米饭，不用记住。",
         "我昨天被批评了，不必记录这段话。",
+        "我今天加班很累，别记着这段。",
+        "我喜欢白米饭，不用你记着。",
     ] {
         let turn = memory.save_turn(&s, text, "我听着。").unwrap();
         assert_eq!(
@@ -341,7 +348,84 @@ fn explicit_requests_not_to_remember_prevent_derived_notes() {
         );
     }
     assert!(engine.recall_for_context(&s, permit).unwrap().is_empty());
-    assert_eq!(memory.count(&s).unwrap(), 4); // Archive retention remains the operator-owned setting.
+    assert_eq!(memory.count(&s).unwrap(), 6); // Archive retention remains the operator-owned setting.
+}
+
+#[test]
+fn question_words_inside_a_statement_do_not_erase_its_explicit_self_report() {
+    let f = Fixture::new();
+    let s = scope("pet", "live");
+    let mut engine = f.engine();
+    let mut memory = MemoryStore::open(&f.0).unwrap();
+    for text in [
+        "我喜欢什么都不加的白米饭",
+        "我喜欢不需要记着歌词的歌",
+        "我今天面试了，后来问了能不能下周入职",
+        "我今天特别开心，想记着这个好日子",
+    ] {
+        let turn = memory.save_turn(&s, text, "我听着。").unwrap();
+        assert_eq!(
+            engine.process_turn(&turn, permit).unwrap(),
+            MemoryUpdate::Updated { nodes: 1 },
+            "{text}"
+        );
+    }
+    let recalled = engine.recall_for_context(&s, permit).unwrap();
+    assert_eq!(recalled.len(), 4);
+    assert!(
+        recalled
+            .iter()
+            .any(|text| text.contains("什么都不加的白米饭"))
+    );
+    assert!(
+        recalled
+            .iter()
+            .any(|text| text.contains("后来问了能不能下周入职"))
+    );
+}
+
+#[test]
+fn reported_questions_stay_sourced_quotes_while_direct_questions_are_not_events() {
+    let f = Fixture::new();
+    let s = scope("pet", "live");
+    let mut engine = f.engine();
+    let mut memory = MemoryStore::open(&f.0).unwrap();
+    let knowledge = LongTermStore::open_existing(&f.0).unwrap();
+    for text in [
+        "我今天面试时被问能不能接受加班",
+        "我今天加班时问了主管是不是明天休息",
+        "我今天面试时对方问我能不能出差",
+        "我今天面试时被问你能加班吗",
+    ] {
+        let turn = memory.save_turn(&s, text, "我听着。").unwrap();
+        assert_eq!(
+            engine.process_turn(&turn, permit).unwrap(),
+            MemoryUpdate::Updated { nodes: 1 },
+            "{text}"
+        );
+        let node = knowledge
+            .current_by_key(&s, &format!("experience:{}", turn.id))
+            .unwrap()
+            .unwrap();
+        assert_eq!(node.kind, MemoryKind::Event);
+        assert_eq!(node.source_turn_ids, vec![turn.id]);
+        assert!(node.content.contains(&serde_json::to_string(text).unwrap()));
+        assert!(node.content.contains("不是当前状态"));
+    }
+    for text in [
+        "我今天累不累",
+        "我今天面试顺不顺",
+        "我今天面试能不能过",
+        "我今天会不会被问能不能接受加班",
+        "我今天面试是不是会有人问我能不能出差",
+    ] {
+        let turn = memory.save_turn(&s, text, "你可以慢慢说。").unwrap();
+        assert_eq!(
+            engine.process_turn(&turn, permit).unwrap(),
+            MemoryUpdate::NoCandidate,
+            "{text}"
+        );
+    }
 }
 
 #[test]

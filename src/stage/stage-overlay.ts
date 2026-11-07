@@ -6,15 +6,12 @@
   const stageElement=stage;
   const layer=document.createElement('div'); layer.className='so-layer'; layer.setAttribute('aria-hidden','true'); stage.appendChild(layer);
   const bubble=document.createElement('div'); bubble.className='so-bubble';
-  const mind=document.createElement('span'); mind.className='so-mind'; mind.textContent='💭';
-  const bubbleText=document.createElement('span'); bubbleText.className='so-text';
   const dots=document.createElement('span'); dots.className='so-dots';
   for (let i=0;i<3;i++) dots.appendChild(document.createElement('i'));
-  bubble.append(mind,bubbleText,dots); layer.appendChild(bubble);
-  const texts=['让我想想…','嗯，我琢磨一下','这个问题有点意思','等一下，有点思路了'];
+  bubble.appendChild(dots); layer.appendChild(bubble);
   const emoji=['👏','✨','💙','🐟'];
   const effects=new Map<HTMLElement,number>();
-  let thinkingActor:Actor='main', thinking=false, stopped=false;
+  let thinkingActor:Actor='main', stopped=false;
   function visible(actor:Actor):boolean {return stageElement.dataset.cast==='both' || stageElement.dataset.cast===actor;}
   function frame(actor:Actor):HTMLIFrameElement|null {
     return actor==='pet' ? document.getElementById('corner-pet') as HTMLIFrameElement|null : mainModel?.querySelector('iframe') || null;
@@ -29,8 +26,7 @@
     bubble.style.top=`${Math.round(clamp((r.top-s.top+r.height*.02)/k,bubble.offsetHeight || 80,stageElement.offsetHeight))}px`;
   }
   function setThinking(on:boolean):void {
-    if (on && !thinking) bubbleText.textContent=texts[Math.floor(Math.random()*texts.length)];
-    thinking=on; bubble.classList.toggle('on',on);
+    bubble.classList.toggle('on',on);
     if (on) place();
   }
   function clearEffects():void {
@@ -46,6 +42,7 @@
     try {const view=frame(actor)?.contentWindow; if (view) view.__songroomGesture={name,at:Date.now(),...(automatic?{automatic:true}:{})};} catch { /* Renderer reload. */ }
   }
   function playEffect(effect:StageEffect):void {
+    if(effect.expires_at_ms!==undefined && effect.expires_at_ms<=Date.now()) return;
     if (window.matchMedia?.('(prefers-reduced-motion: reduce)').matches) return;
     const actors:Actor[]=(effect.actor==='both' ? ['main','pet'] as Actor[] : [effect.actor]).filter(visible);
     if (!actors.length) return;

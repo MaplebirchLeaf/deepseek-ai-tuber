@@ -329,17 +329,65 @@ fn declines_extraction(text: &str) -> bool {
         .iter()
         .any(|negation| {
             text.match_indices(negation).any(|(at, word)| {
+                if word == "别" && text[..at].ends_with('特') {
+                    return false; // “特别开心” is a self-report, not an opt-out.
+                }
                 let following: String = text[at + word.len()..].chars().take(16).collect();
-                ["记住", "记录", "记下", "保存", "存储", "留档"]
-                    .iter()
-                    .any(|verb| following.contains(verb))
+                [
+                    "记住", "记录", "记下", "记着", "记忆", "保存", "存储", "留档",
+                ]
+                .iter()
+                .any(|verb| following.contains(verb))
             })
         })
 }
 
+fn asks_question(text: &str) -> bool {
+    if text.contains(['?', '？']) {
+        return true;
+    }
+    let clause = text
+        .split(['，', ',', '。', '!', '！', '；', ';'])
+        .next()
+        .unwrap_or(text)
+        .trim();
+    let mut tail = clause.char_indices().rev();
+    let last = tail.next();
+    let middle = tail.next();
+    let first = tail.next();
+    let alternative = match (first, middle, last) {
+        (Some((at, a)), Some((_, '不')), Some((_, b))) if a == b => Some(at),
+        _ => None,
+    };
+    let question_at = [
+        "是不是",
+        "会不会",
+        "能不能",
+        "要不要",
+        "喜不喜欢",
+        "爱不爱吃",
+    ]
+    .iter()
+    .filter_map(|word| clause.find(word))
+    .chain(
+        last.filter(|(_, c)| matches!(c, '吗' | '么'))
+            .map(|(at, _)| at),
+    )
+    .chain(alternative)
+    .min();
+    let Some(at) = question_at else {
+        return false;
+    };
+    // Keep explicit reports of a past question as literal sourced quotations;
+    // the question's contents are not the viewer's belief or current state.
+    !["被问", "问了", "问我"]
+        .iter()
+        .any(|marker| clause[..at].contains(marker))
+}
+
 fn local_preference(question: &str) -> Option<(String, String)> {
     let text = question.trim();
-    if text.contains(['?', '？', '"', '“', '”', '\n']) {
+    if asks_question(text) || text.contains(['"', '“', '”', '\n']) {
         return None;
     }
     let prefixes = [
@@ -386,7 +434,8 @@ fn local_preference(question: &str) -> Option<(String, String)> {
 fn quoted_experience(turn: &ConversationTurn) -> Option<(MemoryKind, String, String)> {
     let text = turn.question.trim();
     if text.chars().count() > 500
-        || text.contains(['?', '？', '"', '“', '”', '\n', '\r', '\t'])
+        || asks_question(text)
+        || text.contains(['"', '“', '”', '\n', '\r', '\t'])
         || [
             "如果", "假如", "假设", "要是", "比如", "扮演", "故事", "小说", "台词", "梦见", "梦到",
         ]

@@ -7,7 +7,7 @@ import {array, object, string} from '../types';
 
 export function brainPage(ctx: Context): HTMLElement {
   const root = el('div', 'page-stack');
-  const provider = card('模型接口', '继续使用原 Python 适配器。保存后重新运行核心生效；查询模型列表不会生成回复。');
+  const provider = card('主模型接口', '两只鲸鱼继续使用各自人设与记忆，共用接口。查询模型列表不会生成回复。');
   const list = el('datalist'); list.id = 'model-options';
   const model = bound(ctx, '模型 ID', ['chatgpt', 'model']);
   model.querySelector('input')?.setAttribute('list', list.id);
@@ -28,6 +28,17 @@ export function brainPage(ctx: Context): HTMLElement {
     ctx.notice(`找到 ${list.children.length} 个模型，输入框可直接选择或填写。`, 'success');
   })));
   root.append(provider);
+  const backup = card('备用模型接口', '主接口故障时使用独立的备用地址、模型和 Key，不会把主 Key 发给备用服务。');
+  backup.append(grid(
+    bound(ctx, '接口切换方式', ['llm_failover', 'mode'], {fallback: 'off', options: {
+      off: '仅使用主接口', auto: '主接口故障时自动备用', backup: '优先使用备用接口'},
+      help: '先填写备用 Key 再启用。自动模式每轮最多切换一次；优先备用不会请求主接口。'}),
+    bound(ctx, '备用 API 地址', ['llm_failover', 'api'], {fallback: 'https://api.deepseek.com'}),
+    bound(ctx, '备用模型 ID', ['llm_failover', 'model'], {fallback: 'deepseek-flash'}),
+    bound(ctx, '备用 API Key', ['llm_failover', 'api_key'], {kind: 'secret',
+      help: '请在本机填写 DeepSeek 官方 Key；留空保留已保存的值。两套密钥独立保存。'})
+  ), note('新版能力链载入后，接口地址、Key、模型与切换方式在下一次请求生效，正在进行的请求不被打断。声音、人设等其它设置仍按各自提示生效。'));
+  root.append(backup);
   const actors = grid();
   for (const [section, label] of [['chatgpt', '大鲸鱼'], ['small_character', '小鲸鱼']]) {
     const actor = card(`${label} · 人设与记忆`, section === 'small_character' ? '独立模型会话、人设与记忆，复用上方接口；由原调度器协调发言。QQ尚未接入。' : '当前主讲与游戏操作角色；历史以角色、渠道和会话 ID 隔离。');

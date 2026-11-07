@@ -33,18 +33,24 @@ fn corrupted_cache_pointers_and_schema_fail_without_arithmetic_or_reads() {
     use serde_json::json;
     for image in [0, 1, u64::MAX, u64::MAX - 63, 0x1_0000_0000] {
         assert!(
-            Location::from_json(&json!({"image":image,"classes":[0x10000,0x20000,0x30000]}))
-                .is_none()
+            Location::from_json(
+                &json!({"image":image,"classes":[0x10000,0x20000,0x30000,0x40000,0x50000,0x60000]})
+            )
+            .is_none()
         );
     }
     assert!(
-        Location::from_json(&json!({"image":0x10000,"classes":[u64::MAX,0x20000,0x30000]}))
-            .is_none()
+        Location::from_json(
+            &json!({"image":0x10000,"classes":[u64::MAX,0x20000,0x30000,0x40000,0x50000,0x60000]})
+        )
+        .is_none()
     );
     assert!(Location::from_json(&json!({"image":0x10000,"classes":[0x10000,0x20000]})).is_none());
     assert!(
-        Location::from_json(&json!({"image":0x10000,"classes":[0x10000,0x20000,0x30000]}))
-            .is_some()
+        Location::from_json(
+            &json!({"image":0x10000,"classes":[0x10000,0x20000,0x30000,0x40000,0x50000,0x60000]})
+        )
+        .is_some()
     );
 }
 
@@ -75,4 +81,34 @@ fn command_line_accepts_no_addresses_paths_or_writes() {
         assert!(value.get("store").is_none());
         assert!(out.stderr.is_empty());
     }
+}
+
+#[test]
+fn previous_three_class_cache_is_rejected_before_run_stats_can_be_read() {
+    use deepseek_game_state::mono::Location;
+    use serde_json::json;
+    assert!(
+        Location::from_json(&json!({"image":0x10000,
+        "classes":[0x10000,0x20000,0x30000]}))
+        .is_none()
+    );
+    let value = json!({"image":0x10000,
+        "classes":[0x10000,0x20000,0x30000,0x40000,0x50000,0x60000]});
+    let location = Location::from_json(&value).unwrap();
+    assert_eq!(location.to_json(), value);
+}
+
+#[test]
+fn previous_four_class_cache_is_rejected_before_client_primitives_can_be_read() {
+    use deepseek_game_state::mono::Location;
+    use serde_json::json;
+    assert!(
+        Location::from_json(&json!({"image":0x10000,
+        "classes":[0x10000,0x20000,0x30000,0x40000]}))
+        .is_none()
+    );
+    let value = json!({"image":0x10000,
+        "classes":[0x10000,0x20000,0x30000,0x40000,0x50000,0x60000]});
+    let location = Location::from_json(&value).unwrap();
+    assert_eq!(location.to_json(), value);
 }

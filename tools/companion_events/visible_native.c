@@ -13,6 +13,11 @@ static struct ChildWindow child_window(long total, int in_row) {
 static long child_index(struct ChildWindow window, long index) {
     return window.reverse ? window.count-1-index : index;
 }
+static inline struct ChildWindow child_batch(struct ChildWindow window, long consumed) {
+    long count=window.count-consumed;
+    if(count>8)count=8;
+    return (struct ChildWindow){window.start+(window.reverse ? window.count-consumed-count : consumed),count,window.reverse};
+}
 
 #ifndef VISIBLE_NATIVE_POLICY_TEST
 #define COBJMACROS
@@ -55,6 +60,7 @@ static const WCHAR *CLASS_NAMES[] = {
 static WCHAR image_path[2048];
 static HWND root, renderer;
 static DWORD process_id;
+static HANDLE target_process;
 static double deadline;
 static unsigned main_count, renderer_count, nodes, ia2_count, attributes_count;
 static unsigned panels, private_skipped, names_read, rows_emitted, truncated;
@@ -104,22 +110,53 @@ static int equal(const WCHAR *a, const WCHAR *b) {
     }
     return 0;
 }
-static int owned(HWND window) {
-    DWORD pid=0, length=2048;
+static int process_image_matches(HANDLE process) {
+    DWORD length=2048;
     WCHAR path[2048];
+    return process && QueryFullProcessImageNameW(process,0,path,&length)
+        && length<2048 && equal(path,image_path);
+}
+static int owned(HWND window) {
+    DWORD pid=0;
     GetWindowThreadProcessId(window, &pid);
     HANDLE process=OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
     if (!process) return 0;
-    int valid=QueryFullProcessImageNameW(process, 0, path, &length)
-        && length<2048 && equal(path, image_path) && (!process_id || process_id==pid);
+    int valid=process_image_matches(process) && (!process_id || process_id==pid);
     CloseHandle(process);
     return valid;
 }
-static int target_identity(HWND window) {
-    return IsWindow(window) && owned(window)
-        && GetAncestor(window, GA_ROOT)==root && GetAncestor(window, GA_ROOTOWNER)==root;
+/* Keep one live process-object lease only after unique main-window discovery.
+ * A signaled/failed handle or a changed HWND owner rejects every subsequent
+ * node. This cannot grant a reused PID the old process object's authority. */
+static int bound_target(HWND window) {
+    DWORD pid=0;
+    return target_process && IsWindow(window)
+        && GetWindowThreadProcessId(window,&pid) && pid==process_id
+        && WaitForSingleObject(target_process,0)==WAIT_TIMEOUT
+        && GetAncestor(window,GA_ROOT)==root && GetAncestor(window,GA_ROOTOWNER)==root;
 }
-static int target(HWND window) { return now()<deadline && target_identity(window); }
+static int target_identity(HWND window) {
+    /* The terminal identity proof deliberately has no scan deadline. An
+     * expired scan can still report its owned target with unknown Live. */
+    return bound_target(window) && process_image_matches(target_process) && bound_target(window);
+}
+static int target(HWND window) { return now()<deadline && bound_target(window); }
+static void release_target(void) {
+    HANDLE process=target_process;
+    target_process=NULL;
+    if(process)CloseHandle(process);
+}
+static int bind_target(void) {
+    if(target_process || !GetWindowThreadProcessId(root,&process_id) || !process_id)return 0;
+    target_process=OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION|SYNCHRONIZE,FALSE,process_id);
+    if(!target_identity(root)) {release_target();return 0;}
+    return 1;
+}
+static int finish_target(void) {
+    int verified=target_identity(root);
+    release_target();
+    return verified;
+}
 static BOOL CALLBACK find_main(HWND window, LPARAM unused) {
     (void)unused;
     WCHAR text[128];
@@ -164,6 +201,9 @@ static ClassBits class_bits(BSTR attributes) {
                     while (end<v && value[end]!=' ' && value[end]!='\t' && value[end]!='\n') end++;
                     WCHAR saved=value[end]; value[end]=0;
                     for (unsigned j=0; j<sizeof CLASS_NAMES/sizeof *CLASS_NAMES; j++) if (equal(value+first, CLASS_NAMES[j])) result|=UINT64_C(1)<<j;
+                    /* Both official ScreenChat/PrivilegeScreenChat rows use
+                     * this exact public message class; "-new" is only styling. */
+                    if (equal(value+first, u"screen-chat-message")) result|=COMMENT;
                     value[end]=saved; first=end;
                 }
             }
@@ -299,15 +339,29 @@ static int skip_fold_branch(ClassBits bits, ClassBits inherited) {
     return ((inherited&FOLD_WRAPPER) && !(inherited&FOLD_VISIBLE) && !(bits&FOLD_VISIBLE))
         || ((bits&FOLD_ITEM) && (!(bits&FOLD_APPEAR) || (bits&FOLD_DISAPPEAR)));
 }
-/* Role/Name outside a row cannot contribute an event body on these exact
- * structural containers. Ownership, class/private pruning and visible state
- * have already passed; descendants still run their original full checks. */
+/* No Role/Name outside a typed row can contribute an event. Public-pane and
+ * Live proof use owned class/state/control metadata, never placeholder text.
+ * Descendants still run their full class/private/visibility checks. */
 static int skip_structural_role(ClassBits bits, int in_row) {
-    return !in_row && !(bits&MESSAGE) && (bits&(CHAT|GIFT|SCROLL|GIFT_SCROLL));
+    (void)bits;
+    return !in_row;
+}
+/* Chromium may drop an old row while a later child batch is being fetched,
+ * shifting an already read row into that batch. Keep the first complete
+ * observation once per snapshot; a new helper reads its next revision fresh.
+ * Both public panes together admit at most 32 rows; leave a fixed safety bound. */
+static LONG emitted_ids[64];
+static unsigned emitted_ids_count;
+static int emitted_id(LONG id) {
+    for(unsigned i=0;i<emitted_ids_count;i++) if(emitted_ids[i]==id)return 1;
+    return 0;
 }
 static void emit_row(struct Row *row) {
     if (!row->complete) { incomplete_rows++; return; }
     if (!row->text_length) return;
+    if(emitted_id(row->id)) return;
+    if(emitted_ids_count>=64) { incomplete_rows++; return; }
+    emitted_ids[emitted_ids_count++]=row->id;
     if (observed_entrance(row->folded_entry_candidate,row->nickname_spans,row->nickname,row->text))
         row->kind="entrance";
     recover_folded_entrance(row);
@@ -585,6 +639,7 @@ static void scan(IAccessible *acc, unsigned depth, ClassBits inherited, struct R
     }
     if (!row && unique && (bits&MESSAGE)
         && ((flags&CHAT && bits&(COMMENT|DISPLAY_TEXT)) || (flags&GIFT && bits&GIFT_ROW))) {
+        if(emitted_id(unique)) return;
         own_row.id=unique;
         own_row.row_owner=acc;
         /* Shared rich display rows do not prove a platform entrance type. A
@@ -658,31 +713,46 @@ children:
     if (FAILED(hr) || total<0) cut(row);
     else if (total>0) {
         struct ChildWindow window=child_window(total, row!=NULL);
-        LONG count=(LONG)window.count;
-        if (total>count) { cut(row); if (!discovering && !row) tail_windows++; }
-        VARIANT children[64];
-        for (LONG i=0; i<count; i++) VariantInit(&children[i]);
-        trace_step("children");
-        if (SUCCEEDED(AccessibleChildren(acc, window.start,count,children,&obtained)) && obtained==count) {
-            for (LONG n=0; n<obtained; n++) {
-                if (discovering && control_ref && (state_only || (panel_refs[0] && panel_refs[1]))) break;
-                if (!target(root) || phase_nodes>=512 || (!discovering && !row && rows_started>=row_quota)) {
-                    cut(row); break;
-                }
-                LONG i=(LONG)child_index(window,n);
-                if (V_VT(&children[i])==VT_DISPATCH && V_DISPATCH(&children[i])) {
-                    IAccessible *child=NULL;
-                    trace_step("child_query");
-                    if (SUCCEEDED(IDispatch_QueryInterface(V_DISPATCH(&children[i]), &ACC, (void**)&child)) && child) {
-                        scan(child, depth+1, flags, row, span, acc);
-                        trace_step("release_child");
-                        IAccessible_Release(child);
-                    } else cut(row);
-                } else if (row) cut(row);
+        if (total>window.count) { cut(row); if (!discovering && !row) tail_windows++; }
+        for (LONG consumed=0; consumed<window.count;) {
+            if (discovering && control_ref && (state_only || (panel_refs[0] && panel_refs[1]))) break;
+            if (!target(root) || phase_nodes>=512 || (!discovering && !row && rows_started>=row_quota)) {
+                cut(row); break;
             }
-        } else cut(row);
-        trace_step("clear_children");
-        for (LONG i=0; i<count; i++) VariantClear(&children[i]);
+            /* AccessibleChildren marshals every returned dispatch, including
+             * unvisited tail rows. Fetch public containers in small batches
+             * so the row quota/time budget also bounds unused COM proxies.
+             * Discovery and ordered fragments within a row retain one fetch. */
+            struct ChildWindow batch=!discovering && !row && (flags&(CHAT|GIFT))
+                ? child_batch(window,consumed) : window;
+            LONG count=(LONG)batch.count;
+            VARIANT children[64];
+            for (LONG i=0; i<count; i++) VariantInit(&children[i]);
+            trace_step("children");
+            int complete=SUCCEEDED(AccessibleChildren(acc,batch.start,count,children,&obtained)) && obtained==count;
+            if (complete) {
+                for (LONG n=0; n<obtained; n++) {
+                    if (discovering && control_ref && (state_only || (panel_refs[0] && panel_refs[1]))) break;
+                    if (!target(root) || phase_nodes>=512 || (!discovering && !row && rows_started>=row_quota)) {
+                        cut(row); break;
+                    }
+                    LONG i=(LONG)child_index(batch,n);
+                    if (V_VT(&children[i])==VT_DISPATCH && V_DISPATCH(&children[i])) {
+                        IAccessible *child=NULL;
+                        trace_step("child_query");
+                        if (SUCCEEDED(IDispatch_QueryInterface(V_DISPATCH(&children[i]), &ACC, (void**)&child)) && child) {
+                            scan(child, depth+1, flags, row, span, acc);
+                            trace_step("release_child");
+                            IAccessible_Release(child);
+                        } else cut(row);
+                    } else if (row) cut(row);
+                }
+            } else cut(row);
+            trace_step("clear_children");
+            for (LONG i=0; i<count; i++) VariantClear(&children[i]);
+            if (!complete) break;
+            consumed+=count;
+        }
     }
     if (row && !row->nickname_container_finished && row->nickname_container==acc) {
         finish_nickname_container(row,body_start,nickname_start);
@@ -741,11 +811,11 @@ int main(int argc, char **argv) {
     if (strncmp(utf8, "Z:\\", 3) || !MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, utf8, -1, image_path, 2048)) return 2;
     EnumWindows(find_main, 0);
     if (main_count!=1) return 2;
-    GetWindowThreadProcessId(root, &process_id);
-    if (!target(root)) return 2;
+    if (!bind_target()) return 2;
+    if (!target(root)) {release_target();return 2;}
     EnumChildWindows(root, find_renderer, 0);
-    if (renderer_count!=1) return 2;
-    if (FAILED(CoInitializeEx(NULL, COINIT_APARTMENTTHREADED))) return 2;
+    if (renderer_count!=1) {release_target();return 2;}
+    if (FAILED(CoInitializeEx(NULL, COINIT_APARTMENTTHREADED))) {release_target();return 2;}
     /* This helper is outside the Companion process. An unregistered optional
      * proxy cannot marshal a sender interface; avoid doomed remote queries
      * for every nickname when it is absent. Registration is not identity proof. */
@@ -775,7 +845,7 @@ int main(int argc, char **argv) {
         if(control_ref)IAccessible_Release(control_ref);
         if(acc)IAccessible_Release(acc);
         CoUninitialize();
-        int verified=target_identity(root);
+        int verified=finish_target();
         printf("{\"summary\":{\"state_only\":true,\"scoped_name_reads\":0,\"nodes\":%u,\"main_fallback_attempted\":%u,\"main_fallback_nodes\":%u,"
           "\"start_button\":%s,\"end_button\":%s,\"control_verified\":%s,\"control_groups\":%u,\"control_buttons\":%u,\"control_cache_hit\":%u,"
           "\"live_state_source\":\"companion_main_live_control\",\"verified\":%s}}\n",nodes,main_fallback_attempted,main_fallback_nodes,
@@ -826,7 +896,8 @@ int main(int argc, char **argv) {
             IAccessible_Release(acc); CoUninitialize();
             printf("{\"cache_probe\":{\"validated_panels\":%u,\"simpledom_panels\":%u,\"simpledom_query_hr\":%u,\"simpledom_service_hr\":%u,\"simpledom_proxy_hr\":%u,\"scoped_name_reads\":0}}\n",
                 cache_hits,simpledom_panels,(unsigned)(uint32_t)query_hr,(unsigned)(uint32_t)service_hr,(unsigned)(uint32_t)proxy_hr);
-            return target_identity(root) && cache_hits ? 0 : 2;
+            int verified=finish_target();
+            return verified && cache_hits ? 0 : 2;
         }
         if (cache_hits) {
             for (unsigned i=0; i<2; i++) if (panel_refs[i] && !panel_bounds(panel_refs[i],i,panel_ids[i])) {
@@ -839,6 +910,7 @@ int main(int argc, char **argv) {
         if(acc)IAccessible_Release(acc);
         CoUninitialize();
         puts("{\"cache_probe\":{\"validated_panels\":0,\"simpledom_panels\":0,\"scoped_name_reads\":0}}");
+        release_target();
         return 2;
     }
     if(!discovery_complete())discover_roots(acc);
@@ -864,7 +936,7 @@ int main(int argc, char **argv) {
     trace_step("uninitialize");
     CoUninitialize();
     trace_step("verify_target");
-    int target_verified=target_identity(root);
+    int target_verified=finish_target();
     int verified=target_verified && panels;
     if(control_verified)printf("{\"control_anchor\":{\"group_id\":%d,\"button_id\":%d}}\n",control_after.group_id,control_after.button_id);
     int start_button=control_verified && control_after.kind==1;

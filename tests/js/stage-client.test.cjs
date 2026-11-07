@@ -3,6 +3,54 @@ const assert=require('node:assert/strict');
 const {harness,flush}=require('./stage-harness.cjs');
 const response=data=>({ok:true,json:async()=>data});
 
+test('automatic effect expiry survives projection and suppresses late or unbounded effects',async()=>{
+  let state={effect_seq:0},sequence=0;const seen=[];
+  const h=harness({fetch:async()=>response(state)});
+  h.run('stage-client');h.scope.StageClient.subscribe(value=>seen.push(value));await flush();
+  const expires=h.clock.now+1500;
+  state={effect:'talent:selfie',effect_actor:'pet',effect_seq:++sequence,
+    effect_at:h.clock.now/1000,effect_expires_at_ms:expires};
+  await h.clock.advance(250);
+  assert.equal(seen.at(-1).state.effect_expires_at_ms,expires);
+  assert.equal(seen.at(-1).effect.expires_at_ms,expires);
+  for(const value of [h.clock.now-1,h.clock.now+10000,'not-a-time',true]) {
+    state={...state,effect_seq:++sequence,effect_expires_at_ms:value};
+    await h.clock.advance(250);assert.equal(seen.at(-1).effect,null);
+  }
+  state={effect:'talent:cancel',effect_actor:'both',effect_seq:++sequence,effect_at:h.clock.now/1000};
+  await h.clock.advance(250);assert.equal(seen.at(-1).effect.name,'talent:cancel');
+  h.scope.StageClient.stop();
+});
+
+test('caption bounds count complete Unicode characters without losing accepted astral text',async()=>{
+  const full='鲸🐟'.repeat(500),seen=[];
+  const h=harness({fetch:async()=>response({text:full+'额外',captions:{pet:{speaker:'pet',text:full+'额外'}}})});
+  h.run('stage-client');h.scope.StageClient.subscribe(value=>seen.push(value.state));await flush();
+  assert.equal(seen.at(-1).text,full);assert.equal(seen.at(-1).captions.pet.text,full);
+  h.scope.StageClient.stop();
+});
+
+test('dual caption and mouth projections are actor scoped and drop unknown or private fields',async()=>{
+  const at=1800000000, a='a'.repeat(32), b='b'.repeat(32), seen=[],main=[],pet=[];
+  let state={text:'legacy latest',speaker:'pet',captions:{
+    main:{id:1,at,text:'大鲸鱼一句',speaker:'main',playback_id:a,order:'9007199254740993',question:'PRIVATE'},
+    pet:{id:2,at,text:'小鲸鱼一句',speaker:'pet',playback_id:b},private:{text:'PRIVATE'}}};
+  let actors={main:{updated_at:at,peak:.2,source_pid:7,session_count:1,speaker:'main',playback_id:a},
+    pet:{updated_at:at,peak:.4,source_pid:8,session_count:1,speaker:'pet',playback_id:b}};
+  const h=harness({fetch:async url=>response(url.endsWith('mouth.json') ? {...actors.pet,actors,private:'PRIVATE'} : state)});
+  h.run('stage-client');h.scope.StageClient.subscribe(s=>seen.push(s.state));
+  h.scope.StageClient.subscribeMouth(m=>main.push(m),'main');h.scope.StageClient.subscribeMouth(m=>pet.push(m),'pet');await flush();
+  assert.equal(seen.at(-1).text,'legacy latest');assert.equal(seen.at(-1).captions.main.playback_id,a);
+  assert.equal(seen.at(-1).captions.main.order,'9007199254740993');
+  assert.equal(main.at(-1).playback_id,a);assert.equal(pet.at(-1).playback_id,b);
+  assert.equal(JSON.stringify(seen).includes('PRIVATE'),false);
+  assert.equal(JSON.stringify(main).includes('PRIVATE'),false);
+  actors={pet:actors.pet};await h.clock.advance(65);
+  assert.equal(main.at(-1),null);assert.equal(pet.at(-1).playback_id,b);
+  state={captions:{main:{id:3,at,text:'wrong actor',speaker:'pet'}}};await h.clock.advance(250);
+  assert.equal(seen.at(-1).captions.main,undefined);h.scope.StageClient.stop();
+});
+
 test('speech and shared mouth retain only the same strict opaque playback id',async()=>{
   let playback_id='a'.repeat(32);
   const states=[],mouths=[];

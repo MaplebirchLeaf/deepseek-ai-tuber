@@ -2,21 +2,30 @@
 (() => {
   const stage=document.getElementById('stage');
   if (!stage) return;
-  const box=document.createElement('div'); box.id='stage-caption'; box.hidden=true;
+  const params=new URLSearchParams(location.search);
+  const enabled=params.get('captions')!=='0';
+  const measure=document.createElement('canvas').getContext?.('2d');
+  window.__stageCaptions={};
+  function channel(nodeId:string,initialActor:Actor='main') {
+  let role=initialActor;
+  const box=document.createElement('div'); box.id=nodeId; box.className='stage-caption'; box.hidden=true;
   box.setAttribute('aria-live','polite'); box.setAttribute('aria-atomic','true');
-  box.dataset.speaker='大鲸鱼'; stage.appendChild(box);
+  box.dataset.actor=role; box.dataset.speaker=role==='pet' ? '小鲸鱼' : '大鲸鱼'; stage!.appendChild(box);
   let timer:number|undefined, hideTimer:number|undefined, demoTimer:number|undefined, syncTimer:number|undefined;
-  let lastId='', generation=0, stopped=false;
+  let generation=0, stopped=false;
+  const cursors:Partial<Record<Actor,{id:string;at:number;order?:bigint}>>={};
   interface Playback {id:string;actor:Actor;signalAt?:number;endedAt?:number;tailAt?:number}
   let playback:Playback|undefined, latestMouth:StageMouth|null=null;
   const validId=(value:unknown):value is string => typeof value==='string' && /^[0-9a-f]{32}$/.test(value);
-  const params=new URLSearchParams(location.search);
-  const enabled=params.get('captions')!=='0';
-  window.__stageCaption={state:'idle'};
+  function diagnostic(value:NonNullable<Window['__stageCaption']>):void {
+    window.__stageCaptions![role]=value;
+    if (nodeId==='stage-caption') window.__stageCaption=value;
+  }
+  diagnostic({state:'idle'});
   function clear():void {
     generation++; clearTimeout(timer); clearTimeout(hideTimer); clearTimeout(syncTimer);
-    playback=undefined; box.hidden=true; box.textContent='';
-    window.__stageCaption={state:'idle'};
+    playback=undefined; box.hidden=true; box.textContent=''; box.dataset.page='';
+    diagnostic({state:'idle'});
   }
   function finishTail():void {
     if (!playback || playback.endedAt===undefined || playback.tailAt===undefined) return;
@@ -25,7 +34,9 @@
     hideTimer=window.setTimeout(()=>{if (own===generation) clear();},Math.max(0,remaining));
   }
   function receiveMouth(data:StageMouth|null):void {
+    if (data?.actors) data=data.actors[role] || null;
     if (stopped || !data || !validId(data.playback_id)) return;
+    if (data.speaker!==role) return;
     const age=Date.now()/1000-data.updated_at;
     if (age< -2 || age>=1.5 || !Number.isSafeInteger(data.source_pid) || data.source_pid<=0
         || (data.session_count!==0 && data.session_count!==1)) return;
@@ -45,22 +56,35 @@
     else syncTimer=window.setTimeout(()=>{if (playback===current) clear();},Math.max(0,1500-age*1000));
   }
   function pages(text:string):string[][] {
-    const chars=Array.from(text.slice(0,1000)), lines:string[]=[];
-    // Leave room for punctuation and font differences inside the existing box.
-    const width=stage!.dataset.layout==='clean-portrait' ? 13 : 27;
+    const chars=Array.from(text.slice(0,2000)).slice(0,1000), lines:string[]=[];
+    const style=typeof getComputedStyle==='function' ? getComputedStyle(box) : undefined;
+    const width=style ? parseFloat(style.width)-parseFloat(style.paddingLeft)-parseFloat(style.paddingRight)
+      -parseFloat(style.borderLeftWidth)-parseFloat(style.borderRightWidth) : 0;
+    const spacing=style ? parseFloat(style.letterSpacing) || 0 : 0;
+    if (measure && style) measure.font=style.font || `${style.fontWeight} ${style.fontSize} ${style.fontFamily}`;
+    // Canvas measures the card's actual font without inserting hidden text or
+    // another renderer. Keep a conservative budget when no font metrics exist.
+    const fallback=stage!.dataset.layout==='clean-portrait' ? 13 : stage!.dataset.captions==='dual' ? 17 : 38;
+    const size=(part:string[]):number => measure && width>0 ? measure.measureText(part.join('')).width+part.length*spacing
+      : part.reduce((sum,char)=>sum+(/[\x20-\x7e]/.test(char) && !/[MW@]/.test(char) ? .55 : 1),0);
+    const limit=measure && width>0 ? width : fallback;
     let start=0;
     while (start<chars.length) {
-      let end=start, units=0, pause=start;
+      let end=start, pause=start;
       while (end<chars.length) {
-        const char=chars[end], size=/[\x20-\x7e]/.test(char) ? .55 : 1;
+        const char=chars[end];
         if (char==='\n') {end++; break;}
-        if (units+size>width) break;
-        units+=size; end++;
-        if (units>=width/2 && /[，。！？；：、,.!?;:\s]/.test(char)) pause=end;
+        const used=size(chars.slice(start,end+1));
+        if (used>limit && end>start) break;
+        end++;
+        if (used>=limit*.4 && /[，。！？；：、,.!?;:\s]/.test(char)) pause=end;
       }
       if (end<chars.length && chars[end-1]!=='\n' && pause>start) end=pause;
-      // Closing punctuation belongs with the phrase, rather than the next line.
-      for (let extra=0;extra<2 && end<chars.length && /[”’」』）】]/.test(chars[end]);extra++) end++;
+      // Keep closing punctuation with a phrase, but never borrow a third line.
+      if (chars[end-1]!=='\n') for (let extra=0;extra<2 && end<chars.length && /[，。！？；：、,.!?;:”’」』）】]/.test(chars[end]);extra++) {
+        if (size(chars.slice(start,end+1))<=limit) end++;
+        else {if (end>start+1) end--; break;}
+      }
       const line=chars.slice(start,end).join('').replace(/\n$/,'');
       if (line) lines.push(line);
       start=end;
@@ -78,26 +102,22 @@
       syncTimer=window.setTimeout(()=>{if (playback===current) clear();},1500);
       if (latestMouth) receiveMouth(latestMouth);
     }
-    let index=0, part=0;
+    let part=0;
     box.hidden=!chunks.length;
-    window.__stageCaption={state:'typing',id,text,playback_id:playback?.id};
+    diagnostic({state:'holding',id,text,playback_id:playback?.id});
     function step():void {
       if (own!==generation || stopped) return;
       const chars=chunks[part];
       if (!chars) {clear(); return;}
-      if (index>=chars.length) {
-        if (part===chunks.length-1) {
-          window.__stageCaption!.state='holding';
-          if (playback) {playback.tailAt=performance.now(); finishTail();}
-          else hideTimer=window.setTimeout(clear,6500);
-        } else {
-          const readingTime=Math.max(1800,Math.min(3500,chars.length*70+600));
-          timer=window.setTimeout(()=>{part++; index=0; step();},readingTime);
-        }
-        return;
+      box.textContent=chars.join('');
+      box.dataset.page=chunks.length>1 ? `${part+1} / ${chunks.length}` : '';
+      if (part===chunks.length-1) {
+        if (playback) {playback.tailAt=performance.now(); finishTail();}
+        else hideTimer=window.setTimeout(clear,6500);
+      } else {
+        const readingTime=Math.max(2600,Math.min(6000,chars.length*100+600));
+        timer=window.setTimeout(()=>{part++; step();},readingTime);
       }
-      box.textContent=chars.slice(0,++index).join('');
-      timer=window.setTimeout(step,55);
     }
     step();
   }
@@ -107,18 +127,46 @@
     demoTimer=window.setTimeout(demo,12000);
   }
   window.addEventListener('pagehide',()=>{stopped=true; clear(); latestMouth=null; clearTimeout(demoTimer);});
-  window.addEventListener('pageshow',()=>{if (stopped) {stopped=false; if (enabled && params.get('caption_demo')==='1') demoTimer=window.setTimeout(demo,650);}});
-  if (!enabled) return;
-  if (params.get('caption_demo')==='1') {demoTimer=window.setTimeout(demo,650); return;}
-  window.StageClient.subscribeMouth(receiveMouth);
-  window.StageClient.subscribe(({state,connected})=>{
+  window.addEventListener('pageshow',()=>{if (stopped) {stopped=false; if (enabled && params.get('caption_demo')==='1' && nodeId==='stage-caption') demoTimer=window.setTimeout(demo,650);}});
+  if (enabled && params.get('caption_demo')==='1' && nodeId==='stage-caption') demoTimer=window.setTimeout(demo,650);
+  if (enabled && params.get('caption_demo')!=='1') window.StageClient.subscribeMouth(receiveMouth);
+  function receive(state:StageCaption,connected:boolean):void {
     if (stopped) return;
     if (!connected) {if (!box.hidden) clear(); return;}
+    const actor:Actor=state.speaker==='pet' ? 'pet' : 'main';
+    const last=cursors[actor] || {id:'',at:0};
     const id=`${state.id}:${state.at}:${validId(state.playback_id) ? state.playback_id : ''}`, age=Date.now()/1000-(state.at || 0);
-    if (state.text==='') {lastId=id; clear(); return;}
-    if (state.text && age>=-2 && age<45 && id!==lastId) {
-      lastId=id; const actor:Actor=state.speaker==='pet' ? 'pet' : 'main';
-      box.dataset.speaker=actor==='pet' ? '小鲸鱼' : '大鲸鱼'; show(state.text,id,actor,state.playback_id);
+    const order=typeof state.order==='string' && /^(0|[1-9][0-9]{0,19})$/.test(state.order) ? BigInt(state.order) : undefined;
+    if ((last.order!==undefined && (order===undefined || order<last.order || order===last.order && id!==last.id)) || (state.at || 0)<last.at) return;
+    cursors[actor]={id:last.id,at:state.at || 0,order};
+    if (state.text==='') {cursors[actor]!.id=id; clear(); return;}
+    if (state.text && age>=-2 && age<45 && id!==last.id) {
+      cursors[actor]!.id=id;
+      if (role!==actor) {clear();latestMouth=null;role=actor;}
+      box.dataset.actor=role; box.dataset.speaker=role==='pet' ? '小鲸鱼' : '大鲸鱼'; show(state.text,id,role,state.playback_id);
+    }
+  }
+  return {receive,clear,cursors,visibleActor:()=>box.hidden ? undefined : role};
+  }
+  const main=channel('stage-caption'), pet=channel('stage-caption-pet','pet');
+  if (!enabled || params.get('caption_demo')==='1') return;
+  let dual=false;
+  window.StageClient.subscribe(({state,connected})=>{
+    if (!connected) {main.receive({},false);pet.receive({},false);return;}
+    if (state.captions!==undefined) {
+      if (!dual) {
+        // A hidden legacy Pet line has already finished; do not re-admit it
+        // when its history moves to the independent Pet renderer.
+        if (main.visibleActor()!=='pet' && main.cursors.pet) pet.cursors.pet={...main.cursors.pet};
+        main.clear(); dual=true; stage.dataset.captions='dual';
+      }
+      if (state.captions.main) main.receive(state.captions.main,connected); else main.clear();
+      if (state.captions.pet) pet.receive(state.captions.pet,connected); else pet.clear();
+    } else {
+      // Once dual slots exist, a legacy snapshot updates its named actor only.
+      // Keeping these renderers avoids losing their independent replay guards.
+      if (dual && state.speaker==='pet') pet.receive(state,connected);
+      else main.receive(state,connected);
     }
   });
 })();

@@ -19,6 +19,39 @@ from capabilities.stdio import Worker, decode
 ROOT = Path(__file__).resolve().parents[3]
 
 
+def test_only_typed_429_carries_bounded_retry_metadata_over_stdio():
+    from capabilities.provider import ProviderRateLimited
+    class Limited:
+        async def complete(self, *_): raise ProviderRateLimited(17)
+    async def run():
+        replies = []
+        ports = MediaPorts(mock=True, provider=Limited())
+        worker = Worker(ports, lambda line: replies.append(json.loads(line)))
+        try:
+            await worker.handle(dict(protocol=1,rpc_id='r1',op='owner.register',boot_id='test-boot',epoch=0))
+            await worker.handle(dict(protocol=1,rpc_id='r2',op='control',boot_id='test-boot',epoch=1,action='resume'))
+            await worker.handle(dict(protocol=1,rpc_id='r3',op='provider.complete',
+                **command(3,body={'messages':[],'max_tokens':64})))
+            await worker.provider_task
+            assert replies[-1] == {'protocol':1,'rpc_id':'r3','ok':False,
+                                   'error':'provider_rate_limited','retry_after_seconds':17}
+        finally: await worker.close()
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize('error,seconds', [('provider_failed',10), ('provider_rate_limited',None),
+    ('provider_rate_limited',0), ('provider_rate_limited',301), ('provider_rate_limited',True),
+    ('provider_rate_limited','20'), (None,20)])
+def test_retry_metadata_cannot_extend_other_errors_or_carry_invalid_numbers(error,seconds):
+    async def run():
+        replies=[];worker=Worker(MediaPorts(mock=True),lambda line:replies.append(json.loads(line)))
+        try:
+            await worker.reply('r1',error=error,retry_after_seconds=seconds)
+            assert replies == [{'protocol':1,'rpc_id':'r1','ok':False,'error':'invalid_response'}]
+        finally: await worker.close()
+    asyncio.run(run())
+
+
 class Pipe:
     def __init__(self, *arguments):
         env = dict(os.environ, PYTHONPATH=str(ROOT/'src'))
@@ -326,4 +359,113 @@ def test_paused_music_play_and_skip_remain_independent_from_speech_and_estop():
         assert (await request('music.skip', 12, 2))['error'] == 'not_running'
         assert ports.runtime.status()['audio_muted'] and not ports.audio.messages
         await worker.close()
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize('request_class',['welcome','gift'])
+def test_social_class_is_envelope_only_and_legacy_provider_needs_no_new_keyword(request_class):
+    async def run():
+        calls=[]
+        class Legacy:
+            async def complete(self,body,actor):
+                calls.append(('legacy',body,actor));return {'choices':[]}
+        class Welcome:
+            async def complete(self,body,actor,*,request_class):
+                calls.append((request_class,body,actor));return {'choices':[]}
+        replies=[];ports=MediaPorts(mock=True,provider=Legacy());worker=Worker(ports,lambda line:replies.append(json.loads(line)))
+        ports.executor.register_boot('test-boot');ports.executor.control('test-boot',1,'resume')
+        try:
+            body={'messages':[{'role':'user','content':json.dumps({'request_class':request_class})}],'max_tokens':64}
+            await worker.handle(dict(protocol=1,rpc_id='r1',op='provider.complete',**command(1,body=body)))
+            await worker.provider_task
+            assert replies[-1]['ok'] and calls[-1]==('legacy',body,'main')
+            ports.provider=Welcome()
+            await worker.handle(dict(protocol=1,rpc_id='r2',op='provider.complete',**dict(command(2,body=body),actor='pet',request_class=request_class)))
+            if worker.provider_task is not None:await worker.provider_task
+            assert replies[-1]['ok'] and calls[-1]==(request_class,body,'pet')
+        finally:await worker.close()
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize('extra',[
+    {'request_class':None},{'request_class':True},{'request_class':'normal'}, {'request_class':'WELCOME'},
+    {'request_class':'welcome','planning_id':'p','game_generation':0},
+    {'request_class':'welcome','planning_id':'p'}, {'request_class':'welcome','game_generation':0},
+    {'request_class':'gift','planning_id':'p','game_generation':0},
+    {'request_class':'gift','planning_id':'p'}, {'request_class':'gift','game_generation':0},
+])
+def test_welcome_rejects_unknown_or_mixed_envelopes_without_provider_call(extra):
+    class Never:
+        async def complete(self,*_,**__):pytest.fail('invalid classification must not call provider')
+    async def run():
+        replies=[];ports=MediaPorts(mock=True,provider=Never());worker=Worker(ports,lambda line:replies.append(json.loads(line)))
+        ports.executor.register_boot('test-boot');ports.executor.control('test-boot',1,'resume')
+        try:
+            await worker.handle(dict(protocol=1,rpc_id='r1',op='provider.complete',**command(1,body={},**extra)))
+            assert replies==[{'protocol':1,'rpc_id':'r1','ok':False,'error':'invalid_request'}]
+            assert worker.provider_task is None
+        finally:await worker.close()
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize('extra,expected',[({'actor':'system'},'invalid_actor'),({'epoch':2},'stale_generation'),({'boot_id':'other-boot'},'stale_generation')])
+def test_welcome_keeps_existing_owner_and_actor_authority(extra,expected):
+    class Never:
+        async def complete(self,*_,**__):pytest.fail('invalid owner must not call provider')
+    async def run():
+        replies=[];ports=MediaPorts(mock=True,provider=Never());worker=Worker(ports,lambda line:replies.append(json.loads(line)))
+        ports.executor.register_boot('test-boot');ports.executor.control('test-boot',1,'resume')
+        try:
+            data=command(1,body={},request_class='welcome');data.update(extra)
+            await worker.handle(dict(protocol=1,rpc_id='r1',op='provider.complete',**data))
+            assert replies==[{'protocol':1,'rpc_id':'r1','ok':False,'error':expected}]
+        finally:await worker.close()
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize('outcome',['completion','timeout','unavailable','cooling'])
+@pytest.mark.parametrize('request_class',['welcome','gift'])
+def test_late_social_after_pause_cannot_return_completion_or_retry(outcome,request_class):
+    from capabilities.executor import CapabilityRejected
+    async def run():
+        started,release=asyncio.Event(),asyncio.Event();calls=[]
+        class Provider:
+            async def complete(self,body,actor,*,request_class):
+                calls.append(request_class);started.set()
+                try:await release.wait()
+                except asyncio.CancelledError:await release.wait()
+                if outcome=='timeout':raise CapabilityRejected('welcome_timeout')
+                if outcome=='unavailable':raise CapabilityRejected('provider_unavailable')
+                if outcome=='cooling':raise CapabilityRejected('provider_cooling_down')
+                return {'choices':[{'message':{'content':'PRIVATE_LATE_WELCOME'}}]}
+        replies=[];ports=MediaPorts(mock=True,provider=Provider());worker=Worker(ports,lambda line:replies.append(json.loads(line)))
+        ports.executor.register_boot('test-boot');ports.executor.control('test-boot',1,'resume')
+        try:
+            await worker.handle(dict(protocol=1,rpc_id='r1',op='provider.complete',**command(1,body={},request_class=request_class)))
+            assert worker.provider_task is not None
+            await started.wait()
+            await worker.handle(dict(protocol=1,rpc_id='r2',op='control',boot_id='test-boot',epoch=2,action='pause'))
+            await asyncio.sleep(0)
+            release.set();await worker.provider_task
+            assert calls==[request_class]
+            assert next(r for r in replies if r['rpc_id']=='r1')=={'protocol':1,'rpc_id':'r1','ok':False,'error':'cancelled'}
+            assert 'PRIVATE_LATE_WELCOME' not in json.dumps(replies)
+        finally:release.set();await worker.close()
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize('code',['welcome_timeout','provider_unavailable','provider_cooling_down'])
+def test_social_unavailability_code_is_forwarded_without_retry_metadata(code):
+    from capabilities.executor import CapabilityRejected
+    class TimedOut:
+        async def complete(self,body,actor,*,request_class):raise CapabilityRejected(code)
+    async def run():
+        replies=[];ports=MediaPorts(mock=True,provider=TimedOut());worker=Worker(ports,lambda line:replies.append(json.loads(line)))
+        ports.executor.register_boot('test-boot');ports.executor.control('test-boot',1,'resume')
+        try:
+            await worker.handle(dict(protocol=1,rpc_id='r1',op='provider.complete',**command(1,body={},request_class='welcome')))
+            assert worker.provider_task is not None
+            await worker.provider_task
+            assert replies==[{'protocol':1,'rpc_id':'r1','ok':False,'error':code}]
+        finally:await worker.close()
     asyncio.run(run())

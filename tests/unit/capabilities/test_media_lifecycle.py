@@ -142,7 +142,8 @@ def test_capability_audio_starts_only_owned_daemon_media_workers_no_producers_or
     audio = Audio('synthetic-config', capability_mode=True)
     assert streams == [0, 1, 3] and Audio.bgm is None
     assert [(thread.name, thread.daemon) for thread in threads] == [
-        ('song-player', True), ('speech-synthesis', True), ('speech-playback', True)]
+        ('song-player', True), ('speech-synthesis', True), ('speech-playback', True),
+        ('stage-caption', True)]
     assert audio.only_play_copywriting_thread is None
     with Audio.voice_tmp_path_queue_not_empty:
         audio._schedule_first_play_timeout()

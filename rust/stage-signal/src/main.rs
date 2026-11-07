@@ -13,12 +13,15 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 struct State {
     caption: Value,
+    captions: Value,
+    caption_orders: HashMap<String, u64>,
     thinking: bool,
     thinking_at: f64,
     thinking_actor: String,
     thinking_order: Option<u64>,
     thinking_orders: HashMap<String, u64>,
     effect: Value,
+    effect_order: Option<u64>,
     interactions: VecDeque<Value>,
     interaction_seq: u64,
 }
@@ -26,12 +29,16 @@ impl Default for State {
     fn default() -> Self {
         Self {
             caption: json!({"id":0,"text":"","at":0,"speaker":"main"}),
+            captions: json!({"main":{"id":0,"text":"","at":0,"speaker":"main"},
+                "pet":{"id":0,"text":"","at":0,"speaker":"pet"}}),
+            caption_orders: HashMap::new(),
             thinking: false,
             thinking_at: 0.0,
             thinking_actor: "main".into(),
             thinking_order: None,
             thinking_orders: HashMap::new(),
             effect: json!({"name":"","seq":0,"at":0,"actor":"both"}),
+            effect_order: None,
             interactions: VecDeque::new(),
             interaction_seq: 0,
         }
@@ -151,6 +158,10 @@ fn mouth_snapshot(output: &Path) -> Result<Value, u16> {
         return Err(503);
     }
     let value: Value = serde_json::from_slice(&raw).map_err(|_| 503u16)?;
+    validate_mouth(&value, true)?;
+    Ok(value)
+}
+fn validate_mouth(value: &Value, allow_actors: bool) -> Result<(), u16> {
     let object = value.as_object().ok_or(503u16)?;
     if !object.contains_key("peak") {
         return Err(503);
@@ -165,6 +176,18 @@ fn mouth_snapshot(output: &Path) -> Result<Value, u16> {
             }
             "speaker" if matches!(value.as_str(), Some("main" | "pet")) => {}
             "playback_id" if value.as_str().is_some_and(valid_playback_id) => {}
+            "actors" if allow_actors => {
+                let actors = value.as_object().ok_or(503u16)?;
+                if actors.len() > 2 {
+                    return Err(503);
+                }
+                for (actor, sample) in actors {
+                    if !matches!(actor.as_str(), "main" | "pet") || sample["speaker"] != *actor {
+                        return Err(503);
+                    }
+                    validate_mouth(sample, false)?;
+                }
+            }
             "source"
                 if matches!(
                     value.as_str(),
@@ -173,7 +196,24 @@ fn mouth_snapshot(output: &Path) -> Result<Value, u16> {
             _ => return Err(503),
         }
     }
-    Ok(value)
+    Ok(())
+}
+fn initialize_mouth(output: &Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(output)?;
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    match options.open(output.join("mouth.json")) {
+        Ok(mut file) => file.write_all(br#"{"peak":0.0,"session_count":0}"#),
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => mouth_snapshot(output)
+            .map(|_| ())
+            .map_err(|_| std::io::Error::other("existing mouth signal rejected")),
+        Err(error) => Err(error),
+    }
 }
 fn route(
     path: &str,
@@ -206,10 +246,54 @@ fn route(
             if playback_id.is_some_and(|value| !valid_playback_id(value)) {
                 return Err(400);
             }
+            let order = params
+                .get("order")
+                .map(|value| {
+                    if value.is_empty() || !value.bytes().all(|byte| byte.is_ascii_digit()) {
+                        return Err(400u16);
+                    }
+                    value.parse::<u64>().map_err(|_| 400u16)
+                })
+                .transpose()?;
+            let content = field(params, "content", "", 1000);
+            // Legacy media used an unordered empty Main message as its global
+            // pause clear. Ordered senders can clear one actor explicitly.
+            let clear_all = params.get("clear_all").is_some_and(|value| value == "1")
+                || order.is_none() && content.is_empty() && playback_id.is_none();
+            if clear_all && (!content.is_empty() || playback_id.is_some()) {
+                return Err(400);
+            }
+            let actors = if clear_all {
+                vec!["main", "pet"]
+            } else {
+                vec![actor.as_str()]
+            };
+            if actors.iter().any(|who| {
+                state
+                    .caption_orders
+                    .get(*who)
+                    .is_some_and(|last| order.is_none_or(|order| order <= *last))
+            }) {
+                return Ok((
+                    json!({"code":200,"id":state.caption["id"],"applied":false}),
+                    None,
+                ));
+            }
             let id = state.caption["id"].as_u64().unwrap() + 1;
-            state.caption = json!({"id":id,"text":field(params,"content","",1000),"at":timestamp,"speaker":actor});
+            state.caption = json!({"id":id,"text":content,"at":timestamp,"speaker":actor});
             if let Some(playback_id) = playback_id {
                 state.caption["playback_id"] = json!(playback_id);
+            }
+            if let Some(order) = order {
+                state.caption["order"] = json!(order.to_string());
+            }
+            for who in actors {
+                let mut caption = state.caption.clone();
+                caption["speaker"] = json!(who);
+                state.captions[who] = caption;
+                if let Some(order) = order {
+                    state.caption_orders.insert(who.to_string(), order);
+                }
             }
             let mut event = state.caption.clone();
             event["event"] = json!("CAPTION_RECEIVED");
@@ -260,8 +344,48 @@ fn route(
         }
         "/effect" => {
             let name = field(params, "name", "clap", 96);
+            let order = params
+                .get("order")
+                .map(|value| {
+                    if value.is_empty() || !value.bytes().all(|byte| byte.is_ascii_digit()) {
+                        return Err(400u16);
+                    }
+                    value.parse::<u64>().map_err(|_| 400u16)
+                })
+                .transpose()?;
+            let expires = params
+                .get("expires_at_ms")
+                .map(|value| {
+                    if value.is_empty() || !value.bytes().all(|byte| byte.is_ascii_digit()) {
+                        return Err(400u16);
+                    }
+                    value.parse::<u64>().map_err(|_| 400u16)
+                })
+                .transpose()?;
+            let now_ms = (timestamp * 1000.0) as u64;
+            if expires.is_some_and(|value| value <= now_ms) {
+                return Ok((json!({"code":200,"applied":false}), None));
+            }
+            if expires.is_some_and(|value| value.saturating_sub(now_ms) > 2000)
+                || matches!(
+                    name.as_str(),
+                    "talent:spray" | "talent:bubble" | "talent:selfie"
+                ) && expires.is_none()
+                || name == "talent:cancel" && (order.is_none() || expires.is_some())
+            {
+                return Err(400);
+            }
+            if order
+                .is_some_and(|value| state.effect_order.is_some_and(|previous| value <= previous))
+            {
+                return Ok((json!({"code":200,"applied":false}), None));
+            }
+            if order.is_some() {
+                state.effect_order = order;
+            }
             let seq = state.effect["seq"].as_u64().unwrap() + 1;
-            state.effect = json!({"name":name,"seq":seq,"at":timestamp,"actor":actor});
+            state.effect =
+                json!({"name":name,"seq":seq,"at":timestamp,"actor":actor,"expires_at_ms":expires});
             let mut data = state.effect.clone();
             data["code"] = json!(200);
             let mut event = state.effect.clone();
@@ -288,6 +412,7 @@ fn route(
         }
         "/state" => {
             let mut data = state.caption.clone();
+            data["captions"] = state.captions.clone();
             data["thinking"] = json!(state.thinking && timestamp - state.thinking_at < 25.0);
             data["thinking_actor"] = json!(state.thinking_actor);
             data["thinking_order"] = json!(state.thinking_order.map(|order| order.to_string()));
@@ -300,6 +425,7 @@ fn route(
             data["effect_seq"] = state.effect["seq"].clone();
             data["effect_at"] = state.effect["at"].clone();
             data["effect_actor"] = state.effect["actor"].clone();
+            data["effect_expires_at_ms"] = state.effect["expires_at_ms"].clone();
             data["interactions"] = json!(
                 state
                     .interactions
@@ -510,11 +636,11 @@ fn main() {
             std::process::exit(1)
         });
         let _ = EVENT_SINK.set(sink);
-        let listener = TcpListener::bind(("127.0.0.1", renderer_port)).unwrap_or_else(|_| {
-            eprintln!("renderer port unavailable");
-            std::process::exit(1)
-        });
-        (listener, renderer)
+        (renderer_port, renderer)
+    });
+    initialize_mouth(&output).unwrap_or_else(|_| {
+        eprintln!("stage mouth signal initialization failed");
+        std::process::exit(1)
     });
     if watch_stdin {
         std::thread::spawn(|| {
@@ -532,7 +658,12 @@ fn main() {
         eprintln!("stage bind failed: {error}");
         std::process::exit(1)
     });
-    if let Some((renderer_listener, renderer)) = renderer {
+    if let Some((renderer_port, renderer)) = renderer {
+        let renderer_listener =
+            TcpListener::bind(("127.0.0.1", renderer_port)).unwrap_or_else(|_| {
+                eprintln!("renderer port unavailable");
+                std::process::exit(1)
+            });
         let actual_port = renderer_listener.local_addr().unwrap().port();
         std::thread::Builder::new()
             .name("stage-assets".into())
@@ -580,6 +711,206 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn ordered_effect_cancellation_rejects_late_talent_without_hiding_manual_controls() {
+        let state = Mutex::new(State::default());
+        let expiry = (now() * 1000.0) as u64 + 1500;
+        route(
+            "/effect",
+            &query(&format!(
+                "name=talent%3Aselfie&actor=pet&order=100&expires_at_ms={expiry}"
+            )),
+            &state,
+        )
+        .unwrap();
+        route(
+            "/effect",
+            &query("name=talent%3Acancel&actor=both&order=102"),
+            &state,
+        )
+        .unwrap();
+        let (reply, event) = route(
+            "/effect",
+            &query(&format!(
+                "name=talent%3Abubble&actor=pet&order=101&expires_at_ms={expiry}"
+            )),
+            &state,
+        )
+        .unwrap();
+        assert_eq!(reply["applied"], false);
+        assert!(event.is_none());
+        assert_eq!(
+            route("/state", &query(""), &state).unwrap().0["effect"],
+            "talent:cancel"
+        );
+        route("/effect", &query("name=live2d%3Areset&actor=pet"), &state).unwrap();
+        assert_eq!(
+            route("/state", &query(""), &state).unwrap().0["effect"],
+            "live2d:reset"
+        );
+        for invalid in ["-1", "true", "18446744073709551616"] {
+            assert!(
+                route(
+                    "/effect",
+                    &query(&format!("name=talent%3Aselfie&order={invalid}")),
+                    &state
+                )
+                .is_err()
+            );
+        }
+    }
+    #[test]
+    fn automatic_effect_expiry_is_bounded_and_expired_commands_never_write_the_sequence() {
+        let state = Mutex::new(State::default());
+        let now_ms = (now() * 1000.0) as u64;
+        let (expired, event) = route(
+            "/effect",
+            &query(&format!(
+                "name=talent%3Aselfie&actor=pet&order=20&expires_at_ms={}",
+                now_ms - 1
+            )),
+            &state,
+        )
+        .unwrap();
+        assert_eq!(expired["applied"], false);
+        assert!(event.is_none());
+        assert_eq!(
+            route("/state", &query(""), &state).unwrap().0["effect_seq"],
+            0
+        );
+        for value in [
+            "-1".to_owned(),
+            "true".to_owned(),
+            (now_ms + 10000).to_string(),
+        ] {
+            assert!(
+                route(
+                    "/effect",
+                    &query(&format!(
+                        "name=talent%3Abubble&actor=pet&order=21&expires_at_ms={value}"
+                    )),
+                    &state
+                )
+                .is_err()
+            );
+        }
+        assert!(
+            route(
+                "/effect",
+                &query("name=talent%3Aselfie&actor=pet&order=22"),
+                &state
+            )
+            .is_err()
+        );
+        route(
+            "/effect",
+            &query(&format!(
+                "name=talent%3Aspray&actor=pet&order=21&expires_at_ms={}",
+                now_ms + 1500
+            )),
+            &state,
+        )
+        .unwrap();
+        let value = route("/state", &query(""), &state).unwrap().0;
+        assert_eq!(value["effect_expires_at_ms"], now_ms + 1500);
+        route(
+            "/effect",
+            &query("name=talent%3Acancel&actor=both&order=23"),
+            &state,
+        )
+        .unwrap();
+        assert!(route("/state", &query(""), &state).unwrap().0["effect_expires_at_ms"].is_null());
+    }
+    #[test]
+    fn legacy_unordered_empty_caption_keeps_the_original_global_clear_semantics() {
+        let state = Mutex::new(State::default());
+        route("/send_message", &query("content=pet&speaker=pet"), &state).unwrap();
+        route("/send_message", &query("speaker=main"), &state).unwrap();
+        let data = route("/state", &query(""), &state).unwrap().0;
+        assert_eq!(data["captions"]["main"]["text"], "");
+        assert_eq!(data["captions"]["pet"]["text"], "");
+    }
+    #[test]
+    fn actor_mouth_envelope_retains_legacy_and_rejects_cross_actor_nested_or_private_fields() {
+        let sample = |actor: &str| {
+            json!({"updated_at":1,"peak":0.5,"source_pid":8,
+            "session_count":1,"speaker":actor,"playback_id":"a".repeat(32)})
+        };
+        let mut value = sample("pet");
+        value["actors"] = json!({"main":sample("main"),"pet":sample("pet")});
+        assert!(validate_mouth(&value, true).is_ok());
+        for invalid in [
+            json!({"main":sample("pet")}),
+            json!({"private":sample("main")}),
+            json!({"main":{"peak":0.2,"speaker":"main","actors":{}}}),
+            json!({"main":{"peak":0.2,"speaker":"main","question":"PRIVATE"}}),
+        ] {
+            let mut bad = value.clone();
+            bad["actors"] = invalid;
+            assert_eq!(validate_mouth(&bad, true), Err(503));
+        }
+        assert!(validate_mouth(&json!({"peak":0.0,"session_count":0}), true).is_ok());
+    }
+    #[test]
+    fn actor_captions_keep_independent_playback_and_ordered_clears_reject_late_notifications() {
+        let state = Mutex::new(State::default());
+        route(
+            "/send_message",
+            &query(&format!(
+                "content=main-line&speaker=main&order=10&playback_id={}",
+                "a".repeat(32)
+            )),
+            &state,
+        )
+        .unwrap();
+        route(
+            "/send_message",
+            &query(&format!(
+                "content=pet-line&speaker=pet&order=11&playback_id={}",
+                "b".repeat(32)
+            )),
+            &state,
+        )
+        .unwrap();
+        let data = route("/state", &query(""), &state).unwrap().0;
+        assert_eq!(data["text"], "pet-line");
+        assert_eq!(data["captions"]["main"]["text"], "main-line");
+        assert_eq!(data["captions"]["pet"]["playback_id"], "b".repeat(32));
+        assert_eq!(data["captions"].as_object().unwrap().len(), 2);
+        route("/send_message", &query("speaker=main&order=12"), &state).unwrap();
+        assert_eq!(
+            route("/state", &query(""), &state).unwrap().0["captions"]["pet"]["text"],
+            "pet-line"
+        );
+        route("/send_message", &query("clear_all=1&order=20"), &state).unwrap();
+        for old in [
+            "content=old&speaker=pet&order=19",
+            "content=old&speaker=main",
+            "clear_all=1&order=20",
+        ] {
+            assert!(
+                route("/send_message", &query(old), &state)
+                    .unwrap()
+                    .1
+                    .is_none()
+            );
+        }
+        let data = route("/state", &query(""), &state).unwrap().0;
+        assert_eq!(data["captions"]["main"]["text"], "");
+        assert_eq!(data["captions"]["pet"]["text"], "");
+        assert_eq!(data["captions"]["pet"]["order"], "20");
+        for invalid in [
+            "content=not-empty&clear_all=1&order=21",
+            "order=-1",
+            "order=18446744073709551616",
+        ] {
+            assert_eq!(
+                route("/send_message", &query(invalid), &state).unwrap_err(),
+                400
+            );
+        }
+        assert_eq!(route("/state", &query(""), &state).unwrap().0, data);
+    }
     #[test]
     fn ordered_thinking_rejects_late_completion_and_legacy_overwrite() {
         let state = Mutex::new(State::default());

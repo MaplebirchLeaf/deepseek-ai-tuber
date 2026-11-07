@@ -3,6 +3,22 @@ const assert=require('node:assert/strict');
 const {harness,flush}=require('./stage-harness.cjs');
 const response=(data,status=200)=>({ok:status===200,status,json:async()=>data});
 
+test('both actor mouths can play together and ending main keeps pet active',async()=>{
+  const sample=(who,active=1)=>({updated_at:1800000000,peak:.5,source_pid:8,session_count:active,speaker:who});
+  let actors={main:sample('main'),pet:sample('pet')};
+  const parent=harness({fetch:async url=>response(url.endsWith('mouth.json') ? {...actors.pet,actors} : {})});
+  parent.run('stage-client');
+  const main=harness({dom:true,search:'?actor=main'}),pet=harness({dom:true,search:'?actor=pet'});
+  main.scope.parent=pet.scope.parent=parent.scope;main.run('songroom-lipsync');pet.run('songroom-lipsync');await flush();
+  assert.equal(main.scope.__songroomLipStatus.ready,true);assert.equal(pet.scope.__songroomLipStatus.ready,true);
+  actors.main=sample('main',0);await parent.clock.advance(65);
+  assert.equal(main.scope.__songroomLipStatus.ready,false);assert.equal(pet.scope.__songroomLipStatus.ready,true);
+  main.event('pagehide');pet.event('pagehide');parent.scope.StageClient.stop();
+  const standalone=harness({dom:true,search:'?actor=main',fetch:async()=>response({...actors.pet,actors})});
+  standalone.run('songroom-lipsync');await flush();assert.equal(standalone.scope.__songroomLipStatus.ready,false);
+  standalone.event('pagehide');
+});
+
 test('two actor frames share one 65ms mouth poll and unsubscribe when hidden',async()=>{
   const urls=[];
   const parent=harness({fetch:async url=>{urls.push(url);return response(url.endsWith('mouth.json')?
@@ -14,7 +30,7 @@ test('two actor frames share one 65ms mouth poll and unsubscribe when hidden',as
   main.run('songroom-lipsync');pet.run('songroom-lipsync');await flush();
   assert.equal(parent.scope.StageClient.stats.mouthSubscribers,2);
   assert.equal(urls.filter(url=>url.endsWith('mouth.json')).length,1);
-  assert.equal(main.scope.__songroomLipStatus.playing,true);assert.equal(main.scope.__songroomLipStatus.ready,false);
+  assert.equal(main.scope.__songroomLipStatus.playing,false);assert.equal(main.scope.__songroomLipStatus.ready,false);
   assert.equal(pet.scope.__songroomLipStatus.ready,true);assert.equal(pet.scope.__songroomLipStatus.source,'shared');
   await parent.clock.advance(65);assert.equal(parent.scope.StageClient.stats.mouthRequests,2);
   main.event('pagehide');assert.equal(parent.scope.StageClient.stats.mouthSubscribers,1);

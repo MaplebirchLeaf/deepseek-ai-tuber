@@ -1,7 +1,8 @@
-//! Yield only an unexecuted game model plan, never a tool or delivered input.
+//! Yield only unexecuted game observations/plans, never a tool or delivered input.
 use super::{App, PROVIDER_TIMEOUT, PendingTurn};
 use crate::{
-    conversation::ModelRequest,
+    conversation::{ModelRequest, RequestId},
+    rpc::RpcError,
     runtime::{Character, Mode},
 };
 use serde_json::{Value, json};
@@ -15,21 +16,71 @@ pub(super) struct GamePlanning {
 }
 
 impl App {
+    fn public_audience_pending(&self, epoch: u64) -> bool {
+        let Some(room) = self.active_public_room(epoch) else {
+            return false;
+        };
+        self.pending.lock().unwrap().values().any(|pending| {
+            !pending.autonomous
+                && !pending.game
+                && pending.public_room.as_deref() == Some(room.as_str())
+                && pending.viewer_display_name().is_some()
+        })
+    }
+
+    /// An observation may finish after a viewer was admitted. Release only
+    /// this still-unexecuted game turn; no provider retry, media cancel or input.
+    pub(super) fn yield_observed_game_for_audience(
+        &self,
+        id: RequestId,
+        pending: &PendingTurn,
+    ) -> bool {
+        let _owner = self.owner.lock().unwrap();
+        let state = self.core.lock().unwrap().status();
+        if !pending.game
+            || !self.game_current(pending)
+            || state.mode != Mode::Running
+            || state.epoch != id.epoch()
+            || !self.public_audience_pending(state.epoch)
+            || self.core.lock().unwrap().fail_model(id).is_err()
+        {
+            return false;
+        }
+        self.planning_yields.fetch_add(1, Ordering::SeqCst);
+        if let Some(reply) = &pending.reply {
+            let _ = reply.send(Err("game_yielded_to_audience"));
+        }
+        eprintln!("GAME_PLAN_YIELDED observed_audience_priority");
+        true
+    }
+
     pub(super) fn provider_call(
         &self,
         request: &ModelRequest,
         pending: &PendingTurn,
         body: Value,
-    ) -> (Result<Value, &'static str>, bool) {
+    ) -> (Result<Value, RpcError>, bool) {
         if !pending.game {
+            let mut payload = self.envelope(request.id.epoch(), pending.actor);
+            payload["body"] = body;
+            // Only the scheduler's typed lease can grant a social deadline.
+            // Audience JSON never decides its request class.
+            let class = {
+                let core = self.core.lock().unwrap();
+                if core.is_gift_turn(request.id) {
+                    Some("gift")
+                } else if core.is_entrance_turn(request.id) {
+                    Some("welcome")
+                } else {
+                    None
+                }
+            };
+            if let Some(class) = class {
+                payload["request_class"] = json!(class);
+            }
             return (
-                self.capability(
-                    "provider.complete",
-                    request.id.epoch(),
-                    pending.actor,
-                    json!({"body":body}),
-                    PROVIDER_TIMEOUT,
-                ),
+                self.rpc
+                    .call("provider.complete", payload, PROVIDER_TIMEOUT),
                 false,
             );
         }
@@ -46,17 +97,16 @@ impl App {
         payload["game_generation"] = json!(pending.game_generation);
         // Publishing Flight after enqueue keeps a subsequent cancel behind the
         // original plan in the single writer FIFO, even before stdin is written.
-        let result = self
-            .rpc
-            .call_with_queued("provider.complete", payload, PROVIDER_TIMEOUT, || {
-                *self.game_planning.lock().unwrap() = Some(GamePlanning {
-                    id: id.clone(),
-                    epoch: request.id.epoch(),
-                    generation: pending.game_generation,
-                    requested: false,
+        let result =
+            self.rpc
+                .call_with_queued("provider.complete", payload, PROVIDER_TIMEOUT, || {
+                    *self.game_planning.lock().unwrap() = Some(GamePlanning {
+                        id: id.clone(),
+                        epoch: request.id.epoch(),
+                        generation: pending.game_generation,
+                        requested: false,
+                    });
                 });
-            })
-            .map_err(|error| error.code());
         let mut flight = self.game_planning.lock().unwrap();
         let yielded = if flight.as_ref().is_some_and(|current| current.id == id) {
             flight.take().is_some_and(|current| current.requested)
@@ -71,16 +121,7 @@ impl App {
         if state.mode != Mode::Running || !self.game_auto.load(Ordering::SeqCst) {
             return;
         }
-        let Some(room) = self.active_public_room(state.epoch) else {
-            return;
-        };
-        let waiting = self.pending.lock().unwrap().values().any(|p| {
-            !p.autonomous
-                && !p.game
-                && p.public_room.as_deref() == Some(room.as_str())
-                && p.viewer_display_name().is_some()
-        });
-        if !waiting {
+        if !self.public_audience_pending(state.epoch) {
             return;
         }
         let target = {

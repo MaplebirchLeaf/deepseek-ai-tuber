@@ -16,6 +16,8 @@ import threading
 from utils.my_log import logger
 
 PCM_FIRST_CHUNK_TIMEOUT = 10
+PCM_STARTUP_BUFFER_TIMEOUT = .64
+PCM_STARTUP_FRAMES = 8
 PCM_STREAM_TIMEOUT = 60
 
 
@@ -207,6 +209,7 @@ class PlaybackStream:
         self.playback_id = None
         started = False
         underruns = 0
+        prefetched = b''
         try:
             previous = getattr(self, '_lip_meter', None)
             if previous:
@@ -220,11 +223,28 @@ class PlaybackStream:
                 if self._channel.get_queue() is not None:
                     time.sleep(.005)
                     continue
-                chunk = source.take()
+                chunk = prefetched if prefetched else source.take()
+                prefetched = b''
                 if chunk is None:
                     continue
                 if not chunk:
                     break
+                if not started and len(chunk) < source.frame_bytes*PCM_STARTUP_FRAMES:
+                    # Bound initial jitter reserve; ready audio and EOF never wait a fixed delay.
+                    deadline = min(began+PCM_FIRST_CHUNK_TIMEOUT,
+                                   time.monotonic()+PCM_STARTUP_BUFFER_TIMEOUT)
+                    while current() and not source.stopped and len(chunk) < source.frame_bytes*PCM_STARTUP_FRAMES:
+                        remaining = deadline-time.monotonic()
+                        if remaining <= 0: break
+                        extra = source.take(timeout=min(.02, remaining))
+                        if extra is None: continue
+                        if not extra: break
+                        room = source.frame_bytes*PCM_STARTUP_FRAMES-len(chunk)
+                        chunk += extra[:room]
+                        prefetched = extra[room:]
+                    if not current() or source.stopped: break
+                    if time.monotonic()-began > PCM_FIRST_CHUNK_TIMEOUT:
+                        raise ValueError('speech_pcm_playback_timeout')
                 if channels == 2:
                     import numpy as np
                     chunk = np.repeat(np.frombuffer(chunk, dtype='<i2'), 2).tobytes()

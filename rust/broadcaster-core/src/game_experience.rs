@@ -6,7 +6,7 @@ use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 use serde_json::{Value, json};
 use std::{path::Path, time::Duration};
 
-pub const GAME_VERSION: &str = "probably-stolen-100-rev6:6398d44a";
+pub const GAME_VERSION: &str = "probably-stolen-100-rev12:d9abc029";
 pub const MAX_EXPERIENCES: usize = 1000;
 const ERROR: &str = "game_experience_storage_failed";
 const RECORDS: &str = "CREATE TABLE game_experiences_v1(
@@ -76,7 +76,8 @@ fn exact(value: &Value, keys: &[&str]) -> bool {
         .as_object()
         .is_some_and(|o| o.len() == keys.len() && keys.iter().all(|k| o.contains_key(*k)))
 }
-fn snapshot(value: &Value) -> Result<(&Value, i64), &'static str> {
+/// Measured counters are all-or-none; old nine-field observations retain unknowns.
+pub(crate) fn valid_store(store: &Value) -> bool {
     let fields = [
         "cash",
         "store_state",
@@ -88,6 +89,47 @@ fn snapshot(value: &Value) -> Result<(&Value, i64), &'static str> {
         "tutorial_enabled",
         "tutorial_stage",
     ];
+    let counters = ["stock_spent", "total_sales", "items_sold"];
+    let mut measured = fields.to_vec();
+    measured.extend(counters);
+    let mut with_client = measured.clone();
+    with_client.extend(["client_intent", "client_dismissable"]);
+    if !exact(store, &fields) && !exact(store, &measured) && !exact(store, &with_client) {
+        return false;
+    }
+    if store.get("client_intent").is_some() {
+        let valid = if store["client_present"] == false {
+            store["client_intent"].is_null() && store["client_dismissable"].is_null()
+        } else {
+            store["client_intent"]
+                .as_i64()
+                .is_some_and(|n| (0..=16).contains(&n))
+                && store["client_dismissable"].is_boolean()
+        };
+        if !valid {
+            return false;
+        }
+    }
+    fields.iter().all(|field| {
+        if matches!(
+            *field,
+            "shutter_button_locked" | "client_present" | "tutorial_enabled"
+        ) {
+            store[*field].is_boolean()
+        } else {
+            store[*field]
+                .as_i64()
+                .is_some_and(|n| i32::try_from(n).is_ok())
+        }
+    }) && counters.iter().all(|field| {
+        store.get(*field).is_none_or(|v| {
+            v.as_i64()
+                .is_some_and(|n| (0..=i32::MAX as i64).contains(&n))
+        })
+    })
+}
+
+fn snapshot(value: &Value) -> Result<(&Value, i64), &'static str> {
     let store = &value["store"];
     let at = value["observed_at_ms"]
         .as_i64()
@@ -95,36 +137,24 @@ fn snapshot(value: &Value) -> Result<(&Value, i64), &'static str> {
         .ok_or("game_experience_invalid_state")?;
     if !exact(value, &["source", "observed_at_ms", "store"])
         || value["source"] != "live_process"
-        || !exact(store, &fields)
+        || !valid_store(store)
     {
         return Err("game_experience_invalid_state");
-    }
-    for field in fields {
-        let valid = if matches!(
-            field,
-            "shutter_button_locked" | "client_present" | "tutorial_enabled"
-        ) {
-            store[field].is_boolean()
-        } else {
-            store[field]
-                .as_i64()
-                .is_some_and(|n| i32::try_from(n).is_ok())
-        };
-        if !valid {
-            return Err("game_experience_invalid_state");
-        }
     }
     Ok((store, at))
 }
 fn scene(store: &Value) -> String {
-    json!([
+    let mut fields = json!([
         store["store_state"],
         store["tutorial_enabled"],
         store["tutorial_stage"],
         store["client_present"],
         store["shutter_button_locked"]
-    ])
-    .to_string()
+    ]);
+    if let Some(intent) = store.get("client_intent") {
+        fields.as_array_mut().unwrap().push(intent.clone());
+    }
+    fields.to_string()
 }
 fn action_valid(action: &Value) -> bool {
     if !exact(action, &["operation", "parameters", "width", "height"]) {
@@ -154,7 +184,7 @@ fn action_valid(action: &Value) -> bool {
 }
 
 fn changes_valid(before: &Value, changes: &Value, outcome: &str) -> bool {
-    let Some(changes) = changes.as_array().filter(|v| v.len() <= 9) else {
+    let Some(changes) = changes.as_array().filter(|v| v.len() <= 14) else {
         return false;
     };
     if outcome
@@ -225,6 +255,10 @@ impl GameExperienceStore {
         {
             return Err("game_experience_invalid_evidence");
         }
+        if before_state.as_object().unwrap().len() != after_state.as_object().unwrap().len() {
+            // A newly available/missing measurement is not an observed change.
+            return Ok(None);
+        }
         let changes: Vec<Value> = before_state
             .as_object()
             .unwrap()
@@ -292,7 +326,22 @@ impl GameExperienceStore {
             return Err("game_experience_invalid_query");
         }
         let (store, _) = snapshot(current)?;
-        let mut statement = self.connection.prepare("SELECT id,action,before_state,changes,outcome,observed_at_ms,before_at_ms FROM game_experiences_v1 WHERE character_id=?1 AND channel=?2 AND namespace=?3 AND version=?4 AND scene=?5 AND forgotten=0 ORDER BY observed_at_ms DESC,id DESC LIMIT ?6").map_err(|_| ERROR)?;
+        // Reserve one observed-change example before filling with recent attempts.
+        // This priority also preserves that slot under the existing byte budget;
+        // state_changed is observation evidence, never transaction success.
+        let mut statement = self.connection.prepare(
+            "WITH candidates AS (
+                SELECT id,action,before_state,changes,outcome,observed_at_ms,before_at_ms
+                FROM game_experiences_v1 WHERE character_id=?1 AND channel=?2 AND namespace=?3
+                    AND version=?4 AND scene=?5 AND forgotten=0
+             ), changed AS (
+                SELECT id FROM candidates WHERE outcome='state_changed'
+                ORDER BY observed_at_ms DESC,id DESC LIMIT 1
+             )
+             SELECT id,action,before_state,changes,outcome,observed_at_ms,before_at_ms FROM candidates
+             ORDER BY CASE WHEN ?6>=2 AND id=(SELECT id FROM changed) THEN 0 ELSE 1 END,
+                observed_at_ms DESC,id DESC LIMIT ?6"
+        ).map_err(|_| ERROR)?;
         let rows = statement
             .query_map(
                 params![
@@ -349,6 +398,12 @@ impl GameExperienceStore {
             }
             result.push(item);
         }
+        result.sort_by_key(|item| {
+            std::cmp::Reverse((
+                item["observed_at_ms"].as_i64().unwrap(),
+                item["id"].as_i64().unwrap(),
+            ))
+        });
         Ok(result)
     }
 

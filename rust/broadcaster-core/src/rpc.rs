@@ -29,6 +29,10 @@ pub enum RpcError {
     Io,
     WorkerRejected,
     WorkerProviderFailed,
+    WorkerProviderUnavailable,
+    WorkerProviderCoolingDown,
+    WorkerWelcomeTimeout,
+    WorkerProviderRateLimited(u16),
     WorkerProviderPreempted,
     WorkerProviderUnconfigured,
     WorkerInvalidProviderRequest,
@@ -50,6 +54,10 @@ impl RpcError {
             Self::Io => "rpc_io_failed",
             Self::WorkerRejected => "rpc_worker_rejected",
             Self::WorkerProviderFailed => "rpc_provider_failed",
+            Self::WorkerProviderUnavailable => "rpc_provider_unavailable",
+            Self::WorkerProviderCoolingDown => "rpc_provider_cooling_down",
+            Self::WorkerWelcomeTimeout => "rpc_welcome_timeout",
+            Self::WorkerProviderRateLimited(_) => "rpc_provider_rate_limited",
             Self::WorkerProviderPreempted => "rpc_provider_preempted",
             Self::WorkerProviderUnconfigured => "rpc_provider_unconfigured",
             Self::WorkerInvalidProviderRequest => "rpc_invalid_provider_request",
@@ -462,7 +470,11 @@ fn dispatch(line: &[u8], shared: &Shared) -> Result<(), RpcError> {
     else {
         return Err(RpcError::InvalidFrame);
     };
-    if frame.len() != 4 || frame.get("protocol").and_then(Value::as_u64) != Some(1) {
+    let rate_limited = frame.get("ok").and_then(Value::as_bool) == Some(false)
+        && frame.get("error").and_then(Value::as_str) == Some("provider_rate_limited");
+    if frame.len() != if rate_limited { 5 } else { 4 }
+        || frame.get("protocol").and_then(Value::as_u64) != Some(1)
+    {
         return Err(RpcError::InvalidFrame);
     }
     let id = frame
@@ -497,6 +509,17 @@ fn dispatch(line: &[u8], shared: &Shared) -> Result<(), RpcError> {
             // Unknown worker text is never echoed, even if syntactically valid.
             Err(match error {
                 "provider_failed" => RpcError::WorkerProviderFailed,
+                "provider_unavailable" => RpcError::WorkerProviderUnavailable,
+                "provider_cooling_down" => RpcError::WorkerProviderCoolingDown,
+                "welcome_timeout" => RpcError::WorkerWelcomeTimeout,
+                "provider_rate_limited" => {
+                    let seconds = frame
+                        .get("retry_after_seconds")
+                        .and_then(Value::as_u64)
+                        .filter(|seconds| (1..=300).contains(seconds))
+                        .ok_or(RpcError::InvalidFrame)?;
+                    RpcError::WorkerProviderRateLimited(seconds as u16)
+                }
                 "provider_preempted" => RpcError::WorkerProviderPreempted,
                 "provider_unconfigured" => RpcError::WorkerProviderUnconfigured,
                 "invalid_provider_request" => RpcError::WorkerInvalidProviderRequest,

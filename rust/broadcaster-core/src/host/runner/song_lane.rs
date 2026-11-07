@@ -103,6 +103,15 @@ fn current(app: &App, command: &SongCommand, room: &str) -> bool {
             .current_cast()
             .is_ok_and(|cast| cast[usize::from(command.actor == Character::Pet)])
 }
+fn acknowledged_context(event: &AcceptedInteraction, admission_state: &str) -> String {
+    // This is a historical one-shot acknowledgement, never a fresh command or
+    // proof that a queued song subsequently started/finished playback.
+    json!({"viewer_display_name":event.username,"text":event.text,
+        "song_request":{"is_new_request":false,"music_request_attempted":true,
+            "acknowledgement_dispatched":true,"admission_state":admission_state,
+            "playback_state":"not_observed"}})
+    .to_string()
+}
 fn dispatch(app: &App, command: SongCommand) {
     let Some(room) = event_room(&command.event.session) else {
         return;
@@ -121,12 +130,18 @@ fn dispatch(app: &App, command: SongCommand) {
     if !current(app, &command, &room) {
         return;
     }
-    let text = match result {
+    let (text, admission_state) = match result {
         Ok(receipt) if receipt["status"] == "queued" => {
-            format!("好，我给你找《{}》。", command.query)
+            (format!("好，我给你找《{}》。", command.query), "queued")
         }
-        Ok(_) => "这首暂时没排上，带上歌手名再试试？".to_owned(),
-        Err(_) => "还没等到这首的回音，先别重复点呀。".to_owned(),
+        Ok(_) => (
+            "这首暂时没排上，带上歌手名再试试？".to_owned(),
+            "not_queued",
+        ),
+        Err(_) => (
+            "还没等到这首的回音，先别重复点呀。".to_owned(),
+            "unconfirmed",
+        ),
     };
     if app
         .capability(
@@ -138,9 +153,33 @@ fn dispatch(app: &App, command: SongCommand) {
         )
         .is_ok_and(|receipt| super::speech_dispatched(&receipt))
     {
-        let question =
-            json!({"viewer_display_name":command.event.username,"text":command.event.text})
-                .to_string();
+        let question = acknowledged_context(&command.event, admission_state);
         app.record_public_turn(&room, command.epoch, command.actor, &question, &text, None);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn acknowledged_song_is_historical_context_without_claiming_playback_or_erasing_the_request() {
+        let event = AcceptedInteraction {
+            kind: crate::broadcast::InteractionKind::Comment,
+            username: "合成点歌观众".into(),
+            text: "点歌 synthetic song".into(),
+            quantity: 1,
+            session: format!("companion:{}:{}", "a".repeat(64), "b".repeat(64)),
+        };
+        for state in ["queued", "not_queued", "unconfirmed"] {
+            let context: serde_json::Value =
+                serde_json::from_str(&acknowledged_context(&event, state)).unwrap();
+            assert_eq!(context["viewer_display_name"], event.username);
+            assert_eq!(context["text"], event.text);
+            assert_eq!(context["song_request"]["is_new_request"], false);
+            assert_eq!(context["song_request"]["music_request_attempted"], true);
+            assert_eq!(context["song_request"]["acknowledgement_dispatched"], true);
+            assert_eq!(context["song_request"]["admission_state"], state);
+            assert_eq!(context["song_request"]["playback_state"], "not_observed");
+        }
     }
 }

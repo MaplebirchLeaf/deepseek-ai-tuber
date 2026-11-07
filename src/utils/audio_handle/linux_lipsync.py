@@ -8,13 +8,18 @@ import os
 from pathlib import Path
 from project_paths import stage_signal_dir
 import threading
+import tempfile
 import time
+import weakref
 
 import numpy as np
 import pygame
 
 
 class PlaybackMeter(threading.Thread):
+    _publish_lock = threading.RLock()
+    _owners = weakref.WeakValueDictionary()
+
     def __init__(self, sound, channel, output=None, speaker='main', streaming=False, playback_id=None):
         super().__init__(daemon=True)
         if speaker not in ('main', 'pet'):
@@ -27,6 +32,9 @@ class PlaybackMeter(threading.Thread):
         self.channel = channel
         self.output = Path(output) if output is not None else stage_signal_dir() / 'mouth.json'
         self.output.parent.mkdir(parents=True, exist_ok=True)
+        self._owner_key = (str(self.output.resolve()), self.speaker)
+        with self._publish_lock:
+            self._owners[self._owner_key] = self
         self.rate, sample_format, _ = pygame.mixer.get_init()
         self.sample_format = sample_format
         self.streaming = streaming
@@ -48,9 +56,34 @@ class PlaybackMeter(threading.Thread):
                  "source": "linux-pygame-pcm-estimate", "speaker": self.speaker}
         if self.playback_id is not None:
             state['playback_id'] = self.playback_id
-        temporary = self.output.with_suffix(f".{os.getpid()}.tmp")
-        temporary.write_text(json.dumps(state), encoding="utf-8")
-        os.replace(temporary, self.output)
+        with self._publish_lock:
+            key = getattr(self, '_owner_key', None)
+            if key is not None and self._owners.get(key) is not self:
+                return  # A late terminal sample cannot erase its replacement.
+            actors = {}
+            try:
+                with self.output.open(encoding='utf-8') as previous:
+                    stored = json.loads(previous.read(16384)).get('actors', {})
+                for actor in ('main', 'pet'):
+                    sample = stored.get(actor, {})
+                    if (isinstance(sample, dict) and sample.get('source_pid') == os.getpid()
+                            and sample.get('speaker') == actor and set(sample) <= {
+                                'updated_at', 'peak', 'source_pid', 'session_count', 'source', 'speaker', 'playback_id'}):
+                        actors[actor] = sample
+            except (OSError, ValueError, AttributeError):
+                pass
+            actors[self.speaker] = dict(state)
+            state['actors'] = actors
+            temporary = None
+            try:
+                with tempfile.NamedTemporaryFile(mode='w', encoding='utf-8', dir=self.output.parent,
+                        prefix=f'.{self.output.name}.', suffix='.tmp', delete=False) as stream:
+                    temporary = Path(stream.name)
+                    json.dump(state, stream)
+                os.replace(temporary, self.output)
+            finally:
+                if temporary is not None:
+                    temporary.unlink(missing_ok=True)
 
     def close(self):
         self.done.set()

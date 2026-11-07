@@ -6,7 +6,7 @@
       return;
     const listeners = new Set;
     const musicListeners = new Set;
-    const mouthListeners = new Set;
+    const mouthListeners = new Map;
     const seen = new Set;
     let running = false, generation = 0, delay = 250, timer, musicTimer;
     let request, musicRequest;
@@ -28,6 +28,16 @@
     const playbackId = (value) => typeof value === "string" && /^[0-9a-f]{32}$/.test(value) ? value : undefined;
     const thinkingOrder = (value) => typeof value === "string" && /^(0|[1-9][0-9]{0,19})$/.test(value) && BigInt(value) <= 18446744073709551615n ? value : undefined;
     const fresh = (at) => Date.now() / 1000 - at >= -2 && Date.now() / 1000 - at < 12;
+    function caption(data, speaker = actor(data.speaker)) {
+      return {
+        id: typeof data.id === "string" ? data.id.slice(0, 80) : number(data.id),
+        at: number(data.at),
+        text: Array.from(text(data.text, 2000)).slice(0, 1000).join(""),
+        speaker,
+        playback_id: playbackId(data.playback_id),
+        order: thinkingOrder(data.order)
+      };
+    }
     function normalize(raw) {
       const data = record(raw);
       if (!raw || typeof raw !== "object" || Array.isArray(raw))
@@ -44,12 +54,16 @@
           interactions.push({ id, at, kind, username: text(item.username, 24), text: text(item.text, 160) });
         }
       interactions.sort((a, b) => a.at - b.at || a.id - b.id);
+      const captions = {};
+      if (data.captions !== undefined)
+        for (const who of ["main", "pet"]) {
+          const entry = record(record(data.captions)[who]);
+          if (Object.keys(entry).length && entry.speaker === who)
+            captions[who] = caption(entry, who);
+        }
       return {
-        id: typeof data.id === "string" ? data.id.slice(0, 80) : number(data.id),
-        at: number(data.at),
-        text: text(data.text),
-        speaker: actor(data.speaker),
-        playback_id: playbackId(data.playback_id),
+        ...caption(data),
+        ...data.captions !== undefined ? { captions } : {},
         thinking: data.thinking === true,
         thinking_actor: actor(data.thinking_actor),
         thinking_order: thinkingOrder(data.thinking_order),
@@ -57,6 +71,7 @@
         effect_seq: number(data.effect_seq),
         effect_at: number(data.effect_at),
         effect_actor: data.effect_actor === "both" ? "both" : actor(data.effect_actor),
+        effect_expires_at_ms: data.effect_expires_at_ms == null ? undefined : number(data.effect_expires_at_ms),
         interactions
       };
     }
@@ -99,8 +114,15 @@
         seen.delete(seen.keys().next().value);
       let effect = null;
       const effectKey = `${state.effect_seq}:${state.effect_at}`;
-      if (!baseline && effectKey !== lastEffect && (state.effect_seq || 0) > 0 && fresh(state.effect_at || 0)) {
-        effect = { name: state.effect || "", seq: state.effect_seq || 0, at: state.effect_at || 0, actor: state.effect_actor || "both" };
+      const expires = state.effect_expires_at_ms;
+      if (!baseline && effectKey !== lastEffect && (state.effect_seq || 0) > 0 && fresh(state.effect_at || 0) && (expires === undefined || Number.isSafeInteger(expires) && expires > Date.now() && expires - Date.now() <= 2000)) {
+        effect = {
+          name: state.effect || "",
+          seq: state.effect_seq || 0,
+          at: state.effect_at || 0,
+          actor: state.effect_actor || "both",
+          expires_at_ms: expires
+        };
       }
       lastEffect = effectKey;
       baseline = false;
@@ -200,14 +222,23 @@
         const data = record(await response.json());
         if (!running || own !== generation || cycle !== mouthCycle)
           return;
-        mouth = {
-          updated_at: number(data.updated_at),
-          peak: Math.max(0, Math.min(1, number(data.peak))),
-          source_pid: number(data.source_pid),
-          session_count: number(data.session_count),
-          speaker: actor(data.speaker),
-          playback_id: playbackId(data.playback_id)
-        };
+        const sample = (item) => ({
+          updated_at: number(item.updated_at),
+          peak: Math.max(0, Math.min(1, number(item.peak))),
+          source_pid: number(item.source_pid),
+          session_count: number(item.session_count),
+          speaker: actor(item.speaker),
+          playback_id: playbackId(item.playback_id)
+        });
+        mouth = sample(data);
+        if (data.actors !== undefined) {
+          mouth.actors = {};
+          for (const who of ["main", "pet"]) {
+            const entry = record(record(data.actors)[who]);
+            if (Object.keys(entry).length && entry.speaker === who)
+              mouth.actors[who] = sample(entry);
+          }
+        }
         mouthSuccesses++;
         mouthDelay = 65;
       } catch {
@@ -217,9 +248,10 @@
         if (mouthRequest === controller)
           mouthRequest = undefined;
         if (running && own === generation && cycle === mouthCycle && mouthListeners.size) {
-          for (const listener of mouthListeners) {
+          for (const [listener, who] of mouthListeners) {
+            const selected = who ? mouth?.actors ? mouth.actors[who] || null : mouth?.speaker === who ? mouth : null : mouth;
             try {
-              listener(mouth);
+              listener(selected);
             } catch {
               console.error("口型状态更新失败");
             }
@@ -277,9 +309,9 @@
             stop();
         };
       },
-      subscribeMouth(listener) {
+      subscribeMouth(listener, actor) {
         const first = !mouthListeners.size;
-        mouthListeners.add(listener);
+        mouthListeners.set(listener, actor);
         if (running && first) {
           mouthCycle++;
           pollMouth(generation, mouthCycle);

@@ -79,6 +79,50 @@ fn final_reply(text: &str) -> Value {
     json!({"choices":[{"index":0,"finish_reason":"stop","message":{"role":"assistant",
         "content":text,"reasoning_content":"PRIVATE-FINAL-REASONING"}}]})
 }
+
+#[test]
+fn pet_stage_tool_keeps_private_thinking_out_of_final_speech_and_cannot_repeat() {
+    let fixture = Fixture::new();
+    let mut core = fixture.core();
+    core.admit(
+        Character::Pet,
+        EventKind::Comment,
+        MemoryScope::new("pet", "live", "viewer").unwrap(),
+        "自拍一下吧".into(),
+        Duration::ZERO,
+    )
+    .unwrap();
+    let request = core.start_next(Duration::ZERO).unwrap();
+    assert!(request.stage_tools);
+    let mut session = ThinkingSession::new(&request, ThinkingLevel::High).unwrap();
+    let body = session.encode_request(&request).unwrap();
+    assert!(
+        body["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|tool| tool["function"]["name"] == "stage_perform")
+    );
+    let response = json!({"choices":[{"index":0,"finish_reason":"tool_calls","message":{
+        "role":"assistant","content":null,"reasoning_content":"PRIVATE_STAGE_REASONING",
+        "tool_calls":[{"id":"stage-1","type":"function","function":{"name":"stage_perform","arguments":"{\"name\":\"selfie\"}"}}]}}]});
+    let reply = session.parse_completion(request.id, &response).unwrap();
+    let NextStep::Tool(tool) = core.accept_reply(request.id, reply).unwrap() else {
+        panic!("expected tool")
+    };
+    let follow = core.accept_tool_result(tool.id, ToolOutcome::Sent).unwrap();
+    let next = session.encode_request(&follow).unwrap();
+    assert!(
+        !next["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|tool| tool["function"]["name"] == "stage_perform")
+    );
+    assert!(
+        matches!(session.parse_completion(follow.id, &final_reply("靠近一点，一起入镜。")), Ok(ModelReply::Final(text)) if text == "靠近一点，一起入镜。")
+    );
+}
 fn advance(
     core: &mut ConversationCore<Allow>,
     request: &ModelRequest,

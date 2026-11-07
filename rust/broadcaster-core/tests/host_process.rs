@@ -525,24 +525,27 @@ from pathlib import Path
 ROOT=Path.cwd()
 LOCK=threading.Lock()
 PROVIDERS=0
+GAME_PROVIDERS=0
 LIVE_POLLS=0
 CONTEXT_POLLS=0
 ACTIVE=False
 PLANNING=None
 MODE='__FAULT_MODE__'
-GAME_MODE=MODE.startswith(('game_state_','game_provider_','game_empty_','game_plan_')) or MODE in ('public_game_preempt','game_capture','game_silent','game_empty_once','game_empty_three','game_observe_failed','game_observe_pause_failed','game_observe_pause_wrong_mode')
+GAME_MODE=MODE.startswith(('game_state_','game_provider_','game_empty_','game_plan_','game_reference_','game_progress_','public_guard_')) or MODE in ('public_game_preempt','game_capture','game_silent','game_empty_once','game_empty_three','game_observe_failed','game_observe_pause_failed','game_observe_pause_wrong_mode')
 GAME_FRAME={'simulated':False,'width':100,'height':100,'game_result':'unverified','image':{'type':'image_url','image_url':{'url':'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVQIHWP4z8DwHwAFgAI/ScLbtAAAAABJRU5ErkJggg==','detail':'original'}}}
 def game_session(): return (ROOT/'game-session').read_text() if (ROOT/'game-session').exists() else 'c'*64
-def send(request, result=None, error=None):
+def send(request, result=None, error=None, retry_after_seconds=None):
     value={'protocol':1,'rpc_id':request['rpc_id'],'ok':error is None}
     value.update({'result':result} if error is None else {'error':error})
+    if retry_after_seconds is not None:value['retry_after_seconds']=retry_after_seconds
     with LOCK:
         sys.stdout.write(json.dumps(value,ensure_ascii=False)+'\n');sys.stdout.flush()
 def late(request, operation):
     (ROOT/'blocked').write_text(operation)
     deadline=time.monotonic()+7
     while not (ROOT/'release').exists() and time.monotonic()<deadline: time.sleep(.01)
-    if MODE in ('chat_provider_queued','game_provider_late_failed'):send(request,error='provider_failed')
+    if MODE in ('chat_rate_limited','public_rate_queued_social'):send(request,error='provider_rate_limited',retry_after_seconds=5 if MODE=='public_rate_queued_social' else 2)
+    elif MODE in ('chat_provider_queued','game_provider_late_failed'):send(request,error='provider_failed')
     elif MODE=='provider_error': send(request,error='cancelled')
     elif operation=='provider.complete': send(request,{'completion':{'choices':[{'index':0,'finish_reason':'stop','message':{'role':'assistant','content':None if MODE=='provider_empty' else '迟到结果不应保存。'}}]}})
     else: send(request,{'accepted':True,'state':'dispatched'})
@@ -557,6 +560,21 @@ def music_after_offline(request):
     deadline=time.monotonic()+7
     while not (ROOT/'release-tool').exists() and time.monotonic()<deadline:time.sleep(.01)
     send(request,{'status':'ok'})
+def slow_stage_reaction(request):
+    deadline=time.monotonic()+4
+    while not (ROOT/'release-stage').exists() and time.monotonic()<deadline:time.sleep(.01)
+    (ROOT/'stage-receipt').write_text('sent')
+    send(request,{'status':'sent'})
+def audience_guard_release(request, result):
+    (ROOT/'blocked').write_text(request['op'])
+    end=time.monotonic()+4
+    while not (ROOT/'release').exists() and time.monotonic()<end:time.sleep(.005)
+    send(request,result)
+def welcome_timeout_after_release(request):
+    (ROOT/'blocked').write_text('welcome-timeout-wait')
+    end=time.monotonic()+4
+    while not (ROOT/'release').exists() and time.monotonic()<end:time.sleep(.005)
+    send(request,error='welcome_timeout')
 for line in sys.stdin:
     request=json.loads(line); op=request['op']
     with (ROOT/'operations').open('a') as record: record.write(op+'\n')
@@ -571,16 +589,60 @@ for line in sys.stdin:
             send(request,{'mode':request['action']})
     elif op=='provider.complete':
         PROVIDERS+=1
-        if MODE=='public_game_preempt' and request.get('actor')=='main':
+        if MODE.startswith('public_gift'):
+            with (ROOT/'gift-classes').open('a') as record:record.write(json.dumps(request.get('request_class'))+'\n')
+        if MODE.startswith('public_welcome_'):
+            with (ROOT/'welcome-requests').open('a') as record:record.write(json.dumps(request)+'\n')
+        if MODE=='public_game_preempt' or MODE.startswith('public_guard_'):
+            with (ROOT/'captured_bodies.jsonl').open('a') as record: record.write(json.dumps(request['body'],ensure_ascii=False)+'\n')
+        if MODE.startswith(('game_provider_','game_plan_','game_reference_','game_progress_')) and request.get('actor')=='main': GAME_PROVIDERS+=1
+        if MODE.startswith('public_welcome_'):
+            if MODE=='public_welcome_cancel':threading.Thread(target=welcome_timeout_after_release,args=(request,),daemon=True).start()
+            elif request.get('request_class')=='welcome' or MODE=='public_welcome_spoof':send(request,error='welcome_timeout')
+            else:send(request,error='provider_failed')
+        elif MODE.startswith('public_guard_'):
+            kind=(ROOT/'audience-kind').read_text()
+            text=json.dumps({'commentary':'','action':{'kind':'move','x':2,'y':3}}) if request['actor']=='main' else '观众甲，谢谢你的小心心。' if kind=='gift' else '观众甲，欢迎来坐会儿。'
+            send(request,{'completion':{'choices':[{'index':0,'finish_reason':'stop','message':{'role':'assistant','content':text}}]}})
+        elif MODE.startswith('stage_'):
+            used=any(message.get('role')=='tool' for message in request['body']['messages'])
+            if request.get('actor')=='pet' and not used:
+                send(request,{'completion':{'choices':[{'index':0,'finish_reason':'tool_calls','message':{'role':'assistant','content':None,'tool_calls':[{'id':'pet_bubble','type':'function','function':{'name':'stage_perform','arguments':'{"name":"bubble"}'}}]}}]}})
+            else:send(request,{'completion':{'choices':[{'index':0,'finish_reason':'stop','message':{'role':'assistant','content':'听见啦，接着陪你聊。'}}]}})
+        elif MODE=='public_game_preempt' and request.get('actor')=='main':
             PLANNING=request
             (ROOT/'blocked').write_text('planning, not input')
         elif MODE=='provider_failed_after_tool':
             if PROVIDERS==1:send(request,{'completion':{'choices':[{'index':0,'finish_reason':'tool_calls','message':{'role':'assistant','content':None,'tool_calls':[{'id':'call_music','type':'function','function':{'name':'music_volume','arguments':'{"percent":20}'}}]}}]}})
             else:send(request,error='provider_failed')
-        elif MODE=='chat_provider_queued' and PROVIDERS==1:threading.Thread(target=late,args=(request,op),daemon=True).start()
+        elif MODE in ('chat_provider_queued','chat_rate_limited','public_rate_queued_social') and PROVIDERS==1:threading.Thread(target=late,args=(request,op),daemon=True).start()
+        elif MODE.startswith('public_rate_limited') and PROVIDERS==1:send(request,error='provider_rate_limited',retry_after_seconds=5 if MODE.endswith('_gift') else 2)
+        elif MODE=='chat_rate_mixed' and request.get('actor')=='pet' and PROVIDERS<=3:
+            if PROVIDERS<=2:send(request,error='provider_failed')
+            else:send(request,error='provider_rate_limited',retry_after_seconds=1)
+        elif MODE=='chat_provider_unconfigured' and request.get('actor')=='pet':send(request,error='provider_unconfigured')
+        elif MODE in ('public_both_unavailable','public_both_refused') and not (ROOT/'valid').exists():send(request,error='provider_unavailable' if MODE=='public_both_unavailable' else 'provider_failed')
         elif MODE in ('chat_provider_failed','chat_provider_queued','public_degraded') and request.get('actor')=='pet' and not (ROOT/'valid').exists():send(request,error='provider_failed')
         elif MODE=='game_provider_late_failed' and PROVIDERS==1:threading.Thread(target=late,args=(request,op),daemon=True).start()
-        elif MODE.startswith('game_provider_') and PROVIDERS==1: send(request,error='provider_failed')
+        elif MODE.startswith('game_progress_') and request.get('actor')=='main':
+            with (ROOT/'captured_bodies.jsonl').open('a') as record: record.write(json.dumps(request['body'],ensure_ascii=False)+'\n')
+            action={'kind':'move','x':min(90,GAME_PROVIDERS+2),'y':5}
+            if MODE=='game_progress_flow':
+                if GAME_PROVIDERS in (5,6): action={'kind':'wiki_search','query':'交易规则'}
+                elif GAME_PROVIDERS==7: action={'kind':'wiki_read','title':'交易规则'}
+            elif MODE=='game_progress_observes_reference' and GAME_PROVIDERS>=4:
+                ref=ROOT/'progress-reference'
+                if not ref.exists() or json.loads(ref.read_text())['name']!='game_wiki_read': action={'kind':'observe'}
+            send(request,{'completion':{'choices':[{'index':0,'finish_reason':'stop','message':{'role':'assistant','content':json.dumps({'commentary':'','action':action})}}]}})
+        elif MODE.startswith('game_reference_') and request.get('actor')=='main':
+            with (ROOT/'captured_bodies.jsonl').open('a') as record: record.write(json.dumps(request['body'],ensure_ascii=False)+'\n')
+            plan={'commentary':'','action':{'kind':'wiki_search','query':'导师笔记'}} if GAME_PROVIDERS==1 else {'commentary':'','action':{'kind':'move','x':4,'y':5}}
+            send(request,{'completion':{'choices':[{'index':0,'finish_reason':'stop','message':{'role':'assistant','content':json.dumps(plan)}}]}})
+        elif MODE.startswith('game_provider_') and request.get('actor')=='main':
+            with (ROOT/'captured_bodies.jsonl').open('a') as record: record.write(json.dumps(request['body'],ensure_ascii=False)+'\n')
+            if MODE=='game_provider_rate_limited' and GAME_PROVIDERS<=3:send(request,error='provider_rate_limited',retry_after_seconds=1)
+            elif GAME_PROVIDERS<=(1 if MODE=='game_provider_once' else 3): send(request,error='provider_failed')
+            else: send(request,{'completion':{'choices':[{'index':0,'finish_reason':'stop','message':{'role':'assistant','content':json.dumps({'commentary':'','action':{'kind':'move','x':4,'y':5}})}}]}})
         elif MODE.startswith('chat_reply_') and request.get('actor')=='pet' and not (ROOT/'valid').exists():
             message={'role':'assistant','content':'PRIVATE_BAD_REPLY'}
             finish='length' if MODE.endswith('_length') else 'stop'
@@ -593,10 +655,14 @@ for line in sys.stdin:
                 message={'role':'assistant','content':None,'tool_calls':[{'id':'PRIVATE_CALL','type':'function','function':{'name':'music_pause' if MODE.endswith('_unauthorized') else 'fixture_unknown_tool','arguments':'{}'}}]}
             send(request,{'completion':{'choices':[{'index':0,'finish_reason':finish,'message':message}]}})
         elif MODE.startswith('game_plan_') and request.get('actor')=='main':
+            with (ROOT/'captured_bodies.jsonl').open('a') as record: record.write(json.dumps(request['body'],ensure_ascii=False)+'\n')
             plan={'commentary':'正在看眼前的东西。','action':{'kind':'move','x':4,'y':5}}
-            if MODE.startswith('game_plan_malformed'): content='not a JSON plan'
+            if MODE.startswith('game_plan_malformed') or (MODE=='game_plan_once' and GAME_PROVIDERS==1): content='not a JSON plan'
             else:
+                if MODE=='game_plan_once': plan['commentary']=''
                 if MODE=='game_plan_coordinates': plan['action']['x']=100
+                if MODE=='game_plan_unsupported': plan['action']={'kind':'keypress','key':'x'}
+                if MODE=='game_plan_unverified': plan['commentary']='已经成交。'
                 if MODE=='game_plan_commentary': plan['commentary']='FIXTURE_PRIVATE_COMMENTARY'
                 content=json.dumps(plan,ensure_ascii=False)
             message={'role':'assistant','content':content}
@@ -649,35 +715,61 @@ for line in sys.stdin:
             send(request,{'completion':{'choices':[{'index':0,'finish_reason':'stop','message':{'role':'assistant','content':f'本轮答复编号{PROVIDERS}。'}}]}})
         elif PROVIDERS==1 and MODE.startswith('provider_'): threading.Thread(target=late,args=(request,op),daemon=True).start()
         else: send(request,{'completion':{'choices':[{'index':0,'finish_reason':'stop','message':{'role':'assistant','content':'新一轮回复。'}}]}})
+    elif op=='stage.perform':
+        with (ROOT/'stage-parameters').open('a') as record:record.write(json.dumps({'actor':request['actor'],'name':request['name']})+'\n')
+        if MODE=='stage_failed':send(request,error='stage_unavailable')
+        else:send(request,{'status':'sent'})
+    elif op=='stage.react':
+        with (ROOT/'reactions').open('a') as record:record.write(json.dumps({'actor':request['actor'],'gesture':request['gesture']})+'\n')
+        if MODE=='public_gift_stage_failed':send(request,error='stage_unavailable')
+        elif MODE=='public_gift_stage_slow':threading.Thread(target=slow_stage_reaction,args=(request,),daemon=True).start()
+        else:send(request,{'status':'sent'})
     elif op in ('speech.enqueue','speech.priority','speech.background','speech.gift'):
         if MODE.startswith('public_song_') and request['text'].startswith('好，我给你找') and MODE.endswith('_speech'):
             threading.Thread(target=slow_public_song,args=(request,{'accepted':True,'state':'dispatched'}),daemon=True).start()
             continue
-        if MODE.startswith(('public_identity','game_plan_','chat_reply_')):
+        if MODE.startswith(('public_','game_plan_','chat_reply_')):
             with (ROOT/'speeches').open('a') as record: record.write(json.dumps({'actor':request['actor'],'text':request['text'],'op':op})+'\n')
         if MODE=='public_context_cancelled': send(request,{'accepted':False,'state':'cancelled'})
         elif MODE=='blocked_speech': threading.Thread(target=late,args=(request,op),daemon=True).start()
         else: send(request,{'accepted':True,'state':'dispatched'})
-    elif op=='speech.status': send(request,{'speech_active':MODE.startswith('public_gift'),'queued_speech':1 if MODE.startswith('public_gift') else 0,'queued_synthesis':1 if MODE.startswith('public_gift') else 0})
+    elif op=='speech.status':
+        busy=MODE.startswith('public_gift') and not MODE.startswith('public_gift_stage_')
+        value={'speech_active':busy,'queued_speech':1 if busy else 0,'queued_synthesis':1 if busy else 0}
+        if MODE=='public_guard_speech' and not (ROOT/'release').exists():threading.Thread(target=audience_guard_release,args=(request,value),daemon=True).start()
+        else:send(request,value)
     elif op=='broadcast.poll' and MODE.startswith('public_'):
         now=int(time.time())
         if ACTIVE: LIVE_POLLS+=1
         texts=['你好呀','怎么不回我消息'] if MODE=='public_comments' or MODE.startswith('public_flap_') else ['点歌 测试歌曲'] if MODE=='public_command' else ['小心心']
         events=[{'event_id':f'public-{i}','kind':'gift' if MODE.startswith('public_gift') else 'comment','username':'观众甲','text':text,'quantity':1,'received_at':now,'viewer_key':'b'*64} for i,text in enumerate(texts)] if ACTIVE else []
+        if MODE.startswith('public_gift_stage_') and ACTIVE and (ROOT/'emit-followup').exists():
+            events.append({'event_id':'post-reaction-comment','kind':'comment','username':'新观众','text':'小鲸鱼，刚才那个小水花可爱','quantity':1,'received_at':now,'viewer_key':'c'*64})
         if MODE.startswith('public_song_'):
             events=[{'event_id':'slow-song','kind':'comment','username':'点歌观众','text':'点歌 let me go','quantity':1,'received_at':now}]
             if (ROOT/'emit-followup').exists():
                 events.extend({'event_id':'song-followup-'+str(i),'kind':kind,'username':'新观众','text':text,'quantity':1,'received_at':now,**({'gift_unit_price':1} if kind=='gift' else {})} for i,(kind,text) in enumerate([('comment','点歌 第二首测试'),('comment','小鲸鱼你好'),('gift','小心心'),('entrance','来了')]))
         if MODE=='public_paused':
             events=[{'event_id':'paused-'+str(i),'kind':kind,'username':'观众甲','text':text,'quantity':1,'received_at':now,**({'gift_unit_price':1} if kind=='gift' else {})} for i,(kind,text) in enumerate([('comment','点歌 let me go'),('gift','小心心'),('entrance','来了')])] if (ROOT/'emit').exists() else []
-        if MODE=='public_degraded':
+        if MODE in ('public_degraded','public_both_unavailable','public_both_refused'):
             events=[{'event_id':'degraded-'+str(i),'kind':kind,'username':'观众甲','text':text,'quantity':1,'received_at':now,**({'gift_unit_price':1} if kind=='gift' else {})} for i,(kind,text) in enumerate([('comment','点歌 let me go'),('gift','小心心'),('entrance','来了'),('comment','今天有点累')])] if (ROOT/'emit').exists() else []
+            if MODE=='public_both_unavailable' and events:
+                events.extend({'event_id':'degraded-comment-'+str(i),'kind':'comment','username':'观众乙','text':text,'quantity':1,'received_at':now} for i,text in enumerate(['我先坐一会儿','店里忙不忙']))
         if MODE=='public_game_preempt':
-            events=[{'event_id':'preempt-comment','kind':'comment','username':'观众甲','text':'小鲸鱼，先听我说一句。','quantity':1,'received_at':now}] if ACTIVE and (ROOT/'blocked').exists() else []
+            audience_kind=(ROOT/'audience-kind').read_text() if (ROOT/'audience-kind').exists() else 'comment'
+            events=[{'event_id':'preempt-audience','kind':audience_kind,'username':'观众甲','text':'小鲸鱼，先听我说一句。' if audience_kind=='comment' else '来了','quantity':1,'received_at':now}] if ACTIVE and (ROOT/'blocked').exists() else []
+        if MODE.startswith('public_guard_'):
+            kind=(ROOT/'audience-kind').read_text()
+            phase=(ROOT/'emit').read_text() if ACTIVE and (ROOT/'emit').exists() else None
+            events=[{'event_id':'guard-'+phase,'kind':kind,'username':'观众甲','text':'小鲸鱼，先听我说一句。' if kind=='comment' else '小心心' if kind=='gift' else '来了','quantity':1,'received_at':now}] if phase else []
+        if MODE.startswith('public_welcome_'):
+            count=int((ROOT/'welcome-count').read_text())
+            events=[{'event_id':'welcome-'+str(i),'kind':'entrance','username':'新观众'+str(i),'text':'来了','quantity':1,'received_at':now} for i in range(count)] if ACTIVE and (ROOT/'emit').exists() else []
         if MODE.startswith('public_context'):
             if ACTIVE and (ROOT/'emit').exists():
-                CONTEXT_POLLS=min(2,CONTEXT_POLLS+1)
-                events=[{'event_id':'context-'+str(CONTEXT_POLLS),'kind':'comment','username':'同名显示','text':'PUBLIC_FIRST' if CONTEXT_POLLS==1 else 'PUBLIC_SECOND','quantity':1,'received_at':now}]
+                CONTEXT_POLLS=min(1 if MODE.startswith('public_context_single') else 2,CONTEXT_POLLS+1)
+                first='大鲸鱼，PUBLIC_FIRST' if MODE.endswith('_main') else '小鲸鱼，PUBLIC_FIRST'
+                events=[{'event_id':'context-'+str(CONTEXT_POLLS),'kind':'comment','username':'同名显示','text':first if CONTEXT_POLLS==1 else '小鲸鱼，PUBLIC_SECOND','quantity':1,'received_at':now}]
             else: events=[]
         connection='live'
         room='a'*64
@@ -695,6 +787,12 @@ for line in sys.stdin:
         if MODE=='public_pet_autonomy':
             events=[]
             connection='live' if (ROOT/'open-live').exists() else 'waiting_live'
+        if MODE.startswith('public_rate_limited') and (ROOT/'emit-followup').exists():
+            events=[{'event_id':'rate-followup','kind':'gift' if MODE.endswith('_gift') else 'comment','username':'观众甲','text':'小心心' if MODE.endswith('_gift') else '冷却中到来的新留言','quantity':1,'received_at':now}]
+        if MODE=='public_rate_queued_social':
+            events=[{'event_id':'rate-seed','kind':'comment','username':'观众甲','text':'小鲸鱼，第一条会限流','quantity':1,'received_at':now}]
+            if (ROOT/'emit-followup').exists():
+                events.extend({'event_id':'queued-social-'+str(i),'kind':kind,'username':'新观众','text':text,'quantity':1,'received_at':now,**({'gift_unit_price':1} if kind=='gift' else {})} for i,(kind,text) in enumerate([('comment','小鲸鱼，冷却后回答这个问题'),('entrance','来了'),('gift','小心心')]))
         # A gift now has a 200ms dwell, so interrupt its source on poll two,
         # before admission; comments remain held by the 3s admission throttle.
         if LIVE_POLLS==(2 if MODE=='public_gift_flap' else 3) and ('flap' in MODE):
@@ -706,12 +804,15 @@ for line in sys.stdin:
     elif op=='provider.cancel_plan' and MODE=='public_game_preempt':
         matched=PLANNING is not None and all(request.get(key)==PLANNING.get(key) for key in ('boot_id','epoch','game_generation','planning_id'))
         if matched:
-            send(PLANNING,error='provider_preempted');PLANNING=None
+            if (ROOT/'cancel-races-429').exists():send(PLANNING,error='provider_rate_limited',retry_after_seconds=3)
+            elif (ROOT/'cancel-races-cooling').exists():send(PLANNING,error='provider_cooling_down')
+            else:send(PLANNING,error='provider_preempted')
+            PLANNING=None
         send(request,{'requested':matched})
     elif op=='music.play' and MODE.startswith('public_song_'):
         if MODE.endswith('_music'):threading.Thread(target=slow_public_song,args=(request,{'status':'queued'}),daemon=True).start()
         else:send(request,{'status':'queued'})
-    elif op=='music.play' and MODE in ('public_command','public_paused','public_degraded'):
+    elif op=='music.play' and MODE in ('public_command','public_paused','public_degraded','public_both_unavailable','public_both_refused'):
         with (ROOT/'songs').open('a') as record: record.write(json.dumps({'query':request['query']},ensure_ascii=False)+'\n')
         send(request,{'status':'queued'})
     elif op=='music.volume' and MODE=='public_autonomy_tool':threading.Thread(target=music_after_offline,args=(request,),daemon=True).start()
@@ -722,16 +823,42 @@ for line in sys.stdin:
         elif (ROOT/'wrong-game-control-mode').exists():send(request,{'mode':'manual' if request['action']=='resume' else 'auto','game_generation':request['game_generation']})
         else:send(request,{'mode':'auto' if request['action']=='resume' or MODE in ('game_observe_pause_wrong_mode','game_provider_pause_wrong_mode','game_empty_three_pause_wrong_mode','game_plan_malformed_pause_wrong_mode') else 'manual','simulated':True,'game_generation':request['game_generation']})
     elif op=='game.status' and GAME_MODE: send(request,{'running':True,'ready':True,'degraded':False,'width':100,'height':100,'session_id':game_session()})
-    elif op=='game.state' and MODE.startswith('game_state_'):
+    elif op=='game.state' and (MODE=='public_game_preempt' or MODE.startswith(('game_state_','game_provider_','game_plan_','game_reference_','game_progress_','public_guard_'))):
         value={'schema_version':1,'status':'ok','source':'live_process','observed_at_ms':int(time.time()*1000),
-            'pid':42,'start_ticks':'100','version':'probably-stolen-100-rev6:6398d44a','consistency':'double_read',
-            'session_id':game_session(),'store':{'cash':550,'store_state':2,'shutter_button_locked':False,
+            'pid':42,'start_ticks':'100','version':'probably-stolen-100-rev12:d9abc029','consistency':'double_read',
+            'session_id':game_session(),'store':{'cash':550+(0 if MODE.startswith('game_progress_') else GAME_PROVIDERS),'store_state':2,'shutter_button_locked':False,
             'day':1,'days_until_rent':6,'days_until_loan':12,'client_present':False,'tutorial_enabled':True,'tutorial_stage':-1}}
         if MODE=='game_state_stale': value['observed_at_ms']-=10000
         if MODE=='game_state_foreign': value['session_id']='d'*64
-        send(request,value)
+        if MODE=='public_guard_state':threading.Thread(target=audience_guard_release,args=(request,value),daemon=True).start()
+        else:send(request,value)
+    elif op in ('game.reference.status','game.reference.search','game.reference.read') and MODE.startswith('game_progress_'):
+        scope={'boot_id':request['boot_id'],'runtime_epoch':request['epoch'],'game_generation':request['game_generation'],'session_id':game_session()}
+        flags={'ok':True,'untrusted':True,'reference_only':True,'not_for_broadcast':True,'scope':scope}
+        if op!='game.reference.status':
+            name='game_wiki_search' if op.endswith('search') else 'game_wiki_read'
+            args={'query':request['query']} if op.endswith('search') else {'title':request['title']}
+            (ROOT/'progress-reference').write_text(json.dumps({'name':name,'args':args,'id':1 if op.endswith('search') else 2}))
+            send(request,{**flags,'status':'queued','request_id':1 if op.endswith('search') else 2})
+        elif (ROOT/'progress-reference').exists():
+            ref=json.loads((ROOT/'progress-reference').read_text())
+            result={'ok':True,'untrusted':True,'reference_only':True,'not_for_broadcast':True}
+            result.update({'results':[{'title':'交易规则'}]} if ref['name']=='game_wiki_search' else {'excerpt':'SYNTHETIC_PRIVATE_WIKI_REFERENCE'})
+            send(request,{**flags,'status':'ready','request_id':ref['id'],'operation':ref['name'],'arguments':ref['args'],'result':result})
+        else:send(request,{**flags,'status':'empty'})
+    elif op in ('game.reference.status','game.reference.search') and MODE.startswith('game_reference_'):
+        scope={'boot_id':request['boot_id'],'runtime_epoch':request['epoch'],'game_generation':request['game_generation'],'session_id':game_session()}
+        flags={'ok':True,'untrusted':True,'reference_only':True,'not_for_broadcast':True,'scope':scope}
+        if op=='game.reference.search':
+            (ROOT/'reference-queued').write_text('queued')
+            send(request,{**flags,'status':'queued','request_id':1})
+        elif (ROOT/'reference-queued').exists():
+            if MODE=='game_reference_foreign':scope['session_id']='d'*64
+            send(request,{**flags,'status':'ready','request_id':1,'operation':'game_wiki_search','arguments':{'query':'导师笔记'},'result':{'ok':True,'untrusted':True,'reference_only':True,'not_for_broadcast':True,'excerpt':'REFERENCE_FIXTURE_ONLY_DO_NOT_BROADCAST'}})
+        else:send(request,{**flags,'status':'empty'})
     elif op=='game.observe' and GAME_MODE:
-        if MODE.startswith('game_observe_'):send(request,error='game_failed')
+        if MODE=='public_guard_observe':threading.Thread(target=audience_guard_release,args=(request,GAME_FRAME),daemon=True).start()
+        elif MODE.startswith('game_observe_'):send(request,error='game_failed')
         else:send(request,GAME_FRAME)
     elif op=='game.move' and GAME_MODE:
         send(request,dict(GAME_FRAME,diagnostic={'schema_version':1,'operation':'move','parameters':{'x':request['x'],'y':request['y']},'session_id':game_session(),'before_sha256':'a'*64,'after_sha256':'b'*64,'before_sequence':1,'after_sequence':2,'delivery_synchronized':True,'transport':'gamescope_eis'}))
@@ -1061,6 +1188,400 @@ fn queued_turn_cannot_bypass_actor_circuit_or_rearm_it_with_a_cached_reply() {
 }
 
 #[test]
+fn a_main_429_keeps_queued_main_lease_and_lets_pet_reply_until_new_turn_is_eligible() {
+    let mut host = Host::new();
+    host.fault_worker("chat_rate_limited");
+    host.migrate();
+    host.start();
+    assert_eq!(host.control("resume").0, 200);
+    let send = |actor, text| {
+        host.request(
+            "POST",
+            "/send",
+            json!({
+        "type":"comment","data":{"speaker":actor,"username":"离线观众","content":text}}),
+        )
+    };
+    assert_eq!(send("main", "这一次失败不要重放").0, 200);
+    host.wait_blocked();
+    assert_eq!(send("main", "提前排队的另一条消息").0, 200);
+    assert_eq!(send("pet", "搭档限流时继续回应").0, 200);
+    let release = Instant::now();
+    fs::write(host.root.join("release"), "release one synthetic 429").unwrap();
+    let end = release + Duration::from_secs(5);
+    loop {
+        let state = host.status();
+        if state["model_requests"] == 2 && state["inflight"] == false {
+            assert_eq!(state["pending"], 1);
+            assert!(
+                state["provider_retry_after_seconds"]["main"]
+                    .as_u64()
+                    .unwrap()
+                    > 0
+            );
+            break;
+        }
+        assert!(
+            Instant::now() < end,
+            "Pet blocked behind rate-limited Main: {state}"
+        );
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert!(release.elapsed() < Duration::from_secs(1));
+    assert_eq!(host.llm("main", "冷却中不要新增请求", "离线观众").0, 429);
+    while host.status()["model_requests"].as_u64().unwrap() < 3
+        || host.status()["inflight"] != false
+    {
+        assert!(Instant::now() < end, "queued Main did not become eligible");
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert!(release.elapsed() >= Duration::from_secs(2));
+    let state = host.status();
+    assert_eq!(state["provider_failures"], json!({"main":0,"pet":0}));
+    assert_eq!(
+        state["provider_retry_after_seconds"],
+        json!({"main":0,"pet":0})
+    );
+    assert_eq!(state["mode"], "running");
+    let db = Connection::open(&host.database).unwrap();
+    assert_eq!(
+        db.query_row(
+            "SELECT COUNT(*) FROM conversation_turns WHERE question='这一次失败不要重放'",
+            [],
+            |r| r.get::<_, i64>(0)
+        )
+        .unwrap(),
+        0
+    );
+    for question in ["提前排队的另一条消息", "搭档限流时继续回应"] {
+        assert_eq!(
+            db.query_row(
+                "SELECT COUNT(*) FROM conversation_turns WHERE question=?1",
+                [question],
+                |r| r.get::<_, i64>(0)
+            )
+            .unwrap(),
+            1
+        );
+    }
+    assert_eq!(
+        fs::read_to_string(host.root.join("operations"))
+            .unwrap()
+            .lines()
+            .filter(|op| *op == "provider.complete")
+            .count(),
+        3
+    );
+}
+
+#[test]
+fn an_old_epoch_429_cannot_cool_a_resumed_actor_or_revive_cleared_turns() {
+    let mut host = Host::new();
+    host.fault_worker("chat_rate_limited");
+    host.migrate();
+    host.start();
+    assert_eq!(host.control("resume").0, 200);
+    let send = |text| {
+        host.request(
+            "POST",
+            "/send",
+            json!({
+        "type":"comment","data":{"speaker":"main","username":"离线观众","content":text}}),
+        )
+    };
+    assert_eq!(send("旧代失败请求").0, 200);
+    host.wait_blocked();
+    assert_eq!(send("清理掉的未尝试请求").0, 200);
+    assert_eq!(host.control("clear_chat").0, 200);
+    assert_eq!(host.control("resume").0, 200);
+    fs::write(host.root.join("release"), "old reply after a new epoch").unwrap();
+    let end = Instant::now() + Duration::from_secs(3);
+    while host.status()["inflight"] != false {
+        assert!(Instant::now() < end);
+        thread::sleep(Duration::from_millis(10));
+    }
+    let state = host.status();
+    assert_eq!(
+        state["provider_retry_after_seconds"],
+        json!({"main":0,"pet":0})
+    );
+    assert_eq!(state["pending"], 0);
+    assert_eq!(host.llm("main", "新代当前请求", "离线观众").0, 200);
+    let db = Connection::open(&host.database).unwrap();
+    assert_eq!(db.query_row("SELECT COUNT(*) FROM conversation_turns WHERE question IN ('旧代失败请求','清理掉的未尝试请求')", [], |r|r.get::<_,i64>(0)).unwrap(), 0);
+}
+
+#[test]
+fn an_unadmitted_public_comment_survives_actor_cooldown_without_replaying_the_failed_event() {
+    let mut host = Host::new();
+    host.fault_worker("public_rate_limited");
+    let mut profile: Value = serde_json::from_slice(&fs::read(&host.profile).unwrap()).unwrap();
+    profile["companion_events"] = json!({"enabled":true});
+    profile["stage"] = json!({"cast":"pet"});
+    fs::write(&host.profile, serde_json::to_vec(&profile).unwrap()).unwrap();
+    host.migrate();
+    host.start();
+    assert_eq!(host.control("resume").0, 200);
+    let end = Instant::now() + Duration::from_secs(6);
+    loop {
+        let state = host.status();
+        if state["provider_retry_after_seconds"]["pet"]
+            .as_u64()
+            .is_some_and(|n| n > 0)
+        {
+            break;
+        }
+        assert!(
+            Instant::now() < end,
+            "public fixture did not reach 429: {state}"
+        );
+        thread::sleep(Duration::from_millis(10));
+    }
+    let limited = Instant::now();
+    fs::write(
+        host.root.join("emit-followup"),
+        "a separate real fixture event",
+    )
+    .unwrap();
+    thread::sleep(Duration::from_millis(700));
+    assert_eq!(host.status()["model_requests"], 1);
+    let db = Connection::open(&host.database).unwrap();
+    loop {
+        if db.query_row("SELECT COUNT(*) FROM conversation_turns WHERE question LIKE '%冷却中到来的新留言%'", [], |r|r.get::<_,i64>(0)).unwrap() == 1 {
+            break;
+        }
+        assert!(
+            Instant::now() < end,
+            "unadmitted event was lost during cooldown"
+        );
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert!(limited.elapsed() >= Duration::from_millis(1800));
+    assert_eq!(host.status()["model_requests"], 2);
+    assert_eq!(
+        db.query_row(
+            "SELECT COUNT(*) FROM conversation_turns WHERE id>3",
+            [],
+            |r| r.get::<_, i64>(0)
+        )
+        .unwrap(),
+        1
+    );
+}
+
+#[test]
+fn short_429_social_bypass_keeps_a_higher_priority_queued_comment_for_its_original_reply() {
+    let mut host = Host::new();
+    host.fault_worker("public_rate_queued_social");
+    let mut profile: Value = serde_json::from_slice(&fs::read(&host.profile).unwrap()).unwrap();
+    profile["companion_events"] = json!({"enabled":true});
+    profile["stage"] = json!({"cast":"pet"});
+    fs::write(&host.profile, serde_json::to_vec(&profile).unwrap()).unwrap();
+    host.migrate();
+    host.start();
+    assert_eq!(host.control("resume").0, 200);
+    host.wait_blocked();
+    fs::write(
+        host.root.join("emit-followup"),
+        "three separate typed public fixture events",
+    )
+    .unwrap();
+    let until = Instant::now() + Duration::from_secs(6);
+    while host.status()["pending"] != 3 {
+        assert!(
+            Instant::now() < until,
+            "fixture did not queue same-actor comment/gift/entry: {}",
+            host.status()
+        );
+        thread::sleep(Duration::from_millis(10));
+    }
+    let release = Instant::now();
+    fs::write(host.root.join("release"), "one actual 429").unwrap();
+    loop {
+        let speeches: Vec<Value> = fs::read_to_string(host.root.join("speeches"))
+            .unwrap_or_default()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        if speeches
+            .iter()
+            .any(|v| v["text"].as_str().unwrap().contains("小心心"))
+            && speeches
+                .iter()
+                .any(|v| v["text"].as_str().unwrap().contains("欢迎"))
+        {
+            break;
+        }
+        assert!(
+            release.elapsed() < Duration::from_secs(3),
+            "typed gift/entry waited behind the cooled comment: {}",
+            host.status()
+        );
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert!(
+        host.status()["provider_retry_after_seconds"]["pet"]
+            .as_u64()
+            .unwrap()
+            > 0
+    );
+    assert_eq!(
+        host.status()["pending"],
+        1,
+        "the original comment must still be queued"
+    );
+    let speeches: Vec<Value> = fs::read_to_string(host.root.join("speeches"))
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert!(
+        !speeches
+            .iter()
+            .any(|v| v["text"].as_str().unwrap().contains("看到你的留言")),
+        "short cooldown must not consume the queued question as an ACK"
+    );
+    let db = Connection::open(&host.database).unwrap();
+    assert_eq!(
+        db.query_row(
+            "SELECT COUNT(*) FROM conversation_turns WHERE question LIKE '%冷却后回答这个问题%'",
+            [],
+            |r| r.get::<_, i64>(0)
+        )
+        .unwrap(),
+        0
+    );
+    while db
+        .query_row(
+            "SELECT COUNT(*) FROM conversation_turns WHERE question LIKE '%冷却后回答这个问题%'",
+            [],
+            |r| r.get::<_, i64>(0),
+        )
+        .unwrap()
+        != 1
+    {
+        assert!(
+            release.elapsed() < Duration::from_secs(7),
+            "the held comment never received its normal response"
+        );
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert!(release.elapsed() >= Duration::from_millis(4800));
+    let operations = fs::read_to_string(host.root.join("operations")).unwrap();
+    assert_eq!(
+        operations
+            .lines()
+            .filter(|op| *op == "provider.complete")
+            .count(),
+        2,
+        "one failed original and one distinct queued question, never a replay"
+    );
+    assert_eq!(host.status()["mode"], "running");
+}
+
+#[test]
+fn a_429_neither_counts_toward_nor_clears_real_provider_failure_streaks() {
+    let mut host = Host::new();
+    host.fault_worker("chat_rate_mixed");
+    host.migrate();
+    host.start();
+    assert_eq!(host.control("resume").0, 200);
+    for expected in 1..=2 {
+        assert_ne!(host.llm("pet", "独立失败请求", "离线观众").0, 200);
+        assert_eq!(host.status()["provider_failures"]["pet"], expected);
+    }
+    assert_ne!(host.llm("pet", "供应商受限请求", "离线观众").0, 200);
+    assert_eq!(host.status()["provider_failures"]["pet"], 2);
+    assert_eq!(host.status()["provider_circuit_open"]["pet"], false);
+    assert_eq!(host.llm("main", "主角色仍可回复", "离线观众").0, 200);
+    assert_eq!(host.status()["provider_failures"]["pet"], 2);
+    thread::sleep(Duration::from_millis(1050));
+    assert_eq!(host.llm("pet", "供应商恢复后的新请求", "离线观众").0, 200);
+    assert_eq!(
+        host.status()["provider_failures"],
+        json!({"main":0,"pet":0})
+    );
+}
+
+#[test]
+fn pet_429_allows_main_to_thank_a_real_mock_gift_before_pet_cooldown_ends() {
+    let mut host = Host::new();
+    host.fault_worker("public_rate_limited_gift");
+    let mut profile: Value = serde_json::from_slice(&fs::read(&host.profile).unwrap()).unwrap();
+    profile["companion_events"] = json!({"enabled":true});
+    fs::write(&host.profile, serde_json::to_vec(&profile).unwrap()).unwrap();
+    host.migrate();
+    host.start();
+    assert_eq!(host.control("resume").0, 200);
+    let end = Instant::now() + Duration::from_secs(5);
+    while !host.status()["provider_retry_after_seconds"]["pet"]
+        .as_u64()
+        .is_some_and(|n| n > 0)
+    {
+        assert!(
+            Instant::now() < end,
+            "Pet did not enter the synthetic 429 window"
+        );
+        thread::sleep(Duration::from_millis(10));
+    }
+    fs::write(
+        host.root.join("emit-followup"),
+        "a fresh gift event, not fabricated speech",
+    )
+    .unwrap();
+    loop {
+        let speeches = fs::read_to_string(host.root.join("speeches")).unwrap_or_default();
+        let done = speeches.lines().any(|line| {
+            let value: Value = serde_json::from_str(line).unwrap();
+            value["actor"] == "main"
+                && value["op"] == "speech.priority"
+                && value["text"]
+                    .as_str()
+                    .is_some_and(|text| text.contains("观众甲") && text.contains("小心心"))
+        });
+        if done && host.status()["inflight"] == false {
+            break;
+        }
+        assert!(
+            Instant::now() < end,
+            "gift waited behind cooled Pet: {}",
+            host.status()
+        );
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert!(
+        host.status()["provider_retry_after_seconds"]["pet"]
+            .as_u64()
+            .unwrap()
+            > 0
+    );
+    assert_eq!(
+        host.status()["provider_failures"],
+        json!({"main":0,"pet":0})
+    );
+    assert_eq!(host.status()["model_requests"], 2);
+    let operations = fs::read_to_string(host.root.join("operations")).unwrap();
+    assert_eq!(
+        operations.lines().filter(|op| *op == "stage.react").count(),
+        1
+    );
+    assert_eq!(
+        operations.lines().filter(|op| *op == "speech.gift").count(),
+        0
+    );
+    let db = Connection::open(&host.database).unwrap();
+    assert_eq!(
+        db.query_row(
+            "SELECT COUNT(*) FROM conversation_turns WHERE id>3 AND character_id='main'",
+            [],
+            |r| r.get::<_, i64>(0)
+        )
+        .unwrap(),
+        1
+    );
+}
+
+#[test]
 fn hiding_a_queued_public_actor_skips_provider_io_and_keeps_visible_actor_queue_moving() {
     let mut host = Host::new();
     host.fault_worker("provider_hidden_actor");
@@ -1179,6 +1700,37 @@ fn provider_failure_after_a_confirmed_tool_discards_only_reply_and_never_replays
             .unwrap(),
         3
     );
+}
+
+#[test]
+fn stage_tools_use_the_pet_identity_once_and_healthy_stage_errors_keep_both_roles_available() {
+    for mode in ["stage_sent", "stage_failed"] {
+        let mut host = Host::new();
+        host.fault_worker(mode);
+        host.migrate();
+        host.start();
+        assert_eq!(host.control("resume").0, 200);
+        assert_eq!(host.llm("pet", "给我吹个泡泡吧", "才艺观众").0, 200);
+        assert_eq!(host.llm("pet", "再吹一次泡泡", "才艺观众").0, 200);
+        assert_eq!(host.llm("main", "今天怎么样", "聊天观众").0, 200);
+        let status = host.status();
+        assert_eq!(status["mode"], "running");
+        assert_eq!(status["last_error"], "");
+        let parameters = fs::read_to_string(host.root.join("stage-parameters")).unwrap();
+        let calls: Vec<Value> = parameters
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(calls, vec![json!({"actor":"pet","name":"bubble"})]);
+        assert!(
+            fs::read_to_string(host.root.join("operations"))
+                .unwrap()
+                .lines()
+                .filter(|op| *op == "provider.complete")
+                .count()
+                >= 5
+        );
+    }
 }
 
 #[test]
@@ -1344,6 +1896,67 @@ fn chat_provider_failure_isolates_actor_and_requires_manual_rearm_after_three() 
         json!({"main":0,"pet":0})
     );
     assert_eq!(host.status()["last_error"], "");
+}
+
+#[test]
+fn provider_configuration_failure_does_not_pause_a_healthy_peer() {
+    let mut host = Host::new();
+    host.fault_worker("chat_provider_unconfigured");
+    host.migrate();
+    host.start();
+    assert_eq!(host.control("resume").0, 200);
+    let epoch = host.status()["epoch"].clone();
+    assert_ne!(host.llm("pet", "配置故障夹具", "验证观众").0, 200);
+    assert_eq!(host.status()["mode"], "running");
+    assert_eq!(host.status()["epoch"], epoch);
+    assert_eq!(
+        host.status()["provider_failures"],
+        json!({"main":0,"pet":1})
+    );
+    assert_eq!(host.llm("main", "健康搭档仍然可以说话", "验证观众").0, 200);
+}
+
+#[test]
+fn provider_open_circuit_allows_one_new_turn_after_cooldown_without_operator_rearm() {
+    let mut host = Host::new();
+    host.fault_worker("chat_provider_failed");
+    host.migrate();
+    host.start();
+    assert_eq!(host.control("resume").0, 200);
+    for _ in 0..3 {
+        assert_ne!(host.llm("pet", "故障夹具", "验证观众").0, 200);
+    }
+    let state = host.status();
+    assert_eq!(state["provider_circuit_open"]["pet"], true);
+    assert!(
+        state["provider_retry_after_seconds"]["pet"]
+            .as_u64()
+            .unwrap()
+            > 0
+    );
+    assert_eq!(host.llm("pet", "冷却期间不请求", "验证观众").0, 503);
+    assert_eq!(host.status()["model_requests"], 3);
+    fs::write(
+        host.root.join("valid"),
+        "next new turn succeeds, never replay an old turn",
+    )
+    .unwrap();
+    assert_eq!(host.llm("main", "健康角色无须等候", "验证观众").0, 200);
+    let until = Instant::now() + Duration::from_secs(32);
+    while host.status()["provider_circuit_open"]["pet"] == true {
+        assert!(Instant::now() < until, "actor remained permanently blocked");
+        thread::sleep(Duration::from_millis(100));
+    }
+    assert_eq!(host.status()["provider_failures"]["pet"], 3);
+    assert_eq!(host.llm("pet", "恢复后只接新问题", "验证观众").0, 200);
+    assert_eq!(
+        host.status()["provider_failures"],
+        json!({"main":0,"pet":0})
+    );
+    assert_eq!(host.status()["model_requests"], 5);
+    assert_eq!(host.control("pause").0, 200);
+    thread::sleep(Duration::from_millis(150));
+    assert_eq!(host.status()["mode"], "paused");
 }
 
 #[test]
@@ -1578,6 +2191,20 @@ fn rejected_thinking_replies_keep_static_causes_and_finish_summaries_without_raw
             json!({"schema_version":2,"code":expected_code,"finish_reason":expected_finish,"message":message,"usage":{"prompt_tokens":7,"completion_tokens":0,"reasoning_tokens":25}})
         );
         assert!(!log.contains("PRIVATE"));
+        let timing: Value = serde_json::from_str(
+            log.lines()
+                .find_map(|line| line.strip_prefix("TURN_TIMING "))
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(timing.as_object().unwrap().len(), 8);
+        assert_eq!(timing["phase"], "model");
+        assert_eq!(timing["actor"], "main");
+        assert_eq!(timing["round"], 0);
+        assert_eq!(timing["ok"], true);
+        assert_eq!(timing["yielded"], false);
+        assert!(timing["epoch"].is_u64() && timing["ticket"].is_u64());
+        assert!(timing["elapsed_ms"].as_u64().unwrap() < 20_000);
         let operations = fs::read_to_string(host.root.join("operations")).unwrap();
         assert_eq!(
             operations
@@ -1803,6 +2430,105 @@ fn private_preview_and_same_display_names_never_cross_public_stable_sessions() {
 }
 
 #[test]
+fn public_cohost_follows_one_viewer_reply_without_tools_or_self_excitation() {
+    for (enabled, source) in [(true, "pet"), (true, "main"), (false, "pet")] {
+        let mut host = Host::new();
+        host.fault_worker(if source == "main" {
+            "public_context_single_main"
+        } else {
+            "public_context_single"
+        });
+        let mut profile: Value = serde_json::from_slice(&fs::read(&host.profile).unwrap()).unwrap();
+        profile["companion_events"] = json!({"enabled":true});
+        profile["game_agent"]["autonomy"] = json!({"enabled":enabled,"interval_seconds":300});
+        profile["small_character"]["autonomy"] = json!({"enabled":enabled,"interval_seconds":300});
+        profile["game_agent"]["broadcast_tools"] = json!({"enable":true});
+        profile["chatgpt"]["max_tokens"] = json!(1024);
+        fs::write(&host.profile, serde_json::to_vec(&profile).unwrap()).unwrap();
+        host.migrate();
+        host.start();
+        assert_eq!(host.control("resume").0, 200);
+        fs::write(
+            host.root.join("emit"),
+            "one synthetic real-source viewer comment",
+        )
+        .unwrap();
+        let expected_requests = if enabled { 2 } else { 1 };
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let state = host.status();
+            if state["model_requests"] == expected_requests
+                && state["inflight"] == false
+                && state["pending"] == 0
+            {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "cohost did not follow {source}, enabled={enabled}: {state}"
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
+        let db = Connection::open(&host.database).unwrap();
+        let rows: Vec<(String, String)> = db
+            .prepare(
+                "SELECT character_id,session_id FROM conversation_turns WHERE id>3 ORDER BY id",
+            )
+            .unwrap()
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        assert_eq!(rows.len(), expected_requests as usize);
+        assert_eq!(rows[0].0, source);
+        assert!(rows[0].1.starts_with("companion_event:"));
+        let bodies = host.captured_bodies();
+        assert_eq!(bodies[0]["max_tokens"], 1024);
+        assert!(bodies[0].get("tools").is_some());
+        if enabled {
+            let partner = if source == "pet" { "main" } else { "pet" };
+            assert_eq!(rows[1], (partner.into(), "__cohost__".into()));
+            assert_eq!(bodies[1]["max_tokens"], 256);
+            for field in ["tools", "tool_choice", "parallel_tool_calls"] {
+                assert!(bodies[1].get(field).is_none(), "cohost advertised {field}");
+            }
+            let speeches: Vec<Value> = fs::read_to_string(host.root.join("speeches"))
+                .unwrap()
+                .lines()
+                .map(|line| serde_json::from_str(line).unwrap())
+                .collect();
+            assert_eq!(speeches.len(), 2);
+            assert_eq!(speeches[0]["actor"], source);
+            assert_eq!(speeches[0]["op"], "speech.priority");
+            assert_eq!(speeches[1]["actor"], partner);
+            assert_eq!(speeches[1]["op"], "speech.enqueue");
+        }
+        thread::sleep(Duration::from_secs(2));
+        let state = host.status();
+        assert_eq!(state["mode"], "running");
+        assert_eq!(
+            state["model_requests"], expected_requests,
+            "cohost repeated itself"
+        );
+        assert_eq!(
+            db.query_row(
+                "SELECT count(*) FROM conversation_turns WHERE session_id='__cohost__'",
+                [],
+                |row| row.get::<_, i64>(0)
+            )
+            .unwrap(),
+            i64::from(enabled)
+        );
+        let operations = fs::read_to_string(host.root.join("operations")).unwrap();
+        assert!(
+            !operations
+                .lines()
+                .any(|op| matches!(op, "music.play" | "music.skip" | "stage.perform"))
+        );
+    }
+}
+
+#[test]
 fn saved_cast_hot_switch_routes_public_defaults_and_keeps_private_preview_available() {
     let mut host = Host::new();
     let profile_path = host.profile.clone();
@@ -1940,8 +2666,387 @@ fn actual_stage_origin_reads_music_but_cannot_control_the_host() {
 
 #[test]
 fn a_real_audience_admission_yields_only_waiting_game_planning_without_input_or_model_retry() {
+    check_audience_preemption("comment");
+}
+
+fn audience_guard_host(mode: &str, kind: &str) -> Host {
+    let mut host = Host::new();
+    host.fault_worker(mode);
+    fs::write(host.root.join("audience-kind"), kind).unwrap();
+    let mut profile: Value = serde_json::from_slice(&fs::read(&host.profile).unwrap()).unwrap();
+    profile["companion_events"] = json!({"enabled":true});
+    profile["chatgpt"]["model"] = json!("deepseek-test");
+    profile["chatgpt"]["max_tokens"] = json!(4096);
+    profile["thinking"] = json!({"chat":"max"});
+    profile["game_agent"] = json!({"autonomy":{"enabled":true,"interval_seconds":2,"goal":"观察现有存档。"},"broadcast_tools":{"enable":true}});
+    fs::write(&host.profile, serde_json::to_vec(&profile).unwrap()).unwrap();
+    Connection::open(&host.database).unwrap().execute_batch("CREATE TABLE runtime_records(id INTEGER PRIMARY KEY,kind TEXT NOT NULL,created_at REAL NOT NULL,message TEXT NOT NULL,data TEXT NOT NULL)").unwrap();
+    host.migrate();
+    if mode == "public_guard_state" {
+        let original = host.command();
+        let mut command = Command::new(original.get_program());
+        command.args(
+            original
+                .get_args()
+                .filter(|arg| !matches!(arg.to_str(), Some("--mock-provider" | "--no-audio"))),
+        );
+        host.start_command(command);
+    } else {
+        host.start();
+    }
+    assert_eq!(host.control("resume").0, 200);
+    assert_eq!(
+        host.request("POST", "/game/control", json!({"action":"resume"}))
+            .0,
+        200
+    );
+    host
+}
+
+fn wait_guard_rows(host: &Host, count: i64) {
+    let until = Instant::now() + Duration::from_secs(3);
+    loop {
+        let db = Connection::open(&host.database).unwrap();
+        let rows: i64 = db
+            .query_row(
+                "SELECT COUNT(*) FROM broadcast_events WHERE simulated=0",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        if rows == count {
+            return;
+        }
+        assert!(
+            Instant::now() < until,
+            "synthetic owned feed was not committed"
+        );
+        thread::sleep(Duration::from_millis(5));
+    }
+}
+
+fn wait_guard_speech(host: &Host) {
+    let until = Instant::now() + Duration::from_secs(3);
+    while !host.root.join("speeches").exists() {
+        assert!(
+            Instant::now() < until,
+            "audience did not speak: {}",
+            host.status()
+        );
+        thread::sleep(Duration::from_millis(10));
+    }
+}
+
+fn welcome_timeout_host(mode: &str, count: u8) -> Host {
+    let mut host = Host::new();
+    host.fault_worker(mode);
+    fs::write(host.root.join("welcome-count"), count.to_string()).unwrap();
+    let mut profile: Value = serde_json::from_slice(&fs::read(&host.profile).unwrap()).unwrap();
+    profile["companion_events"] = json!({"enabled":true});
+    profile["chatgpt"]["model"] = json!("deepseek-test");
+    profile["chatgpt"]["max_tokens"] = json!(4096);
+    profile["thinking"] = json!({"chat":"max"});
+    fs::write(&host.profile, serde_json::to_vec(&profile).unwrap()).unwrap();
+    host.migrate();
+    // Configured host accounting, still only the synthetic capability pipe.
+    let original = host.command();
+    let mut command = Command::new(original.get_program());
+    command.args(
+        original
+            .get_args()
+            .filter(|arg| !matches!(arg.to_str(), Some("--mock-provider" | "--no-audio"))),
+    );
+    host.start_command(command);
+    assert_eq!(host.control("resume").0, 200);
+    host
+}
+
+#[test]
+fn welcome_deadline_falls_back_once_without_retry_or_resetting_provider_failures() {
+    for count in [1, 2] {
+        let host = welcome_timeout_host("public_welcome_timeout", count);
+        if count == 1 {
+            for number in 0..2 {
+                assert_ne!(
+                    host.llm("pet", &format!("synthetic failure {number}"), "operator")
+                        .0,
+                    200
+                );
+            }
+            assert_eq!(host.status()["provider_failures"]["pet"], 2);
+        }
+        fs::write(host.root.join("emit"), "synthetic entrance").unwrap();
+        wait_guard_rows(&host, i64::from(count));
+        let until = Instant::now() + Duration::from_secs(5);
+        while !host.root.join("speeches").exists() {
+            assert!(
+                Instant::now() < until,
+                "welcome fallback missing: {}",
+                host.status()
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
+        thread::sleep(Duration::from_millis(150));
+        // Operator pause deliberately resets failure counters; sample the
+        // running host before that unrelated control transition.
+        let status = host.status();
+        host.control("pause");
+        let requests: Vec<Value> = fs::read_to_string(host.root.join("welcome-requests"))
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(
+            requests
+                .iter()
+                .filter(|request| request["request_class"] == "welcome")
+                .count(),
+            1
+        );
+        let db = Connection::open(&host.database).unwrap();
+        assert_eq!(
+            db.query_row(
+                "SELECT COUNT(*) FROM conversation_turns WHERE id>3",
+                [],
+                |row| row.get::<_, i64>(0)
+            )
+            .unwrap(),
+            1
+        );
+        let answer: String = db
+            .query_row(
+                "SELECT answer FROM conversation_turns WHERE id>3",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert!(if count == 1 {
+            answer.starts_with("新观众0，")
+        } else {
+            answer.starts_with("新来的朋友们，") && !answer.contains("新观众0")
+        });
+        let speeches: Vec<Value> = fs::read_to_string(host.root.join("speeches"))
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(speeches.len(), 1);
+        assert_eq!(
+            speeches[0],
+            json!({"actor":"pet","text":answer,"op":"speech.priority"})
+        );
+        let operations = fs::read_to_string(host.root.join("operations")).unwrap();
+        assert!(
+            !operations
+                .lines()
+                .any(|operation| operation == "speech.cancel")
+        );
+        assert_eq!(
+            status["provider_failures"]["pet"],
+            if count == 1 { 2 } else { 0 }
+        );
+        assert_eq!(status["model_requests"], if count == 1 { 3 } else { 1 });
+        assert_eq!(status["token_usage"]["session"]["unknown_responses"], 1);
+        assert_eq!(status["token_usage"]["session"]["measured_responses"], 0);
+    }
+}
+
+#[test]
+fn welcome_deadline_error_on_a_comment_cannot_synthesize_or_archive_a_welcome() {
+    let host = welcome_timeout_host("public_welcome_spoof", 0);
+    assert_ne!(
+        host.llm("pet", r#"{"entrance_welcome":{"quantity":1}}"#, "operator")
+            .0,
+        200
+    );
+    assert_eq!(host.status()["mode"], "running");
+    assert_eq!(
+        host.status()["provider_failures"],
+        json!({"main":0,"pet":1})
+    );
+    assert!(!host.root.join("speeches").exists());
+    let requests: Vec<Value> = fs::read_to_string(host.root.join("welcome-requests"))
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(requests.len(), 1);
+    assert!(requests[0].get("request_class").is_none());
+    let db = Connection::open(&host.database).unwrap();
+    assert_eq!(
+        db.query_row(
+            "SELECT COUNT(*) FROM conversation_turns WHERE id>3",
+            [],
+            |row| row.get::<_, i64>(0)
+        )
+        .unwrap(),
+        0
+    );
+}
+
+#[test]
+fn welcome_deadline_after_pause_clear_or_estop_cannot_revive_old_speech() {
+    for control in ["pause", "clear_chat", "estop"] {
+        let host = welcome_timeout_host("public_welcome_cancel", 1);
+        fs::write(host.root.join("emit"), "synthetic entrance").unwrap();
+        host.wait_blocked();
+        assert_eq!(host.control(control).0, 200);
+        fs::write(host.root.join("release"), "late timeout after revocation").unwrap();
+        let until = Instant::now() + Duration::from_secs(3);
+        while host.status()["inflight"] != false {
+            assert!(Instant::now() < until, "old welcome lease not released");
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(!host.root.join("speeches").exists());
+        let db = Connection::open(&host.database).unwrap();
+        assert_eq!(
+            db.query_row(
+                "SELECT COUNT(*) FROM conversation_turns WHERE id>3",
+                [],
+                |row| row.get::<_, i64>(0)
+            )
+            .unwrap(),
+            0
+        );
+        assert_eq!(
+            host.status()["provider_failures"],
+            json!({"main":0,"pet":0})
+        );
+    }
+}
+
+#[test]
+fn audience_guard_yields_after_game_observation_and_state_without_starting_an_old_plan() {
+    for mode in ["public_guard_observe", "public_guard_state"] {
+        let host = audience_guard_host(mode, "comment");
+        host.wait_blocked();
+        fs::write(host.root.join("emit"), "comment-during-observation").unwrap();
+        wait_guard_rows(&host, 1);
+        let until = Instant::now() + Duration::from_secs(2);
+        while host.status()["pending"].as_u64().unwrap() < 2 {
+            assert!(Instant::now() < until);
+            thread::sleep(Duration::from_millis(5));
+        }
+        fs::write(host.root.join("release"), "finish the existing read only").unwrap();
+        wait_guard_speech(&host);
+        host.control("pause");
+        let calls = fs::read_to_string(host.root.join("public-actors")).unwrap();
+        let providers: Vec<Value> = calls
+            .lines()
+            .map(|line| serde_json::from_str::<Value>(line).unwrap())
+            .filter(|call| call["op"] == "provider.complete")
+            .collect();
+        assert_eq!(
+            providers.len(),
+            1,
+            "old game provider ran after a viewer arrived: {calls}"
+        );
+        assert_eq!(providers[0]["actor"], "pet");
+        let ops = fs::read_to_string(host.root.join("operations")).unwrap();
+        assert!(!ops.lines().any(|op| matches!(
+            op,
+            "game.move" | "game.click" | "game.right_click" | "game.drag" | "speech.cancel"
+        )));
+        assert_eq!(
+            host.status()["provider_failures"],
+            json!({"main":0,"pet":0})
+        );
+    }
+}
+
+#[test]
+fn audience_guard_rechecks_raw_gifts_and_welcomes_after_slow_speech_status() {
+    for kind in ["gift", "entrance"] {
+        let host = audience_guard_host("public_guard_speech", kind);
+        host.wait_blocked();
+        fs::write(host.root.join("emit"), "arrived-during-speech-status").unwrap();
+        wait_guard_rows(&host, 1);
+        fs::write(
+            host.root.join("release"),
+            "empty audio is not empty audience",
+        )
+        .unwrap();
+        wait_guard_speech(&host);
+        host.control("pause");
+        let ops = fs::read_to_string(host.root.join("operations")).unwrap();
+        assert!(
+            !ops.lines()
+                .any(|op| matches!(op, "game.observe" | "speech.cancel")),
+            "autonomy stole the settled audience slot: {ops}"
+        );
+        if kind == "entrance" {
+            let bodies = host.captured_bodies();
+            assert_eq!(bodies.len(), 1);
+            assert_eq!(bodies[0]["max_tokens"], 256);
+            assert_eq!(bodies[0]["thinking"], json!({"type":"disabled"}));
+            assert!(bodies[0].get("tools").is_none());
+        }
+    }
+}
+
+#[test]
+fn audience_guard_uses_welcome_cooldown_for_game_but_yields_before_the_next_welcome_is_due() {
+    let host = audience_guard_host("public_guard_settle", "entrance");
+    fs::write(host.root.join("emit"), "first").unwrap();
+    wait_guard_speech(&host);
+    let before = fs::read_to_string(host.root.join("operations")).unwrap();
+    let probes = before.lines().filter(|op| *op == "speech.status").count();
+    fs::write(host.root.join("emit"), "second-during-welcome-cooldown").unwrap();
+    wait_guard_rows(&host, 2);
+    thread::sleep(Duration::from_secs(4));
+    host.control("pause");
+    let ops = fs::read_to_string(host.root.join("operations")).unwrap();
+    assert_eq!(
+        ops.lines().filter(|op| *op == "speech.status").count(),
+        probes + 1,
+        "game may use the long welcome cooldown, but not its final three seconds"
+    );
+    assert_eq!(ops.lines().filter(|op| *op == "game.observe").count(), 1);
+    assert_eq!(ops.lines().filter(|op| *op == "game.move").count(), 1);
+    assert_eq!(host.status()["model_requests"], 2);
+}
+
+#[test]
+fn a_quiet_entrance_is_not_delayed_by_game_planning_or_a_three_second_batch() {
+    check_audience_preemption("entrance");
+}
+
+#[test]
+fn a_429_racing_audience_preemption_still_cools_main_while_pet_replies_first() {
+    check_audience_preemption_with_rate_limit("comment", true);
+}
+
+#[test]
+fn no_http_cooling_racing_game_yield_does_not_invent_unknown_token_usage() {
+    check_audience_preemption_with_cooling("comment", false, true);
+}
+
+fn check_audience_preemption(kind: &str) {
+    check_audience_preemption_with_rate_limit(kind, false);
+}
+
+fn check_audience_preemption_with_rate_limit(kind: &str, rate_limited: bool) {
+    check_audience_preemption_with_cooling(kind, rate_limited, false);
+}
+
+fn check_audience_preemption_with_cooling(kind: &str, rate_limited: bool, cooling_down: bool) {
     let mut host = Host::new();
     host.fault_worker("public_game_preempt");
+    if rate_limited {
+        fs::write(
+            host.root.join("cancel-races-429"),
+            "the actual provider error wins the cancel race",
+        )
+        .unwrap();
+    }
+    if cooling_down {
+        fs::write(
+            host.root.join("cancel-races-cooling"),
+            "this plan performed no HTTP",
+        )
+        .unwrap();
+    }
+    fs::write(host.root.join("audience-kind"), kind).unwrap();
     let mut profile: Value = serde_json::from_slice(&fs::read(&host.profile).unwrap()).unwrap();
     profile["companion_events"] = json!({"enabled":true});
     profile["game_agent"] =
@@ -1949,7 +3054,18 @@ fn a_real_audience_admission_yields_only_waiting_game_planning_without_input_or_
     fs::write(&host.profile, serde_json::to_vec(&profile).unwrap()).unwrap();
     Connection::open(&host.database).unwrap().execute_batch("CREATE TABLE runtime_records(id INTEGER PRIMARY KEY,kind TEXT NOT NULL,created_at REAL NOT NULL,message TEXT NOT NULL,data TEXT NOT NULL)").unwrap();
     host.migrate();
-    host.start();
+    if cooling_down {
+        let original = host.command();
+        let mut command = Command::new(original.get_program());
+        command.args(
+            original
+                .get_args()
+                .filter(|arg| !matches!(arg.to_str(), Some("--mock-provider" | "--no-audio"))),
+        );
+        host.start_command(command);
+    } else {
+        host.start();
+    }
     assert_eq!(host.control("resume").0, 200);
     assert_eq!(
         host.request("POST", "/game/control", json!({"action":"resume"}))
@@ -1958,7 +3074,7 @@ fn a_real_audience_admission_yields_only_waiting_game_planning_without_input_or_
     );
     host.wait_blocked();
     let arrived = Instant::now();
-    let end = arrived + Duration::from_secs(3);
+    let end = arrived + Duration::from_secs(if kind == "entrance" { 2 } else { 3 });
     loop {
         let ops = fs::read_to_string(host.root.join("operations")).unwrap_or_default();
         if ops.lines().any(|s| s == "speech.priority") && host.status()["inflight"] == false {
@@ -1973,7 +3089,23 @@ fn a_real_audience_admission_yields_only_waiting_game_planning_without_input_or_
     }
     let state = host.status();
     assert_eq!(state["mode"], "running");
-    assert_eq!(state["last_error"], "");
+    if cooling_down {
+        assert_eq!(
+            state["token_usage"]["session"]["unknown_responses"], 1,
+            "only Pet's actual completion lacks usage; the zero-HTTP yielded plan adds none"
+        );
+    }
+    if rate_limited {
+        assert_eq!(state["last_error"], "rpc_provider_rate_limited");
+        assert!(
+            state["provider_retry_after_seconds"]["main"]
+                .as_u64()
+                .unwrap()
+                > 0
+        );
+    } else {
+        assert_eq!(state["last_error"], "");
+    }
     assert_eq!(state["provider_failures"], json!({"main":0,"pet":0}));
     assert_eq!(state["model_requests"], 2);
     assert_eq!(state["game_planning_yields"], 1);
@@ -1998,7 +3130,39 @@ fn a_real_audience_admission_yields_only_waiting_game_planning_without_input_or_
         "game.move" | "game.click" | "game.right_click" | "game.drag" | "speech.background"
     )));
     let db = Connection::open(&host.database).unwrap();
-    assert_eq!(db.query_row("SELECT COUNT(*) FROM conversation_turns WHERE question='小鲸鱼，先听我说一句。' AND character_id='pet'",[],|r|r.get::<_,i64>(0)).unwrap(),1);
+    assert_eq!(
+        db.query_row(
+            "SELECT COUNT(*) FROM conversation_turns WHERE id>3",
+            [],
+            |r| r.get::<_, i64>(0)
+        )
+        .unwrap(),
+        1
+    );
+    let (actor, question): (String, String) = db
+        .query_row(
+            "SELECT character_id,question FROM conversation_turns WHERE id>3",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(actor, "pet");
+    if kind == "entrance" {
+        let notice: Value = serde_json::from_str(&question).unwrap();
+        assert_eq!(notice["viewer_display_name"], "观众甲");
+        assert_eq!(notice["entrance_welcome"]["style"], "single_low_frequency");
+        assert_eq!(notice["entrance_welcome"]["quantity"], 1);
+        assert!(host.captured_bodies().iter().any(|body| {
+            body["messages"].as_array().unwrap().iter().any(|message| {
+                message["role"] == "system"
+                    && message["content"]
+                        .as_str()
+                        .is_some_and(|text| text.contains("通常20至40"))
+            })
+        }));
+    } else {
+        assert_eq!(question, "小鲸鱼，先听我说一句。");
+    }
 }
 
 #[test]
@@ -2067,7 +3231,7 @@ fn game_observation_failure_stops_only_game_when_worker_acknowledges_pause() {
 }
 
 #[test]
-fn rejected_game_plans_stop_only_game_before_input_and_pet_still_speaks_and_remembers() {
+fn rejected_game_data_is_discarded_before_input_and_protocol_faults_keep_immediate_protection() {
     for (fault, cause, expected_mode) in [
         ("game_plan_malformed", "game_invalid_plan", "running"),
         (
@@ -2075,6 +3239,12 @@ fn rejected_game_plans_stop_only_game_before_input_and_pet_still_speaks_and_reme
             "game_invalid_coordinates",
             "running",
         ),
+        (
+            "game_plan_unsupported",
+            "game_unsupported_action",
+            "running",
+        ),
+        ("game_plan_unverified", "game_unverified_claim", "running"),
         (
             "game_plan_commentary",
             "game_commentary_rejected",
@@ -2103,6 +3273,17 @@ fn rejected_game_plans_stop_only_game_before_input_and_pet_still_speaks_and_reme
             "paused",
         ),
     ] {
+        let attempts = if matches!(
+            cause,
+            "game_invalid_plan"
+                | "game_invalid_coordinates"
+                | "game_unsupported_action"
+                | "game_unverified_claim"
+        ) {
+            3
+        } else {
+            1
+        };
         let mut host = Host::new();
         host.fault_worker(fault);
         let mut profile: Value = serde_json::from_slice(&fs::read(&host.profile).unwrap()).unwrap();
@@ -2127,7 +3308,11 @@ fn rejected_game_plans_stop_only_game_before_input_and_pet_still_speaks_and_reme
         let deadline = Instant::now() + Duration::from_secs(8);
         loop {
             let status = host.status();
-            if status["last_error"] != "" && status["inflight"] == false {
+            if status["model_requests"] == attempts
+                && status["game_last_error"] == cause
+                && status["mode"] == expected_mode
+                && status["inflight"] == false
+            {
                 break;
             }
             assert!(
@@ -2136,7 +3321,7 @@ fn rejected_game_plans_stop_only_game_before_input_and_pet_still_speaks_and_reme
             );
             thread::sleep(Duration::from_millis(20));
         }
-        // Confirm no automatic planning retry after the asynchronous pause receipt.
+        // Once stopped, no extra planning occurs after the confirmed pause receipt.
         thread::sleep(Duration::from_millis(1200));
         let status = host.status();
         assert_eq!(status["mode"], expected_mode, "{fault}: {status}");
@@ -2158,7 +3343,18 @@ fn rejected_game_plans_stop_only_game_before_input_and_pet_still_speaks_and_reme
                 .lines()
                 .filter(|op| *op == "provider.complete")
                 .count(),
-            1
+            attempts as usize
+        );
+        assert_eq!(
+            operations()
+                .lines()
+                .filter(|op| *op == "game.observe")
+                .count(),
+            attempts as usize
+        );
+        assert_eq!(
+            status["provider_failures"]["main"],
+            if attempts == 3 { 3 } else { 0 }
         );
         assert!(!operations().lines().any(|op| matches!(
             op,
@@ -2203,7 +3399,7 @@ fn rejected_game_plans_stop_only_game_before_input_and_pet_still_speaks_and_reme
                     .lines()
                     .filter(|op| *op == "provider.complete")
                     .count(),
-                2
+                attempts as usize + 1
             );
         } else {
             assert_eq!(status["last_error"], "game_pause_failed");
@@ -2216,7 +3412,231 @@ fn rejected_game_plans_stop_only_game_before_input_and_pet_still_speaks_and_reme
 }
 
 #[test]
-fn game_provider_failure_before_input_keeps_pet_available_only_after_confirmed_game_pause() {
+fn one_game_provider_failure_waits_for_a_fresh_scheduled_observation_without_stopping_game_or_pet()
+{
+    assert_one_game_attempt_recovers("game_provider_once", "rpc_provider_failed");
+}
+
+#[test]
+fn three_game_429s_only_cool_main_then_a_fresh_plan_recovers_without_manual_rearm() {
+    let mut host = Host::new();
+    host.fault_worker("game_provider_rate_limited");
+    let mut profile: Value = serde_json::from_slice(&fs::read(&host.profile).unwrap()).unwrap();
+    profile["chatgpt"]["request_limit"] = json!(5);
+    profile["game_agent"] =
+        json!({"autonomy":{"enabled":true,"interval_seconds":1,"goal":"观察当前状态。"}});
+    fs::write(&host.profile, serde_json::to_vec(&profile).unwrap()).unwrap();
+    Connection::open(&host.database).unwrap().execute_batch("CREATE TABLE runtime_records(id INTEGER PRIMARY KEY,kind TEXT NOT NULL,created_at REAL NOT NULL,message TEXT NOT NULL,data TEXT NOT NULL)").unwrap();
+    host.migrate();
+    let original = host.command();
+    let mut command = Command::new(original.get_program());
+    command.args(
+        original
+            .get_args()
+            .filter(|arg| !matches!(arg.to_str(), Some("--mock-provider" | "--no-audio"))),
+    );
+    host.start_command(command);
+    assert_eq!(host.control("resume").0, 200);
+    assert_eq!(
+        host.request("POST", "/game/control", json!({"action":"resume"}))
+            .0,
+        200
+    );
+    let end = Instant::now() + Duration::from_secs(8);
+    while host.status()["last_error"] != "rpc_provider_rate_limited" {
+        assert!(Instant::now() < end);
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(host.llm("pet", "受限时搭档仍可回应", "离线观众").0, 200);
+    loop {
+        let state = host.status();
+        assert_eq!(state["provider_failures"], json!({"main":0,"pet":0}));
+        assert_eq!(state["game_last_error"], "");
+        assert_eq!(
+            host.request("GET", "/game/status", Value::Null).1["data"]["mode"],
+            "auto"
+        );
+        if state["model_requests"] == 5 && state["inflight"] == false {
+            assert_eq!(state["last_error"], "");
+            break;
+        }
+        assert!(Instant::now() < end, "429 recovery stopped: {state}");
+        thread::sleep(Duration::from_millis(10));
+    }
+    let bodies = host.captured_bodies();
+    assert_eq!(bodies.len(), 4);
+    for (index, body) in bodies.iter().enumerate() {
+        assert!(body["messages"].as_array().unwrap().iter().any(|message| {
+            message["content"].as_str().is_some_and(|text| {
+                text.contains(&format!("\\\"cash\\\":{}", 550 + index))
+                    || text.contains(&format!("\"cash\":{}", 550 + index))
+            })
+        }));
+    }
+    let ops = fs::read_to_string(host.root.join("operations")).unwrap();
+    assert_eq!(ops.lines().filter(|op| *op == "game.control").count(), 1);
+    assert_eq!(ops.lines().filter(|op| *op == "game.move").count(), 1);
+    assert_eq!(ops.lines().filter(|op| *op == "game.state").count(), 4);
+    let db = Connection::open(&host.database).unwrap();
+    assert_eq!(
+        db.query_row(
+            "SELECT COUNT(*) FROM conversation_turns WHERE id>3 AND character_id='main'",
+            [],
+            |r| r.get::<_, i64>(0)
+        )
+        .unwrap(),
+        0
+    );
+}
+
+#[test]
+fn one_bad_game_plan_waits_for_fresh_state_without_stopping_game_or_pet() {
+    assert_one_game_attempt_recovers("game_plan_once", "game_invalid_plan");
+}
+
+fn assert_one_game_attempt_recovers(fault: &str, cause: &str) {
+    let mut host = Host::new();
+    host.fault_worker(fault);
+    let mut profile: Value = serde_json::from_slice(&fs::read(&host.profile).unwrap()).unwrap();
+    profile["chatgpt"]["request_limit"] = json!(3);
+    profile["game_agent"] =
+        json!({"autonomy":{"enabled":true,"interval_seconds":2,"goal":"观察并继续。"}});
+    fs::write(&host.profile, serde_json::to_vec(&profile).unwrap()).unwrap();
+    let db = Connection::open(&host.database).unwrap();
+    db.execute_batch("CREATE TABLE runtime_records(id INTEGER PRIMARY KEY,kind TEXT NOT NULL,created_at REAL NOT NULL,message TEXT NOT NULL,data TEXT NOT NULL)").unwrap();
+    host.migrate();
+    // Exercise real frame/state admission with the offline JSONL fault worker.
+    let original = host.command();
+    let mut command = Command::new(original.get_program());
+    command.args(
+        original
+            .get_args()
+            .filter(|arg| !matches!(arg.to_str(), Some("--mock-provider" | "--no-audio"))),
+    );
+    host.start_command(command);
+    assert_eq!(host.control("resume").0, 200);
+    assert_eq!(
+        host.request("POST", "/game/control", json!({"action":"resume"}))
+            .0,
+        200
+    );
+    let deadline = Instant::now() + Duration::from_secs(8);
+    loop {
+        let state = host.status();
+        if state["last_error"] == cause && state["inflight"] == false {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "first failure did not finish: {state}"
+        );
+        thread::sleep(Duration::from_millis(10));
+    }
+    let state = host.status();
+    assert_eq!(state["mode"], "running");
+    assert_eq!(state["model_requests"], 1);
+    assert_eq!(state["provider_failures"], json!({"main":1,"pet":0}));
+    assert_eq!(
+        host.request("GET", "/game/status", Value::Null).1["data"]["mode"],
+        "auto"
+    );
+    let operations = fs::read_to_string(host.root.join("operations")).unwrap();
+    assert_eq!(
+        operations
+            .lines()
+            .filter(|op| *op == "game.control")
+            .count(),
+        1,
+        "one remote provider failure must not pause game control"
+    );
+    assert!(!operations.lines().any(|op| matches!(
+        op,
+        "game.move"
+            | "game.click"
+            | "game.drag"
+            | "game.right_click"
+            | "speech.background"
+            | "speech.priority"
+            | "speech.enqueue"
+    )));
+    assert_eq!(
+        db.query_row("SELECT COUNT(*) FROM conversation_turns", [], |row| row
+            .get::<_, i64>(0))
+            .unwrap(),
+        3
+    );
+    assert_eq!(host.llm("pet", "搭档故障时也能接话", "离线验证").0, 200);
+    loop {
+        let state = host.status();
+        if state["model_requests"] == 3 && state["inflight"] == false {
+            assert_eq!(state["provider_failures"], json!({"main":0,"pet":0}));
+            assert_eq!(state["last_error"], "");
+            assert_eq!(state["game_last_error"], "");
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "next scheduled plan did not recover: {state}"
+        );
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(
+        host.request("GET", "/game/status", Value::Null).1["data"]["mode"],
+        "auto"
+    );
+    assert_eq!(
+        host.request("POST", "/game/control", json!({"action":"pause"}))
+            .0,
+        200
+    );
+    let operations = fs::read_to_string(host.root.join("operations")).unwrap();
+    let planning: Vec<_> = operations
+        .lines()
+        .filter(|op| {
+            matches!(
+                *op,
+                "game.observe" | "game.state" | "provider.complete" | "game.move"
+            )
+        })
+        .collect();
+    assert_eq!(
+        planning,
+        [
+            "game.observe",
+            "game.state",
+            "provider.complete",
+            "provider.complete",
+            "game.observe",
+            "game.state",
+            "provider.complete",
+            "game.move"
+        ]
+    );
+    let bodies = host.captured_bodies();
+    assert_eq!(bodies.len(), 2);
+    for (body, cash) in bodies.iter().zip([550, 551]) {
+        assert!(
+            body["messages"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter_map(|message| message["content"].as_str())
+                .any(|content| content.contains(&format!("\"cash\":{cash}")))
+        );
+    }
+    assert_eq!(
+        db.query_row(
+            "SELECT COUNT(*) FROM conversation_turns WHERE character_id='main' AND id>3",
+            [],
+            |row| row.get::<_, i64>(0)
+        )
+        .unwrap(),
+        0
+    );
+}
+
+#[test]
+fn three_game_provider_failures_stop_main_only_after_confirmed_game_pause_and_keep_pet_available() {
     for (fault, expected_mode) in [
         ("game_provider_failed", "running"),
         ("game_provider_pause_failed", "paused"),
@@ -2240,7 +3660,11 @@ fn game_provider_failure_before_input_keeps_pet_available_only_after_confirmed_g
         let deadline = Instant::now() + Duration::from_secs(8);
         loop {
             let status = host.status();
-            if status["last_error"] != "" && !status["inflight"].as_bool().unwrap() {
+            if status["model_requests"] == 3
+                && status["provider_failures"]["main"] == 3
+                && status["mode"] == expected_mode
+                && !status["inflight"].as_bool().unwrap()
+            {
                 break;
             }
             assert!(
@@ -2263,7 +3687,14 @@ fn game_provider_failure_before_input_keeps_pet_available_only_after_confirmed_g
                 .lines()
                 .filter(|op| *op == "provider.complete")
                 .count(),
-            1
+            3
+        );
+        assert_eq!(
+            operations
+                .lines()
+                .filter(|op| *op == "game.observe")
+                .count(),
+            3
         );
         assert!(!operations.lines().any(|op| matches!(
             op,
@@ -2288,11 +3719,10 @@ fn game_provider_failure_before_input_keeps_pet_available_only_after_confirmed_g
             assert_eq!(host.status()["last_error"], "rpc_provider_failed");
             let (code, reply) = host.llm("pet", "游戏暂停后仍可接话", "本地验证");
             assert_eq!(code, 200, "{reply}");
-            // A healthy peer may clear the transient provider error, but it
-            // cannot recover game autonomy or erase why it stopped.
+            // A healthy peer does not clear Main's open circuit or its cause.
             let status = host.status();
-            assert_eq!(status["last_error"], "");
-            assert_eq!(status["provider_failures"], json!({"main":0,"pet":0}));
+            assert_eq!(status["last_error"], "rpc_provider_failed");
+            assert_eq!(status["provider_failures"], json!({"main":3,"pet":0}));
             assert_eq!(status["game_last_error"], "rpc_provider_failed");
             let game = host.request("GET", "/game/status", Value::Null).1;
             assert_eq!(game["data"]["mode"], "manual");
@@ -2525,6 +3955,78 @@ fn successful_silent_game_actions_keep_feedback_clear_transient_failure_and_leav
 }
 
 #[test]
+fn game_narration_cools_down_without_delaying_actions_or_archiving_silence() {
+    let mut host = Host::new();
+    host.fault_worker("game_capture");
+    let mut profile: Value = serde_json::from_slice(&fs::read(&host.profile).unwrap()).unwrap();
+    profile["game_agent"] =
+        json!({"autonomy":{"enabled":true,"interval_seconds":1,"goal":"观察并继续游戏。"}});
+    profile["chatgpt"]["request_limit"] = json!(3);
+    fs::write(&host.profile, serde_json::to_vec(&profile).unwrap()).unwrap();
+    let db = Connection::open(&host.database).unwrap();
+    db.execute_batch("CREATE TABLE runtime_records(id INTEGER PRIMARY KEY,kind TEXT NOT NULL,created_at REAL NOT NULL,message TEXT NOT NULL,data TEXT NOT NULL)").unwrap();
+    host.migrate();
+    host.start();
+    assert_eq!(host.control("resume").0, 200);
+    assert_eq!(
+        host.request("POST", "/game/control", json!({"action":"resume"}))
+            .0,
+        200
+    );
+    let deadline = Instant::now() + Duration::from_secs(8);
+    loop {
+        let state = host.status();
+        if state["model_requests"] == 3 && state["inflight"] == false {
+            assert_eq!(state["provider_failures"]["main"], 0);
+            assert_eq!(state["last_error"], "");
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "game planning was slowed: {state}"
+        );
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(
+        host.request("POST", "/game/control", json!({"action":"pause"}))
+            .0,
+        200
+    );
+    let operations = fs::read_to_string(host.root.join("operations")).unwrap();
+    assert_eq!(
+        operations.lines().filter(|op| *op == "game.move").count(),
+        3
+    );
+    assert_eq!(
+        operations
+            .lines()
+            .filter(|op| *op == "speech.background")
+            .count(),
+        1
+    );
+    assert_eq!(host.captured_bodies().len(), 3);
+    assert_eq!(db.query_row("SELECT COUNT(*) FROM conversation_turns WHERE character_id='main' AND session_id='__autonomous__'", [], |r| r.get::<_, i64>(0)).unwrap(), 1);
+    assert_eq!(
+        db.query_row(
+            "SELECT COUNT(*) FROM conversation_turns WHERE answer=''",
+            [],
+            |r| r.get::<_, i64>(0)
+        )
+        .unwrap(),
+        0
+    );
+    assert_eq!(
+        db.query_row(
+            "SELECT COUNT(*) FROM runtime_records WHERE message LIKE 'GAME_ACTION %'",
+            [],
+            |r| r.get::<_, i64>(0)
+        )
+        .unwrap(),
+        3
+    );
+}
+
+#[test]
 fn autonomous_game_sends_actual_previous_move_to_the_next_planner_and_logs_private_metadata() {
     let mut host = Host::new();
     host.fault_worker("game_capture");
@@ -2748,6 +4250,16 @@ fn gift_can_be_scheduled_while_existing_audio_is_busy() {
         thread::sleep(Duration::from_millis(20));
     }
     assert_eq!(host.control("pause").0, 200);
+    let classes: Vec<Value> = fs::read_to_string(host.root.join("gift-classes"))
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(
+        classes,
+        vec![json!("gift")],
+        "only the trusted gift lease grants the short deadline"
+    );
     let db = Connection::open(&host.database).unwrap();
     assert_eq!(
         db.query_row(
@@ -2758,6 +4270,90 @@ fn gift_can_be_scheduled_while_existing_audio_is_busy() {
         .unwrap(),
         1
     );
+}
+
+#[test]
+fn gift_visual_is_once_even_with_slow_or_unavailable_stage_and_thanks_keep_the_facts() {
+    for mode in [
+        "public_gift_stage_sent",
+        "public_gift_stage_slow",
+        "public_gift_stage_failed",
+    ] {
+        let mut host = Host::new();
+        host.fault_worker(mode);
+        let mut profile: Value = serde_json::from_slice(&fs::read(&host.profile).unwrap()).unwrap();
+        profile["companion_events"] = json!({"enabled":true});
+        fs::write(&host.profile, serde_json::to_vec(&profile).unwrap()).unwrap();
+        host.migrate();
+        host.start();
+        assert_eq!(host.control("resume").0, 200);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let speeches = fs::read_to_string(host.root.join("speeches")).unwrap_or_default();
+            let thanked = speeches.lines().any(|line| {
+                let speech: Value = serde_json::from_str(line).unwrap();
+                speech["actor"] == "pet"
+                    && speech["op"] == "speech.priority"
+                    && speech["text"]
+                        .as_str()
+                        .is_some_and(|text| text.contains("观众甲") && text.contains("小心心"))
+            });
+            if thanked {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "gift did not speak while stage was {mode}: {}",
+                host.status()
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
+        if mode == "public_gift_stage_slow" {
+            assert!(
+                !host.root.join("stage-receipt").exists(),
+                "thanks waited for visual HTTP receipt"
+            );
+            fs::write(
+                host.root.join("release-stage"),
+                "release only the owned mock reaction",
+            )
+            .unwrap();
+        }
+        fs::write(
+            host.root.join("emit-followup"),
+            "synthetic audience comment",
+        )
+        .unwrap();
+        let db = Connection::open(&host.database).unwrap();
+        loop {
+            let count: i64 = db.query_row("SELECT count(*) FROM conversation_turns WHERE question='小鲸鱼，刚才那个小水花可爱'", [], |row| row.get(0)).unwrap();
+            if count == 1 {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "follow-up comment stopped with stage {mode}: {}",
+                host.status()
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(host.status()["mode"], "running");
+        let reactions: Vec<Value> = fs::read_to_string(host.root.join("reactions"))
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(reactions, vec![json!({"actor":"pet","gesture":"nod"})]);
+        let operations = fs::read_to_string(host.root.join("operations")).unwrap();
+        assert_eq!(
+            operations.lines().filter(|op| *op == "stage.react").count(),
+            1
+        );
+        assert_eq!(
+            operations.lines().filter(|op| *op == "speech.gift").count(),
+            0
+        );
+    }
 }
 
 #[test]
@@ -2968,7 +4564,9 @@ fn distinct_public_event_sessions_share_only_accepted_same_room_context_with_spe
             assert!(quoted.contains("不代表已经播出"));
         }
         let db = Connection::open(&host.database).unwrap();
-        assert_eq!(db.query_row("SELECT COUNT(DISTINCT session_id) FROM conversation_turns WHERE question IN ('PUBLIC_FIRST','PUBLIC_SECOND') AND character_id='pet'",[],|r|r.get::<_,i64>(0)).unwrap(),2);
+        // Explicitly address the same role: this test proves public-session
+        // isolation independently of the nearby-comment host rotation policy.
+        assert_eq!(db.query_row("SELECT COUNT(DISTINCT session_id) FROM conversation_turns WHERE question IN ('小鲸鱼，PUBLIC_FIRST','小鲸鱼，PUBLIC_SECOND') AND character_id='pet'",[],|r|r.get::<_,i64>(0)).unwrap(),2);
     }
 }
 
@@ -3023,8 +4621,22 @@ fn failed_pet_circuit_keeps_gifts_welcomes_and_comments_on_main_and_song_request
     assert!(
         calls
             .iter()
-            .any(|v| v["op"] == "speech.gift" && v["actor"] == "main")
+            .any(|v| v["op"] == "stage.react" && v["actor"] == "pet")
     );
+    assert_eq!(calls.iter().filter(|v| v["op"] == "stage.react").count(), 1);
+    assert!(!calls.iter().any(|v| v["op"] == "speech.gift"));
+    let speeches: Vec<Value> = fs::read_to_string(host.root.join("speeches"))
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert!(speeches.iter().any(|speech| {
+        speech["actor"] == "main"
+            && speech["op"] == "speech.priority"
+            && speech["text"]
+                .as_str()
+                .is_some_and(|text| text.contains("观众甲") && text.contains("小心心"))
+    }));
     assert!(
         calls
             .iter()
@@ -3042,8 +4654,148 @@ fn failed_pet_circuit_keeps_gifts_welcomes_and_comments_on_main_and_song_request
 }
 
 #[test]
-fn real_public_interactions_route_to_visible_pet_or_main_fallback() {
-    for (cast, actor) in [("both", "pet"), ("pet", "pet"), ("main", "main")] {
+fn both_transient_provider_outages_keep_typed_gift_welcome_and_bounded_comment_ack_available() {
+    let mut host = Host::new();
+    host.fault_worker("public_both_unavailable");
+    let mut profile: Value = serde_json::from_slice(&fs::read(&host.profile).unwrap()).unwrap();
+    profile["companion_events"] = json!({"enabled":true});
+    profile["stage"] = json!({"cast":"both"});
+    profile["game_agent"]["broadcast_tools"] = json!({"enable":true});
+    fs::write(&host.profile, serde_json::to_vec(&profile).unwrap()).unwrap();
+    host.migrate();
+    host.start();
+    assert_eq!(host.control("resume").0, 200);
+    for actor in ["pet", "main"] {
+        for _ in 0..3 {
+            assert_ne!(host.llm(actor, "瞬态故障夹具", "本机验证").0, 200);
+        }
+    }
+    assert_eq!(
+        host.status()["provider_circuit_open"],
+        json!({"main":true,"pet":true})
+    );
+    fs::write(
+        host.root.join("emit"),
+        "synthetic public fixture, no live platform",
+    )
+    .unwrap();
+    let until = Instant::now() + Duration::from_secs(13);
+    loop {
+        let speeches = fs::read_to_string(host.root.join("speeches")).unwrap_or_default();
+        let values: Vec<Value> = speeches
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        if values
+            .iter()
+            .any(|v| v["text"].as_str().is_some_and(|s| s.contains("小心心")))
+            && values
+                .iter()
+                .any(|v| v["text"].as_str().is_some_and(|s| s.contains("欢迎")))
+            && values.iter().any(|v| {
+                v["text"]
+                    .as_str()
+                    .is_some_and(|s| s.contains("看到你的留言"))
+            })
+            && host.status()["model_requests"] == 11
+            && host.status()["inflight"] == false
+        {
+            break;
+        }
+        assert!(
+            Instant::now() < until,
+            "degraded social chain stalled: {}",
+            host.status()
+        );
+        thread::sleep(Duration::from_millis(20));
+    }
+    let state = host.status();
+    assert_eq!(state["mode"], "running");
+    assert_eq!(state["provider_failures"], json!({"main":3,"pet":3}));
+    let operations = fs::read_to_string(host.root.join("operations")).unwrap();
+    assert_eq!(
+        operations
+            .lines()
+            .filter(|op| *op == "provider.complete")
+            .count(),
+        6,
+        "local outage responses must not call either provider"
+    );
+    let speeches: Vec<Value> = fs::read_to_string(host.root.join("speeches"))
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(speeches.len(), 4); // SongLane also confirms its one actual admission.
+    assert_eq!(
+        speeches
+            .iter()
+            .filter(|v| v["text"].as_str().unwrap().contains("看到你的留言"))
+            .count(),
+        1
+    );
+    assert_eq!(
+        speeches
+            .iter()
+            .filter(|v| v["text"].as_str().unwrap().contains("小心心"))
+            .count(),
+        1
+    );
+    assert!(speeches.iter().all(|v| v["actor"] == "pet"));
+    let stats = host.request("GET", "/broadcast/status", Value::Null).1;
+    assert_eq!(stats["data"]["today"]["fish_food"], 1);
+    assert_eq!(stats["data"]["today"]["entries"], 1);
+    let songs: Vec<Value> = fs::read_to_string(host.root.join("songs"))
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(songs, vec![json!({"query":"let me go"})]);
+    assert_eq!(
+        state["token_usage"]["session"]["unknown_responses"], 0,
+        "no HTTP means no invented partial usage receipt"
+    );
+    assert!(!operations.lines().any(|op| op == "speech.cancel"));
+    assert_eq!(host.control("pause").0, 200);
+    assert_eq!(host.status()["mode"], "paused");
+}
+
+#[test]
+fn content_refusal_cannot_grant_outage_reply_permissions() {
+    let mut host = Host::new();
+    host.fault_worker("public_both_refused");
+    let mut profile: Value = serde_json::from_slice(&fs::read(&host.profile).unwrap()).unwrap();
+    profile["companion_events"] = json!({"enabled":true});
+    fs::write(&host.profile, serde_json::to_vec(&profile).unwrap()).unwrap();
+    host.migrate();
+    host.start();
+    assert_eq!(host.control("resume").0, 200);
+    for actor in ["pet", "main"] {
+        for _ in 0..3 {
+            assert_ne!(host.llm(actor, "拒绝夹具", "本机验证").0, 200);
+        }
+    }
+    fs::write(
+        host.root.join("emit"),
+        "synthetic refusal, no external platform",
+    )
+    .unwrap();
+    thread::sleep(Duration::from_secs(4));
+    assert!(
+        !host.root.join("speeches").exists(),
+        "a refusal is not a model outage"
+    );
+    assert_eq!(host.status()["mode"], "running");
+    assert_eq!(host.control("pause").0, 200);
+}
+
+#[test]
+fn real_public_comments_have_independent_owners_and_respect_the_visible_cast() {
+    for (cast, actors) in [
+        ("both", ["pet", "main"]),
+        ("pet", ["pet", "pet"]),
+        ("main", ["main", "main"]),
+    ] {
         let mut host = Host::new();
         host.fault_worker("public_comments");
         let mut profile: Value = serde_json::from_slice(&fs::read(&host.profile).unwrap()).unwrap();
@@ -3060,17 +4812,44 @@ fn real_public_interactions_route_to_visible_pet_or_main_fallback() {
         }
         assert_eq!(host.control("pause").0, 200);
         let actions = fs::read_to_string(host.root.join("public-actors")).unwrap();
-        for line in actions.lines() {
-            let value: Value = serde_json::from_str(line).unwrap();
-            if value["op"] == "provider.complete" || value["op"] == "speech.priority" {
-                assert_eq!(value["actor"], actor);
-            }
+        let records: Vec<Value> = actions
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        for operation in ["provider.complete", "speech.priority"] {
+            let actual: Vec<_> = records
+                .iter()
+                .filter(|value| value["op"] == operation)
+                .map(|value| value["actor"].as_str().unwrap())
+                .collect();
+            assert_eq!(
+                actual, actors,
+                "one owner and one speech per comment, cast={cast}"
+            );
+        }
+        let db = Connection::open(&host.database).unwrap();
+        let mut statement = db
+            .prepare("SELECT character_id,question FROM conversation_turns WHERE id>3 ORDER BY id")
+            .unwrap();
+        let rows: Vec<(String, String)> = statement
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        assert_eq!(rows.len(), 2);
+        for ((actor, question), (expected_actor, expected_text)) in rows
+            .iter()
+            .zip(actors.into_iter().zip(["你好呀", "怎么不回我消息"]))
+        {
+            assert_eq!(actor, expected_actor);
+            assert_eq!(question, expected_text);
         }
     }
 }
 
 #[test]
 fn pet_autonomous_topics_require_fresh_live_room_and_stop_on_offline() {
+    // Slow integration: exercise the production 30s floor without a test bypass.
     let mut host = Host::new();
     host.fault_worker("public_pet_autonomy");
     let mut profile: Value = serde_json::from_slice(&fs::read(&host.profile).unwrap()).unwrap();
@@ -3079,19 +4858,34 @@ fn pet_autonomous_topics_require_fresh_live_room_and_stop_on_offline() {
         json!({"enabled":true,"interval_seconds":1,"goal":"自然接上公开互动"});
     fs::write(&host.profile, serde_json::to_vec(&profile).unwrap()).unwrap();
     host.migrate();
+    let idle_started = Instant::now();
     host.start();
     assert_eq!(host.control("resume").0, 200);
-    thread::sleep(Duration::from_millis(1400));
-    assert_eq!(host.status()["model_requests"], 0);
+    while idle_started.elapsed() < Duration::from_secs(31) {
+        thread::sleep(Duration::from_millis(100));
+    }
+    assert_eq!(
+        host.status()["model_requests"],
+        0,
+        "waiting-live source cannot authorize an idle provider call"
+    );
     fs::write(host.root.join("open-live"), "owned fresh live fixture").unwrap();
-    let end = Instant::now() + Duration::from_secs(4);
+    let end = Instant::now() + Duration::from_secs(3);
     while host.status()["model_requests"] == 0 || host.status()["inflight"] != false {
         assert!(Instant::now() < end, "pet did not join fresh room");
         thread::sleep(Duration::from_millis(10));
     }
+    assert!(
+        idle_started.elapsed() >= Duration::from_secs(30),
+        "idle chat bypassed the production floor"
+    );
     fs::remove_file(host.root.join("open-live")).unwrap();
     // The source poll may still hold one previously fresh snapshot for <=1s.
     thread::sleep(Duration::from_millis(1300));
+    assert_eq!(
+        host.request("GET", "/broadcast/status", Value::Null).1["data"]["source_state"],
+        "waiting_live"
+    );
     let after_offline = host.status()["model_requests"].as_u64().unwrap();
     thread::sleep(Duration::from_millis(1400));
     assert_eq!(host.status()["model_requests"], after_offline);
@@ -3108,6 +4902,7 @@ fn pet_autonomous_topics_require_fresh_live_room_and_stop_on_offline() {
 
 #[test]
 fn autonomous_tool_followup_cannot_call_provider_after_source_goes_offline() {
+    // Slow integration: keep the real idle delay before testing source revocation.
     let mut host = Host::new();
     host.fault_worker("public_autonomy_tool");
     let mut profile: Value = serde_json::from_slice(&fs::read(&host.profile).unwrap()).unwrap();
@@ -3119,7 +4914,7 @@ fn autonomous_tool_followup_cannot_call_provider_after_source_goes_offline() {
     host.migrate();
     host.start();
     assert_eq!(host.control("resume").0, 200);
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + Duration::from_secs(35);
     while !host.root.join("close-live").exists()
         || host.request("GET", "/broadcast/status", Value::Null).1["data"]["source_state"]
             != "waiting_live"
@@ -3335,7 +5130,23 @@ fn a_slow_song_receipt_cannot_block_polling_or_other_audience_reactions() {
             "synthetic public arrivals during delayed song receipt",
         )
         .unwrap();
-        let deadline = Instant::now() + Duration::from_secs(3);
+        let arrivals_at = Instant::now();
+        let deadline = arrivals_at + Duration::from_secs(3);
+        loop {
+            let state = host.status();
+            if state["model_requests"] == 2 && state["inflight"] == false && state["pending"] == 0 {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "slow {stage} receipt blocked comments/gifts: {state}"
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(!host.root.join("song-receipt").exists());
+        // Welcomes deliberately collect arrivals for 3s; fast replies above
+        // remain independent of that batch window and the blocked music lane.
+        let deadline = arrivals_at + Duration::from_secs(4);
         loop {
             let state = host.status();
             if state["model_requests"] == 3 && state["inflight"] == false && state["pending"] == 0 {
@@ -3343,15 +5154,31 @@ fn a_slow_song_receipt_cannot_block_polling_or_other_audience_reactions() {
             }
             assert!(
                 Instant::now() < deadline,
-                "slow {stage} receipt blocked audience: {state}"
+                "batched welcome did not finish: {state}"
             );
             thread::sleep(Duration::from_millis(10));
         }
+        assert!(arrivals_at.elapsed() >= Duration::from_secs(3));
+        assert!(!host.root.join("song-receipt").exists());
         let ops = fs::read_to_string(host.root.join("operations")).unwrap();
         assert!(ops.lines().filter(|s| *s == "broadcast.poll").count() >= before + 2);
         assert_eq!(ops.lines().filter(|s| *s == "music.play").count(), 1);
         assert_eq!(ops.lines().filter(|s| *s == "provider.complete").count(), 3);
-        assert_eq!(ops.lines().filter(|s| *s == "speech.gift").count(), 1);
+        assert_eq!(ops.lines().filter(|s| *s == "stage.react").count(), 1);
+        assert_eq!(ops.lines().filter(|s| *s == "speech.gift").count(), 0);
+        let gift_speeches: Vec<Value> = fs::read_to_string(host.root.join("speeches"))
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .filter(|speech: &Value| {
+                speech["text"]
+                    .as_str()
+                    .is_some_and(|text| text.contains("新观众") && text.contains("小心心"))
+            })
+            .collect();
+        assert_eq!(gift_speeches.len(), 1);
+        assert_eq!(gift_speeches[0]["actor"], "pet");
+        assert_eq!(gift_speeches[0]["op"], "speech.priority");
         let feed = host.request("GET", "/broadcast/status", Value::Null).1;
         assert_eq!(feed["data"]["today"]["fish_food"], 1);
         assert_eq!(feed["data"]["today"]["entries"], 1);
@@ -3367,7 +5194,13 @@ fn a_slow_song_receipt_cannot_block_polling_or_other_audience_reactions() {
                 .lines()
                 .filter(|s| *s == "speech.priority")
                 .count()
-                < 4
+                < 5
+            || fs::read_to_string(host.root.join("operations"))
+                .unwrap()
+                .lines()
+                .filter(|s| *s == "music.play")
+                .count()
+                < 2
         {
             assert!(
                 Instant::now() < deadline,
@@ -3498,4 +5331,223 @@ fn a_delayed_song_acknowledgement_is_revoked_by_control_or_offline_without_retry
             host.control("pause");
         }
     }
+}
+
+#[test]
+fn wiki_lookup_is_silent_one_turn_then_only_scoped_reference_informs_a_fresh_frame() {
+    for mode in ["game_reference_current", "game_reference_foreign"] {
+        let mut host = Host::new();
+        host.fault_worker(mode);
+        let mut profile: Value = serde_json::from_slice(&fs::read(&host.profile).unwrap()).unwrap();
+        profile["chatgpt"]["request_limit"] = json!(2);
+        profile["game_agent"] = json!({"autonomy":{"enabled":true,"interval_seconds":1,"goal":"观察眼前并查一条攻略。"}});
+        fs::write(&host.profile, serde_json::to_vec(&profile).unwrap()).unwrap();
+        host.migrate();
+        let original = host.command();
+        let mut command = Command::new(original.get_program());
+        command.args(
+            original
+                .get_args()
+                .filter(|arg| !matches!(arg.to_str(), Some("--mock-provider" | "--no-audio"))),
+        );
+        host.start_command(command);
+        assert_eq!(host.control("resume").0, 200);
+        assert_eq!(
+            host.request("POST", "/game/control", json!({"action":"resume"}))
+                .0,
+            200
+        );
+        let deadline = Instant::now() + Duration::from_secs(8);
+        loop {
+            let ops = fs::read_to_string(host.root.join("operations")).unwrap_or_default();
+            if ops.lines().any(|op| op == "game.move") && host.status()["inflight"] == false {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "wiki host did not reach second fresh plan: {}",
+                host.status()
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
+        host.control("pause");
+        let ops = fs::read_to_string(host.root.join("operations")).unwrap();
+        let operations: Vec<_> = ops.lines().collect();
+        assert_eq!(
+            operations
+                .iter()
+                .filter(|op| **op == "provider.complete")
+                .count(),
+            2
+        );
+        assert_eq!(
+            operations
+                .iter()
+                .filter(|op| **op == "game.observe")
+                .count(),
+            2
+        );
+        assert_eq!(
+            operations.iter().filter(|op| **op == "game.state").count(),
+            2
+        );
+        assert_eq!(
+            operations
+                .iter()
+                .filter(|op| **op == "game.reference.search")
+                .count(),
+            1
+        );
+        assert_eq!(
+            operations.iter().filter(|op| **op == "game.move").count(),
+            1
+        );
+        assert!(
+            !operations.iter().any(|op| matches!(
+                *op,
+                "speech.enqueue"
+                    | "speech.priority"
+                    | "speech.gift"
+                    | "speech.background"
+                    | "speech.synthesize"
+                    | "speech.replay"
+            )),
+            "unexpected public audio: {operations:?}"
+        );
+        let lookup = operations
+            .iter()
+            .position(|op| *op == "game.reference.search")
+            .unwrap();
+        let second_provider = operations
+            .iter()
+            .enumerate()
+            .filter(|(_, op)| **op == "provider.complete")
+            .nth(1)
+            .unwrap()
+            .0;
+        assert!(operations[lookup + 1..second_provider].contains(&"game.observe"));
+        assert!(operations[lookup + 1..second_provider].contains(&"game.state"));
+        let bodies = host.captured_bodies();
+        assert_eq!(bodies.len(), 2);
+        let reference = "REFERENCE_FIXTURE_ONLY_DO_NOT_BROADCAST";
+        assert!(!bodies[0].to_string().contains(reference));
+        let messages = bodies[1]["messages"].as_array().unwrap();
+        assert_eq!(
+            messages.iter().any(|m| m.to_string().contains(reference)),
+            mode == "game_reference_current"
+        );
+        assert!(
+            !messages
+                .iter()
+                .any(|m| m["role"] == "system" && m.to_string().contains(reference))
+        );
+        let db = Connection::open(&host.database).unwrap();
+        let count: i64 = db
+            .query_row(
+                "SELECT COUNT(*) FROM conversation_turns WHERE id>3",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            count, 0,
+            "lookup text and silent game actions must not enter public memory"
+        );
+    }
+}
+
+#[test]
+fn configured_game_stagnation_reads_returned_wiki_title_without_blocking_pet_or_memory() {
+    check_configured_stagnation_recovery("game_progress_flow");
+}
+
+#[test]
+fn configured_game_ignoring_reference_recovers_with_bounded_readonly_lookup_and_pet_keeps_replying()
+{
+    check_configured_stagnation_recovery("game_progress_ignores_reference");
+}
+
+#[test]
+fn configured_game_idle_observation_recovers_with_bounded_readonly_lookup() {
+    check_configured_stagnation_recovery("game_progress_observes_reference");
+}
+
+fn check_configured_stagnation_recovery(mode: &str) {
+    let mut host = Host::new();
+    host.fault_worker(mode);
+    let mut profile: Value = serde_json::from_slice(&fs::read(&host.profile).unwrap()).unwrap();
+    profile["game_agent"] =
+        json!({"autonomy":{"enabled":true,"interval_seconds":1,"goal":"继续经营，卡住查攻略。"}});
+    fs::write(&host.profile, serde_json::to_vec(&profile).unwrap()).unwrap();
+    Connection::open(&host.database).unwrap().execute_batch("CREATE TABLE runtime_records(id INTEGER PRIMARY KEY,kind TEXT NOT NULL,created_at REAL NOT NULL,message TEXT NOT NULL,data TEXT NOT NULL)").unwrap();
+    host.migrate();
+    let original = host.command();
+    let mut command = Command::new(original.get_program());
+    command.args(
+        original
+            .get_args()
+            .filter(|arg| !matches!(arg.to_str(), Some("--mock-provider" | "--no-audio"))),
+    );
+    host.start_command(command);
+    assert_eq!(host.control("resume").0, 200);
+    assert_eq!(
+        host.request("POST", "/game/control", json!({"action":"resume"}))
+            .0,
+        200
+    );
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        let ops = fs::read_to_string(host.root.join("operations")).unwrap_or_default();
+        let operations: Vec<_> = ops.lines().collect();
+        if let Some(read) = operations
+            .iter()
+            .position(|op| *op == "game.reference.read")
+            && operations[read + 1..].contains(&"game.move")
+        {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "stagnation did not recover: {}",
+            host.status()
+        );
+        thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(
+        host.llm("pet", "我今天有点累，想坐一会。", "离线观众").0,
+        200
+    );
+    assert_eq!(host.status()["mode"], "running");
+    assert_eq!(
+        host.status()["provider_failures"],
+        json!({"main":0,"pet":0})
+    );
+    host.control("pause");
+    let ops = fs::read_to_string(host.root.join("operations")).unwrap();
+    assert_eq!(
+        ops.lines()
+            .filter(|op| *op == "game.reference.search")
+            .count(),
+        1
+    );
+    assert_eq!(
+        ops.lines()
+            .filter(|op| *op == "game.reference.read")
+            .count(),
+        1
+    );
+    let bodies = fs::read_to_string(host.root.join("captured_bodies.jsonl")).unwrap();
+    assert!(bodies.contains("SYNTHETIC_PRIVATE_WIKI_REFERENCE"));
+    assert!(bodies.contains("lookup_required") && bodies.contains("recent_actions"));
+    let db = Connection::open(&host.database).unwrap();
+    let originals: i64 = db
+        .query_row(
+            "SELECT count(*) FROM conversation_turns WHERE id<=3",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(originals, 3);
+    let spoken: i64=db.query_row("SELECT count(*) FROM conversation_turns WHERE answer LIKE '%SYNTHETIC_PRIVATE_WIKI_REFERENCE%'",[],|r|r.get(0)).unwrap();
+    assert_eq!(spoken, 0);
 }

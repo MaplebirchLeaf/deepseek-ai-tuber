@@ -176,6 +176,8 @@ class Audio:
             self.only_play_copywriting_thread.start()
 
         Audio.audio_player =  AUDIO_PLAYER(self.config.get("audio_player"))
+        if capability_mode:
+            self._start_pcm_caption_notifications()
 
     def _start_media_thread(self, target, name, daemon=False):
         worker = threading.Thread(target=target, name=name, daemon=daemon or self.capability_mode)
@@ -186,11 +188,69 @@ class Audio:
         stop = getattr(self, '_shutdown', None)
         return stop is not None and stop.is_set()
 
+    def _start_pcm_caption_notifications(self):
+        # One in-flight publication and one replaceable notice per actor. This
+        # lock never surrounds HTTP and is independent of _caption_lock.
+        self._pcm_caption_ready = threading.Condition()
+        self._pcm_caption_pending = {}
+        self._start_media_thread(self._pcm_caption_loop, 'stage-caption', daemon=True)
+
+    def _stop_pcm_caption_notifications(self):
+        ready = getattr(self, '_pcm_caption_ready', None)
+        if ready is not None:
+            with ready:
+                self._pcm_caption_pending.clear()
+                ready.notify_all()
+
+    def _queue_pcm_caption(self, text, message, generation, playback_id, stream):
+        ready = getattr(self, '_pcm_caption_ready', None)
+        if ready is None:
+            return False
+        with ready:
+            if self._closing():
+                return False
+            actor = message.get('speaker', 'main')
+            if actor not in ('main', 'pet'):
+                return False
+            self._pcm_caption_pending[actor] = (text, dict(message), generation, playback_id, stream)
+            ready.notify()
+        return True
+
+    def _pcm_caption_loop(self):
+        while True:
+            with self._pcm_caption_ready:
+                while not self._pcm_caption_pending and not self._closing():
+                    self._pcm_caption_ready.wait()
+                if self._closing():
+                    self._pcm_caption_pending.clear()
+                    return
+                actor = next(iter(self._pcm_caption_pending))
+                notice = self._pcm_caption_pending.pop(actor)
+            try:
+                self._publish_pcm_caption_notification(notice)
+            except Exception:
+                logger.warning('PCM caption notification failed; speech continues.')
+            finally:
+                notice = None  # Do not retain a finished source while idle.
+
+    def _publish_pcm_caption_notification(self, notice):
+        text, message, generation, playback_id, stream = notice
+        with self._caption_lock:
+            if (self._closing() or generation != self._caption_generation
+                    or not getattr(stream, '_pcm_active', False)
+                    or getattr(stream, 'playback_id', None) != playback_id
+                    or type(playback_id) is not str or not re.fullmatch('[a-f0-9]{32}', playback_id)
+                    or not self.game_message_is_current(message)
+                    or not self.runtime_message_is_current(message, playback=True)):
+                return
+            self._publish_caption(text, message, generation, playback_id)
+
     def close(self, timeout=1.0):
         """Bounded shutdown for the separately owned capability process only."""
         if not getattr(self, 'capability_mode', False):
             raise RuntimeError('close requires capability_mode')
         self._shutdown.set()
+        self._stop_pcm_caption_notifications()
         self.emergency_stop()
         for condition in (Audio.message_queue_not_empty, Audio.voice_tmp_path_queue_not_empty, Audio.song_queue_cond):
             with condition:
@@ -219,6 +279,7 @@ class Audio:
             Audio.voice_tmp_path_queue[:] = [item for item in Audio.voice_tmp_path_queue if item.get('type') == 'song']
 
     def emergency_stop(self):
+        self._stop_pcm_caption_notifications()
         try:
             import pygame
             if pygame.mixer.get_init():
@@ -241,7 +302,7 @@ class Audio:
         # so an already-sent caption finishes before the final empty state.
         with self._caption_lock:
             self._caption_generation += 1
-            self._publish_caption('')
+            self._publish_caption('', clear_all=True)
 
     def _broadcast_text_allowed(self, text):
         guard = getattr(self, 'broadcast_guard', None)
@@ -261,7 +322,7 @@ class Audio:
             texts = [message.get('content', '')]
         return all(self._broadcast_text_allowed(text) for text in texts)
 
-    def _publish_caption(self, text, message=None, generation=None, playback_id=None):
+    def _publish_caption(self, text, message=None, generation=None, playback_id=None, *, clear_all=False):
         """Publish or erase through the original file and stage endpoints."""
         with self._caption_lock:
             if generation is not None and generation != self._caption_generation:
@@ -291,6 +352,10 @@ class Audio:
             if config.get('web_captions_printer', 'enable'):
                 try:
                     payload = {'content': text, 'speaker': (message or {}).get('speaker', 'main')}
+                    self._caption_order = max(getattr(self, '_caption_order', 0) + 1, time.monotonic_ns())
+                    payload['order'] = self._caption_order
+                    if clear_all:
+                        payload['clear_all'] = 1
                     if text and playback_id is not None:
                         payload['playback_id'] = playback_id
                     result = self.common.notify_stage(config.get('web_captions_printer', 'api_ip_port'),
@@ -303,14 +368,16 @@ class Audio:
             elif text and message is not None and 'stage_gesture' in message:
                 # One gift utterance, one automatic gesture, only on publication.
                 gesture = message.pop('stage_gesture')
+                speaker = message.get('speaker', 'main')
                 runtime = getattr(self, 'runtime_control', None)
                 if (gesture in ('nod', 'look', 'tilt', 'bounce')
+                        and speaker in ('main', 'pet')
                         and (config.get('stage') or {}).get('reactions', True)
                         and config.get('web_captions_printer', 'enable')
                         and (runtime is None or runtime.accepts(message.get('runtime_epoch')))):
                     try:
                         self.common.notify_stage(config.get('web_captions_printer', 'api_ip_port'),
-                            '/effect', {'name': f'gift:gesture:{gesture}', 'actor': 'both'})
+                            '/effect', {'name': f'gift:gesture:{gesture}', 'actor': speaker})
                     except Exception:
                         logger.debug('Gift gesture unavailable; speech continues.')
             return success
@@ -1846,10 +1913,13 @@ class Audio:
                                 if runtime is None:
                                     action(); return True
                                 return runtime.guard_playback(data_json.get('runtime_playback_epoch'), action)
+                        def pcm_started(text=caption_text, message=data_json,
+                                        generation=caption_generation, playing=stream):
+                            self._queue_pcm_caption(text, message, generation,
+                                                    playing.playback_id, playing)
                         result = stream.play_pcm_stream(source,
                             lambda: not self._closing() and self.runtime_message_is_current(data_json, playback=True),
-                            start_pcm, lambda: self._publish_caption(caption_text, data_json, caption_generation,
-                                                                   getattr(stream, 'playback_id', None)))
+                            start_pcm, pcm_started)
                         logger.info('speech_pcm_finished actor={} started={} underruns={} first_pcm_ms={}',
                             data_json.get('speaker', 'main'), result['started'], result['underruns'], result.get('first_pcm_ms'))
                         await self.send_audio_play_info_to_callback()

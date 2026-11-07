@@ -9,6 +9,7 @@ type Pose = Offsets & {angleZ:number; angleY:number; bodyZ:number; eyeX:number};
 type Curve = [number, number][];
 interface Gesture {duration:number; curves:Partial<Record<PoseParameter, Curve>>}
 interface PerformancePreset {expression:string; motion?:string; gesture:GestureName}
+interface ReactionPreset {expressions:string[]; motion?:string}
 interface StageState {thinking?:boolean; thinking_actor?:Actor; thinking_order?:string}
 interface LipState {playing?:boolean; speaker?:Actor}
 interface StagePerformanceAPI {
@@ -17,6 +18,7 @@ interface StagePerformanceAPI {
   pose(role:Activity, actor:Actor, t:number, amplitude:number):Pose;
   gesture(name:string, seconds:number):Offsets;
   preset(model:string, mood:string):PerformancePreset | null;
+  reaction(model:string, gesture:string):ReactionPreset | null;
   api:string;
 }
 interface Window {StagePerformance:StagePerformanceAPI}
@@ -42,6 +44,20 @@ interface Window {StagePerformance:StagePerformanceAPI}
       happy:{expression:'开心兴奋',gesture:'bounce'},
       confused:{expression:'问号',gesture:'tilt'},
       sad:{expression:'悲伤',gesture:'recoil'},
+    },
+  };
+  const reactions:Record<string, Record<string, ReactionPreset | undefined> | undefined> = {
+    DeepSeekChan: {
+      nod:{expressions:['脸红']},
+      look:{expressions:['爱心眼']},
+      tilt:{expressions:['兔牙']},
+      bounce:{expressions:['＞＜'],motion:'默认手切举手'},
+    },
+    DSWhale: {
+      nod:{expressions:['脸红','冒爱心']},
+      look:{expressions:['星星眼','情绪花花']},
+      tilt:{expressions:['开心兴奋']},
+      bounce:{expressions:['星星眼','情绪花花','双手比耶']},
     },
   };
 
@@ -102,6 +118,7 @@ interface Window {StagePerformance:StagePerformanceAPI}
   window.StagePerformance = {
     activity, emotion, pose, gesture,
     preset:(model,mood)=>presets[model]?.[mood] || null,
+    reaction:(model,name)=>reactions[model]?.[name] || null,
     api:`http://127.0.0.1:${/^\d{1,5}$/.test(port || '') && portNumber>0 && portNumber<=65535 ? portNumber : 5500}`,
   };
 })();

@@ -71,16 +71,19 @@ def message(audio):
         runtime_epoch=r.epoch, runtime_playback_epoch=r.playback_epoch, runtime_sound_epoch=r.sound_epoch)
 
 
-def test_gesture_waits_for_caption_and_only_publishes_once(audio):
+@pytest.mark.parametrize('speaker',[None,'main','pet'])
+def test_gesture_waits_for_caption_and_only_publishes_once_on_its_speaker(audio,speaker):
     queued = build_playback(message(audio), '/tmp/fixture.wav')
+    if speaker is None:queued.pop('speaker')
+    else:queued['speaker']=speaker
     assert queued['stage_gesture'] == 'nod' and not audio.published
     assert audio._publish_caption(queued['content'], queued, 0)
     assert audio._publish_caption(queued['content'], queued, 0)
     effects = [data for path,data in audio.published if path == '/effect']
-    assert effects == [{'name':'gift:gesture:nod','actor':'both'}]
+    assert effects == [{'name':'gift:gesture:nod','actor':speaker or 'main'}]
 
 
-@pytest.mark.parametrize('reason', ['private', 'paused', 'expired_generation', 'disabled', 'invalid'])
+@pytest.mark.parametrize('reason', ['private', 'paused', 'expired_generation', 'disabled', 'invalid', 'invalid_actor'])
 def test_late_private_disabled_or_invalid_gift_never_animates(audio, reason):
     queued = build_playback(message(audio), '/tmp/fixture.wav')
     if reason == 'private': queued['content'] = 'PRIVATE'
@@ -89,6 +92,7 @@ def test_late_private_disabled_or_invalid_gift_never_animates(audio, reason):
     elif reason == 'expired_generation': audio._caption_generation = 1
     elif reason == 'disabled': audio.config.config['stage']['reactions'] = False
     elif reason == 'invalid': queued['stage_gesture'] = 'evil:arbitrary'
+    elif reason == 'invalid_actor': queued['speaker'] = 'both'
     audio._publish_caption(queued['content'], queued, 0)
     assert not any(path == '/effect' for path,_ in audio.published)
 

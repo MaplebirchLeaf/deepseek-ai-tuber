@@ -65,6 +65,21 @@ def merge_saved(old, incoming):
     return deepcopy(incoming)
 
 
+def _provider_url(value):
+    try:
+        if not isinstance(value, str) or not value.strip() or len(value) > 2048 or value != value.strip():
+            raise ValueError
+        url = urlsplit(value)
+        if (url.scheme not in ('http', 'https') or not url.hostname or url.username or url.password
+                or (url.scheme == 'http' and url.hostname not in ('127.0.0.1', 'localhost', '::1'))
+                or url.query or url.fragment
+                or any(char.isspace() or ord(char) < 32 or ord(char) == 127 for char in value)):
+            raise ValueError
+        _ = url.port
+    except (TypeError, ValueError):
+        raise ValueError('模型接口地址须为不含凭据、查询参数的 HTTPS 地址；HTTP 仅允许本机。') from None
+
+
 def validate(config):
     if not isinstance(config, dict):
         raise ValueError('配置必须是 JSON 对象。')
@@ -144,14 +159,20 @@ def validate(config):
     if 'api' in values and not isinstance(values['api'], str):
         raise ValueError('模型接口地址必须是文本。')
     if values.get('api'):
-        try:
-            url = urlsplit(values['api'])
-            if (url.scheme not in ('http', 'https') or not url.hostname or url.username or url.password
-                    or (url.scheme == 'http' and url.hostname not in ('127.0.0.1', 'localhost', '::1'))
-                    or url.query or url.fragment):
-                raise ValueError
-        except (TypeError, ValueError):
-            raise ValueError('模型接口地址须为不含凭据、查询参数的 HTTP(S) 地址。') from None
+        _provider_url(values['api'])
+    backup = config.get('llm_failover', {})
+    if (not isinstance(backup, dict) or backup.keys() - {'mode', 'api', 'api_key', 'model'}
+            or backup.get('mode', 'off') not in ('off', 'auto', 'backup')):
+        raise ValueError('模型备用模式须为 off、auto 或 backup。')
+    if 'api' in backup:
+        _provider_url(backup['api'])
+    if 'model' in backup and (not isinstance(backup['model'], str) or not backup['model'].strip()
+                              or len(backup['model']) > 160
+                              or any(ord(char) < 32 or ord(char) == 127 for char in backup['model'])):
+        raise ValueError('备用模型 ID 须为非空文本，最多 160 字符且不含控制字符。')
+    if 'api_key' in backup and (not isinstance(backup['api_key'], str) or len(backup['api_key']) > 8192
+                              or any(ord(char) < 32 or ord(char) == 127 for char in backup['api_key'])):
+        raise ValueError('备用模型密钥须为文本，最多 8192 字符且不含控制字符。')
     webui = config.get('webui') or {}
     if not isinstance(webui, dict):
         raise ValueError('管理界面配置必须是对象。')

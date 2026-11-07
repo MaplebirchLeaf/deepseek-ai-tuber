@@ -42,7 +42,17 @@ func Environment(root, config string) []string {
 		paths += string(os.PathListSeparator) + existing
 	}
 	noProxy := os.Getenv("NO_PROXY") + ",127.0.0.1,localhost,::1"
-	return []string{"LUNA_CONFIG_PATH=" + config, "LUNA_LINUX_LIPSYNC=1", "PYTHONPATH=" + paths, "NO_PROXY=" + noProxy, "no_proxy=" + noProxy}
+	environment := []string{"LUNA_CONFIG_PATH=" + config, "LUNA_LINUX_LIPSYNC=1", "PYTHONPATH=" + paths, "NO_PROXY=" + noProxy, "no_proxy=" + noProxy}
+	signals := os.Getenv("LUNA_STAGE_SIGNAL_DIR")
+	if signals == "" {
+		if state, err := StateDirectory(root); err == nil {
+			signals = filepath.Join(state, "stage-signals")
+		}
+	}
+	if signals != "" {
+		environment = append(environment, "LUNA_STAGE_SIGNAL_DIR="+signals)
+	}
+	return environment
 }
 
 func syncAudioEnvironment() error {

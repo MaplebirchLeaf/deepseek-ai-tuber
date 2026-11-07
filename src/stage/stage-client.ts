@@ -3,7 +3,7 @@
   if (window.StageClient) return;
   const listeners=new Set<(value:StageSnapshot)=>void>();
   const musicListeners=new Set<(value:StageMusic|null)=>void>();
-  const mouthListeners=new Set<(value:StageMouth|null)=>void>();
+  const mouthListeners=new Map<(value:StageMouth|null)=>void,Actor|undefined>();
   const seen=new Set<string>();
   let running=false, generation=0, delay=250, timer:number|undefined, musicTimer:number|undefined;
   let request:AbortController|undefined, musicRequest:AbortController|undefined;
@@ -26,6 +26,11 @@
   const thinkingOrder=(value:unknown):string|undefined => typeof value==='string'
     && /^(0|[1-9][0-9]{0,19})$/.test(value) && BigInt(value)<=18446744073709551615n ? value : undefined;
   const fresh=(at:number):boolean => Date.now()/1000-at>=-2 && Date.now()/1000-at<12;
+  function caption(data:Record<string,unknown>,speaker:Actor=actor(data.speaker)):StageCaption {
+    return {id:typeof data.id==='string' ? data.id.slice(0,80) : number(data.id),
+      at:number(data.at),text:Array.from(text(data.text,2000)).slice(0,1000).join(''),speaker,
+      playback_id:playbackId(data.playback_id),order:thinkingOrder(data.order)};
+  }
   function normalize(raw:unknown):StageState {
     const data=record(raw);
     if (!raw || typeof raw!=='object' || Array.isArray(raw)) throw new Error('Invalid stage state');
@@ -38,12 +43,17 @@
       interactions.push({id,at,kind,username:text(item.username,24),text:text(item.text,160)});
     }
     interactions.sort((a,b)=>a.at-b.at || a.id-b.id);
-    return {id:typeof data.id==='string' ? data.id.slice(0,80) : number(data.id),
-      at:number(data.at), text:text(data.text), speaker:actor(data.speaker),playback_id:playbackId(data.playback_id),
+    const captions:Partial<Record<Actor,StageCaption>>={};
+    if (data.captions!==undefined) for (const who of ['main','pet'] as Actor[]) {
+      const entry=record(record(data.captions)[who]);
+      if (Object.keys(entry).length && entry.speaker===who) captions[who]=caption(entry,who);
+    }
+    return {...caption(data),...(data.captions!==undefined ? {captions} : {}),
       thinking:data.thinking===true, thinking_actor:actor(data.thinking_actor),
       thinking_order:thinkingOrder(data.thinking_order),
       effect:text(data.effect,96), effect_seq:number(data.effect_seq), effect_at:number(data.effect_at),
-      effect_actor:data.effect_actor==='both' ? 'both' : actor(data.effect_actor), interactions};
+      effect_actor:data.effect_actor==='both' ? 'both' : actor(data.effect_actor),
+      effect_expires_at_ms:data.effect_expires_at_ms==null ? undefined : number(data.effect_expires_at_ms), interactions};
   }
   function broadcast(value:StageSnapshot):void {
     latest=value;
@@ -73,8 +83,11 @@
     while (seen.size>128) seen.delete(seen.keys().next().value as string);
     let effect:StageEffect|null=null;
     const effectKey=`${state.effect_seq}:${state.effect_at}`;
-    if (!baseline && effectKey!==lastEffect && (state.effect_seq || 0)>0 && fresh(state.effect_at || 0)) {
-      effect={name:state.effect || '',seq:state.effect_seq || 0,at:state.effect_at || 0,actor:state.effect_actor || 'both'};
+    const expires=state.effect_expires_at_ms;
+    if (!baseline && effectKey!==lastEffect && (state.effect_seq || 0)>0 && fresh(state.effect_at || 0)
+        && (expires===undefined || Number.isSafeInteger(expires) && expires>Date.now() && expires-Date.now()<=2000)) {
+      effect={name:state.effect || '',seq:state.effect_seq || 0,at:state.effect_at || 0,
+        actor:state.effect_actor || 'both',expires_at_ms:expires};
     }
     lastEffect=effectKey; baseline=false;
     broadcast({state,connected:true,interactions,effect});
@@ -144,15 +157,26 @@
       if (!response.ok) throw new Error('Mouth offline');
       const data=record(await response.json());
       if (!running || own!==generation || cycle!==mouthCycle) return;
-      mouth={updated_at:number(data.updated_at),peak:Math.max(0,Math.min(1,number(data.peak))),
-        source_pid:number(data.source_pid),session_count:number(data.session_count),speaker:actor(data.speaker),playback_id:playbackId(data.playback_id)};
+      const sample=(item:Record<string,unknown>):StageMouth=>({updated_at:number(item.updated_at),peak:Math.max(0,Math.min(1,number(item.peak))),
+        source_pid:number(item.source_pid),session_count:number(item.session_count),speaker:actor(item.speaker),playback_id:playbackId(item.playback_id)});
+      mouth=sample(data);
+      if (data.actors!==undefined) {
+        mouth.actors={};
+        for (const who of ['main','pet'] as Actor[]) {
+          const entry=record(record(data.actors)[who]);
+          if (Object.keys(entry).length && entry.speaker===who) mouth.actors[who]=sample(entry);
+        }
+      }
       mouthSuccesses++; mouthDelay=65;
     } catch {mouthDelay=Math.min(2000,Math.max(130,mouthDelay*2));}
     finally {
       clearTimeout(timeout);
       if (mouthRequest===controller) mouthRequest=undefined;
       if (running && own===generation && cycle===mouthCycle && mouthListeners.size) {
-        for (const listener of mouthListeners) {try {listener(mouth);} catch {console.error('口型状态更新失败');}}
+        for (const [listener,who] of mouthListeners) {
+          const selected=who ? mouth?.actors ? mouth.actors[who] || null : mouth?.speaker===who ? mouth : null : mouth;
+          try {listener(selected);} catch {console.error('口型状态更新失败');}
+        }
         mouthTimer=window.setTimeout(()=>void pollMouth(own,cycle),mouthDelay);
       }
     }
@@ -181,9 +205,9 @@
       if (running && first) void pollMusic(generation); else start();
       return ()=>{musicListeners.delete(listener); if (!listeners.size && !musicListeners.size && !mouthListeners.size) stop();};
     },
-    subscribeMouth(listener:(value:StageMouth|null)=>void) {
+    subscribeMouth(listener:(value:StageMouth|null)=>void,actor?:Actor) {
       const first=!mouthListeners.size;
-      mouthListeners.add(listener);
+      mouthListeners.set(listener,actor);
       if (running && first) {mouthCycle++; void pollMouth(generation,mouthCycle);} else start();
       return ()=>{
         mouthListeners.delete(listener);

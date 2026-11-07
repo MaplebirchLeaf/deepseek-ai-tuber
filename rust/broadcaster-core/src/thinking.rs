@@ -204,7 +204,7 @@ pub fn recoverable_initial_invalid_tool_reply(
     response: &Value,
 ) -> bool {
     if request.id.round() != 0
-        || !request.music_tools
+        || !(request.music_tools || request.stage_tools)
         || error != ThinkingError::Codec(CodecError::InvalidToolCall)
     {
         return false;
@@ -280,7 +280,14 @@ pub fn recoverable_initial_invalid_tool_reply(
         "message":{"role":"assistant","content":null,"tool_calls":[{"id":"discard-only",
             "type":"function","function":{"name":name,"arguments":arguments}}]}}]});
     matches!(completion::parse_completion(&projection), Ok(ModelReply::Tool(call))
-        if request.music_actions.contains(&call.action().tool()))
+        if tool_allowed(call.action(), request.music_tools, &request.music_actions, request.stage_tools))
+}
+
+fn tool_allowed(action: &MusicAction, music: bool, actions: &[MusicTool], stage: bool) -> bool {
+    match action.music_tool() {
+        Some(tool) => music && actions.contains(&tool),
+        None => stage,
+    }
 }
 
 impl fmt::Display for ThinkingError {
@@ -305,6 +312,7 @@ struct Pending {
     id: RequestId,
     tools: bool,
     actions: Vec<MusicTool>,
+    stage: bool,
 }
 
 pub struct ThinkingSession {
@@ -474,6 +482,7 @@ impl ThinkingSession {
             id: request.id,
             tools: request.music_tools,
             actions: request.music_actions.clone(),
+            stage: request.stage_tools,
         });
         Ok(body)
     }
@@ -609,7 +618,12 @@ impl ThinkingSession {
         let ModelReply::Tool(call) = &reply else {
             return Err(CodecError::InvalidToolCall.into());
         };
-        if !pending.tools || !pending.actions.contains(&call.action().tool()) {
+        if !tool_allowed(
+            call.action(),
+            pending.tools,
+            &pending.actions,
+            pending.stage,
+        ) {
             return Err(ThinkingError::UnauthorizedTool);
         }
         if self.traces.iter().any(|trace| trace.id == call.id()) {

@@ -13,21 +13,15 @@
     stage.appendChild(layer);
     const bubble = document.createElement("div");
     bubble.className = "so-bubble";
-    const mind = document.createElement("span");
-    mind.className = "so-mind";
-    mind.textContent = "\uD83D\uDCAD";
-    const bubbleText = document.createElement("span");
-    bubbleText.className = "so-text";
     const dots = document.createElement("span");
     dots.className = "so-dots";
     for (let i = 0;i < 3; i++)
       dots.appendChild(document.createElement("i"));
-    bubble.append(mind, bubbleText, dots);
+    bubble.appendChild(dots);
     layer.appendChild(bubble);
-    const texts = ["让我想想…", "嗯，我琢磨一下", "这个问题有点意思", "等一下，有点思路了"];
     const emoji = ["\uD83D\uDC4F", "✨", "\uD83D\uDC99", "\uD83D\uDC1F"];
     const effects = new Map;
-    let thinkingActor = "main", thinking = false, stopped = false;
+    let thinkingActor = "main", stopped = false;
     function visible(actor) {
       return stageElement.dataset.cast === "both" || stageElement.dataset.cast === actor;
     }
@@ -45,9 +39,6 @@
       bubble.style.top = `${Math.round(clamp((r.top - s.top + r.height * 0.02) / k, bubble.offsetHeight || 80, stageElement.offsetHeight))}px`;
     }
     function setThinking(on) {
-      if (on && !thinking)
-        bubbleText.textContent = texts[Math.floor(Math.random() * texts.length)];
-      thinking = on;
       bubble.classList.toggle("on", on);
       if (on)
         place();
@@ -76,6 +67,8 @@
       } catch {}
     }
     function playEffect(effect) {
+      if (effect.expires_at_ms !== undefined && effect.expires_at_ms <= Date.now())
+        return;
       if (window.matchMedia?.("(prefers-reduced-motion: reduce)").matches)
         return;
       const actors = (effect.actor === "both" ? ["main", "pet"] : [effect.actor]).filter(visible);

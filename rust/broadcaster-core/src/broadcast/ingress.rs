@@ -217,6 +217,7 @@ impl FeedBatch {
     }
 }
 
+#[derive(Clone)]
 pub struct AcceptedInteraction {
     pub kind: InteractionKind,
     pub username: String,

@@ -2,9 +2,154 @@ const {test}=require('node:test');
 const assert=require('node:assert/strict');
 const {harness,flush}=require('./stage-harness.cjs');
 const item=(h,id,kind,username,text='')=>({id,at:h.clock.now/1000,kind,username,text});
-const captionPages=box=>box.writes.filter((text,index)=>text && !box.writes[index+1]?.startsWith(text));
+const captionPages=box=>box.writes.filter(Boolean);
 const playA='a'.repeat(32),playB='b'.repeat(32);
 const mouth=(h,id,active,extra={})=>({updated_at:h.clock.now/1000,source_pid:8,session_count:active,peak:0,speaker:'pet',playback_id:id,...extra});
+
+test('caption page appears immediately with its actor and an unobtrusive page position',()=>{
+  const h=harness({dom:true});h.nodes.get('stage').dataset.layout='clean-landscape';h.run('stage-captions');
+  h.emit({captions:{pet:{id:1,at:h.clock.now/1000,text:'乙，我听见啦。',speaker:'pet'}}});
+  const box=h.nodes.get('stage-caption-pet');
+  assert.equal(box.textContent,'乙，我听见啦。');assert.equal(box.dataset.actor,'pet');
+  assert.equal(box.dataset.speaker,'小鲸鱼');assert.equal(box.dataset.page,'');
+  h.event('pagehide');
+});
+
+test('measured dual caption pages fit two real font lines without dropping wide letters or Unicode',async()=>{
+  const h=harness({dom:true});h.nodes.get('stage').dataset.layout='clean-landscape';
+  const measure=text=>Array.from(text).reduce((sum,char)=>sum+(/[\u0000-\u007f]/.test(char)?(char==='W'?29:14):28),0);
+  const create=h.scope.document.createElement;
+  h.scope.document.createElement=tag=>{const node=create(tag);if(tag==='canvas')node.getContext=()=>({measureText:text=>({width:measure(text)})});return node;};
+  h.scope.getComputedStyle=()=>({width:'588px',paddingLeft:'18px',paddingRight:'18px',borderLeftWidth:'2px',borderRightWidth:'2px',
+    font:'500 28px sans-serif',letterSpacing:'.3px'});
+  h.run('stage-captions');
+  const text='甲，你刚才说的细节我都听见了。这一局差点就过了，不过我们已经找到诀窍。WWWW WWWW WWWW WWWW，接下来换我接着讲。\n'
+    +'欢迎回来🐟，坐一会儿也好；今天这段路，我们慢慢走完。';
+  h.emit({captions:{main:{id:1,at:h.clock.now/1000,text,speaker:'main'}}});
+  const box=h.nodes.get('stage-caption');assert.match(box.dataset.page,/^1\s*\/\s*[2-9]/);
+  assert.ok(box.textContent.endsWith('这一局差点就过了，'));
+  await h.clock.advance(60000);
+  const pages=box.writes.filter(Boolean);
+  assert.equal(pages.join('').replace(/\n/g,''),text.replace(/\n/g,''));
+  for(const page of pages) {
+    const lines=page.split('\n');assert.ok(lines.length<=2);
+    assert.ok(lines.every(line=>measure(line)+Array.from(line).length*.3<=548));
+    assert.ok(!/[A-Za-z]\n[A-Za-z]/.test(page));
+  }
+  assert.equal(box.dataset.page,'');h.event('pagehide');
+});
+
+test('new playback replaces every old page callback while retaining the complete new reply and tail',async()=>{
+  const h=harness({dom:true});h.run('stage-captions');
+  h.emit({id:1,at:h.clock.now/1000,text:'这是一段还没有显示完毕的旧回复。接下来这些旧字不应闯进新的台词。',speaker:'pet',playback_id:playA});
+  h.emitMouth(mouth(h,playA,1));await h.clock.advance(500);
+  const box=h.nodes.get('stage-caption'),from=box.writes.length;
+  const text='乙，你的新问题我已经听见了。这里先接住你的话，再慢慢说完这一句。';
+  h.emit({id:2,at:h.clock.now/1000,text,speaker:'pet',playback_id:playB});
+  for(let n=0;n<15;n++){h.emitMouth(mouth(h,playB,1));await h.clock.advance(1000);}
+  assert.equal(box.writes.slice(from).filter(Boolean).join('').replace(/\n/g,''),text);
+  assert.equal(box.hidden,false);assert.equal(h.scope.__stageCaption.playback_id,playB);
+  h.emitMouth(mouth(h,playA,0,{updated_at:(h.clock.now-1000)/1000}));assert.equal(box.hidden,false);
+  h.emitMouth(mouth(h,playB,0));await h.clock.advance(1799);assert.equal(box.hidden,false);
+  await h.clock.advance(1);assert.equal(box.hidden,true);assert.equal(box.dataset.page,'');h.event('pagehide');
+});
+
+test('dual captions coexist and one actor ending cannot hide the other playback',async()=>{
+  const h=harness({dom:true});h.nodes.get('stage').dataset.layout='clean-landscape';h.run('stage-captions');
+  const captions={main:{id:1,at:h.clock.now/1000,text:'大鲸鱼接住甲的话。',speaker:'main',playback_id:playA,order:'10'},
+    pet:{id:2,at:h.clock.now/1000,text:'小鲸鱼正在回应乙。',speaker:'pet',playback_id:playB,order:'11'}};
+  const tick=(main=1,pet=1)=>h.emitMouth({...mouth(h,playB,pet),actors:{
+    main:mouth(h,playA,main,{speaker:'main'}),pet:mouth(h,playB,pet)}});
+  h.emit({...captions.pet,captions});tick();
+  for(let i=0;i<3;i++){await h.clock.advance(1000);tick();}
+  const a=h.nodes.get('stage-caption'),b=h.nodes.get('stage-caption-pet');
+  assert.equal(a.textContent,'大鲸鱼接住甲的话。');assert.equal(b.textContent,'小鲸鱼正在回应乙。');
+  assert.equal(a.hidden,false);assert.equal(b.hidden,false);
+  tick(0,1);await h.clock.advance(1000);tick(0,1);await h.clock.advance(800);
+  assert.equal(a.hidden,true);assert.equal(b.hidden,false);
+  captions.main={id:3,at:h.clock.now/1000,text:'',speaker:'main',order:'20'};h.emit({captions});
+  assert.equal(b.hidden,false);h.event('pagehide');assert.equal(b.hidden,true);
+});
+
+test('sequential voices can leave main tail caption visible beside the new pet caption',async()=>{
+  const h=harness({dom:true});h.run('stage-captions');
+  const main={id:1,at:h.clock.now/1000,text:'甲，我听见啦。',speaker:'main',playback_id:playA,order:'10'};
+  h.emit({captions:{main}});h.emitMouth(mouth(h,playA,1,{speaker:'main'}));await h.clock.advance(1000);
+  h.emitMouth(mouth(h,playA,0,{speaker:'main'}));await h.clock.advance(200);
+  const pet={id:2,at:h.clock.now/1000,text:'乙，接着说呀。',speaker:'pet',playback_id:playB,order:'11'};
+  h.emit({captions:{main,pet}});
+  const tick=()=>h.emitMouth({...mouth(h,playB,1),actors:{main:mouth(h,playA,0,{speaker:'main'}),pet:mouth(h,playB,1)}});
+  tick();await h.clock.advance(500);tick();
+  const a=h.nodes.get('stage-caption'),b=h.nodes.get('stage-caption-pet');
+  assert.equal(a.textContent,main.text);assert.equal(b.textContent,pet.text);
+  assert.equal(a.hidden,false);assert.equal(b.hidden,false);
+  await h.clock.advance(1099);assert.equal(a.hidden,false);
+  await h.clock.advance(1);assert.equal(a.hidden,true);assert.equal(b.hidden,false);h.event('pagehide');
+});
+
+test('dual clears, disconnect and page lifecycle cannot replay stale actor captions',async()=>{
+  const h=harness({dom:true});h.run('stage-captions');
+  const captions={main:{id:1,at:h.clock.now/1000,text:'甲的旧台词',speaker:'main',order:'10'},
+    pet:{id:2,at:h.clock.now/1000,text:'乙的旧台词',speaker:'pet',order:'11'}};
+  h.emit({captions});await h.clock.advance(500);
+  const a=h.nodes.get('stage-caption'),b=h.nodes.get('stage-caption-pet');
+  assert.equal(a.hidden,false);assert.equal(b.hidden,false);
+  h.emit({captions},[],null,false);assert.equal(a.hidden,true);assert.equal(b.hidden,true);
+  h.emit({captions});await h.clock.advance(2000);assert.equal(a.hidden,true);assert.equal(b.hidden,true);
+  const clear={main:{id:3,at:h.clock.now/1000,text:'',speaker:'main',order:'20'},
+    pet:{id:3,at:h.clock.now/1000,text:'',speaker:'pet',order:'20'}};
+  h.emit({captions:clear});h.emit({captions});assert.equal(a.hidden,true);assert.equal(b.hidden,true);
+  h.event('pagehide');h.event('pageshow');h.emit({captions:clear});h.emit({captions});
+  await h.clock.advance(2000);assert.equal(a.hidden,true);assert.equal(b.hidden,true);
+  h.emit({captions:{pet:{id:4,at:h.clock.now/1000,text:'新回复',speaker:'pet',order:'21'}}});
+  await h.clock.advance(500);assert.equal(a.hidden,true);assert.equal(b.textContent,'新回复');
+  h.event('pagehide');
+});
+
+test('narrow dual caption pages retain punctuation with its phrase',async()=>{
+  const h=harness({dom:true});h.nodes.get('stage').dataset.layout='clean-landscape';h.run('stage-captions');
+  h.emit({captions:{main:{id:1,at:h.clock.now/1000,text:'甲，你刚才说的那段我听见了。',speaker:'main'}}});
+  await h.clock.advance(1500);
+  assert.equal(h.nodes.get('stage-caption').textContent,'甲，你刚才说的那段我听见了。');h.event('pagehide');
+});
+
+test('legacy pet watermark cannot reject the independent main slot during dual migration',async()=>{
+  const h=harness({dom:true});h.run('stage-captions');
+  const main={id:1,at:h.clock.now/1000-.1,text:'主角色仍在说话',speaker:'main',order:'10'},
+    pet={id:2,at:h.clock.now/1000,text:'副角色的独立回复',speaker:'pet',order:'11'};
+  h.emit(pet);await h.clock.advance(200);
+  h.emit({...pet,captions:{main,pet}});await h.clock.advance(800);
+  assert.equal(h.nodes.get('stage-caption').textContent,main.text);
+  assert.equal(h.nodes.get('stage-caption-pet').textContent,pet.text);
+  assert.equal(h.nodes.get('stage-caption').hidden,false);assert.equal(h.nodes.get('stage-caption-pet').hidden,false);
+  h.event('pagehide');h.event('pageshow');h.emit({captions:{main,pet}});await h.clock.advance(1000);
+  assert.equal(h.nodes.get('stage-caption').hidden,true);assert.equal(h.nodes.get('stage-caption-pet').hidden,true);
+});
+
+test('dual migration does not replay a legacy pet caption that already expired',async()=>{
+  const h=harness({dom:true});h.run('stage-captions');
+  const pet={id:1,at:h.clock.now/1000,text:'已经播完的旧句',speaker:'pet',order:'10'};
+  h.emit(pet);await h.clock.advance(9000);assert.equal(h.nodes.get('stage-caption').hidden,true);
+  const main={id:2,at:h.clock.now/1000,text:'主角色新回复',speaker:'main',order:'11'};
+  h.emit({captions:{main,pet}});await h.clock.advance(1000);
+  assert.equal(h.nodes.get('stage-caption').textContent,main.text);
+  assert.equal(h.nodes.get('stage-caption-pet').hidden,true);h.event('pagehide');
+});
+
+test('legacy fallback after dual negotiation retains actor slots and clears both on disconnect',async()=>{
+  const h=harness({dom:true});h.run('stage-captions');
+  const captions={main:{id:1,at:h.clock.now/1000,text:'主角色当前台词',speaker:'main',order:'10'},
+    pet:{id:2,at:h.clock.now/1000,text:'副角色当前台词',speaker:'pet',order:'11'}};
+  h.emit({captions});await h.clock.advance(1000);
+  h.emit(captions.pet);await h.clock.advance(1000);
+  assert.equal(h.nodes.get('stage-caption').textContent,captions.main.text);
+  assert.equal(h.nodes.get('stage-caption-pet').textContent,captions.pet.text);
+  h.emit(captions.pet,[],null,false);
+  assert.equal(h.nodes.get('stage-caption').hidden,true);assert.equal(h.nodes.get('stage-caption-pet').hidden,true);
+  h.emit({captions});await h.clock.advance(1000);
+  assert.equal(h.nodes.get('stage-caption').hidden,true);assert.equal(h.nodes.get('stage-caption-pet').hidden,true);
+  h.event('pagehide');
+});
 
 test('identified caption waits through real playback activity, then gives the final page a short read',async()=>{
   const h=harness({dom:true});h.run('stage-captions');
@@ -71,12 +216,13 @@ test('identified speech clear, disconnect and pagehide invalidate pending end an
   }
 });
 
-test('legacy or malformed playback id retains the existing final-page display timer',async()=>{
+test('legacy or malformed playback id retains 6500ms after its immediate final page',async()=>{
   for(const playback_id of [undefined,'INVALID']) {
     const h=harness({dom:true});h.run('stage-captions');
     h.emit({id:1,at:h.clock.now/1000,text:'累了就坐一会。',speaker:'pet',playback_id});
     h.emitMouth(mouth(h,playA,1));const box=h.nodes.get('stage-caption');
-    await h.clock.advance(6884);assert.equal(box.hidden,false);
+    assert.equal(box.textContent,'累了就坐一会。');
+    await h.clock.advance(6499);assert.equal(box.hidden,false);
     await h.clock.advance(1);assert.equal(box.hidden,true);
     h.event('pagehide');
   }
@@ -175,10 +321,11 @@ test('landscape caption pages preserve every character and explicit breaks withi
 test('caption pages pause at natural punctuation and remain readable before turning',async()=>{
   const h=harness({dom:true});h.run('stage-captions');
   h.emit({id:1,at:h.clock.now/1000,text:'今天见到你很开心。刚才那局差一点就过了，听你说完我再开下一局。'});
-  const box=h.nodes.get('stage-caption');await h.clock.advance(2000);
+  const box=h.nodes.get('stage-caption');
   const first=box.textContent;
   assert.match(first,/。\n/);assert.match(first,/，$/);
-  await h.clock.advance(1000);assert.equal(box.textContent,first);
+  await h.clock.advance(2500);assert.equal(box.textContent,first);
+  await h.clock.advance(1000);assert.notEqual(box.textContent,first);
   await h.clock.advance(20000);h.event('pagehide');
 });
 
@@ -206,7 +353,7 @@ test('disconnect stops old caption callbacks and reconnect never replays that sa
   h.event('pagehide');
 });
 
-test('empty caption erases visible and diagnostic text and invalidates typewriter callbacks',async()=>{
+test('empty caption erases visible and diagnostic text and invalidates pending callbacks',async()=>{
   const h=harness({dom:true});h.run('stage-captions');
   h.emit({id:1,at:h.clock.now/1000,text:'旧字幕仍在逐字显示'});
   await h.clock.advance(120);
@@ -216,6 +363,30 @@ test('empty caption erases visible and diagnostic text and invalidates typewrite
   assert.equal(h.scope.__stageCaption.text,undefined);
   await h.clock.advance(10000);
   assert.equal(box.hidden,true);assert.equal(box.textContent,'');
+});
+
+test('thinking bubble uses only three CSS dots without font glyphs or model fragments',()=>{
+  const h=harness({dom:true});h.scope.__stageReactionsEnabled=true;h.run('stage-overlay');
+  const bubble=h.nodes.get('stage').querySelector('.so-bubble');
+  assert.equal(bubble.querySelector('.so-mind'),null);
+  assert.equal(bubble.querySelector('.so-text'),null);
+  const dots=bubble.querySelector('.so-dots');
+  assert.equal(bubble.children.length,1);assert.equal(dots.children.length,3);
+  assert.ok(dots.children.every(node=>node.tagName==='I' && node.textContent===''));
+  const text=node=>node.textContent+node.children.map(text).join('');
+  for(const actor of ['main','pet']) {
+    h.emit({thinking:true,thinking_actor:actor,text:'模型正文',thinking_text:'原始思考',reasoning_content:'推理片段'});
+    assert.equal(bubble.classList.contains('on'),true);
+    assert.equal(text(bubble),'');
+    h.emit({thinking:false});assert.equal(bubble.classList.contains('on'),false);
+  }
+  h.nodes.get('stage').dataset.cast='main';
+  h.emit({thinking:true,thinking_actor:'pet'});assert.equal(bubble.classList.contains('on'),false);
+  h.emit({thinking:true,thinking_actor:'main'});assert.equal(bubble.classList.contains('on'),true);
+  h.emit({thinking:true,thinking_actor:'main'},[],null,false);assert.equal(bubble.classList.contains('on'),false);
+  h.emit({thinking:true,thinking_actor:'main'});h.event('pagehide');
+  assert.equal(bubble.classList.contains('on'),false);
+  h.emit({thinking:true,thinking_actor:'main'});assert.equal(bubble.classList.contains('on'),false);
 });
 
 test('thinking bubble stays within stage margins and effects respect actor/disabled/reduced motion',async()=>{
@@ -306,4 +477,11 @@ test('gift gestures are typed automatic reactions for both actors and obey setti
   h.scope.__stageReactionsEnabled=false;
   h.emit({},[],{name:'gift:gesture:bounce',seq:3,at:h.clock.now/1000,actor:'both'});
   assert.equal(pet.__songroomGesture,null);h.event('pagehide');
+});
+
+test('a gift effect that expired between projection and rendering does not move either character',()=>{
+  const h=harness({dom:true});h.scope.__stageReactionsEnabled=true;h.run('stage-overlay');
+  h.emit({},[],{name:'gift:gesture:bounce',seq:1,at:h.clock.now/1000,actor:'both',expires_at_ms:h.clock.now-1});
+  assert.equal(h.nodes.get('main-frame').contentWindow.__songroomGesture,undefined);
+  assert.equal(h.nodes.get('corner-pet').contentWindow.__songroomGesture,undefined);
 });

@@ -385,8 +385,11 @@
       const runtime = ctx.runtime || {};
       const circuits = object(runtime.provider_circuit_open);
       const blocked = [["main", "大鲸鱼"], ["pet", "小鲸鱼"]].filter(([key]) => circuits[key] === true).map(([, label]) => label);
+      const retry = object(runtime.provider_retry_after_seconds);
+      const waits = [retry.main, retry.pet].filter((value) => typeof value === "number" && Number.isFinite(value) && value > 0);
+      const recovery = runtime.mode === "running" ? `正在短暂冷却${waits.length ? `，约 ${Math.ceil(Math.max(...waits))} 秒后尝试恢复` : "，到期后尝试恢复"}。` : "当前已暂停，不会自动恢复生成。";
       providerHealth.hidden = blocked.length === 0;
-      providerHealth.textContent = blocked.length === 0 ? "" : `${blocked.join("、")}连续模型异常，已单独暂停调用。检查模型服务后点「恢复生成」重新启用；${blocked.length === 1 ? "另一位和点歌" : "点歌"}仍可继续运行。`;
+      providerHealth.textContent = blocked.length === 0 ? "" : `${blocked.join("、")}连续模型异常，${recovery}也可检查服务后点「恢复生成」手动重试；各角色独立处理，礼物与进场保留短接待。`;
       livePause.hidden = runtime.public_source_state !== "live" || runtime.mode === "running";
       livePause.textContent = runtime.mode === "estopped" ? "平台已开播，AI处于紧急停止。先排除问题，再复位并恢复生成。" : "平台已开播，AI回复已暂停。恢复生成后才会说话、回复观众和处理点歌。";
       pending.textContent = ctx.runtime ? `待处理 ${runtime.pending ?? 0} / ${runtime.max_pending ?? "—"}` : "启动后可查看聊天队列";
@@ -495,7 +498,7 @@
   // ui/admin/src/views/settings.ts
   function brainPage(ctx) {
     const root = el("div", "page-stack");
-    const provider = card("模型接口", "继续使用原 Python 适配器。保存后重新运行核心生效；查询模型列表不会生成回复。");
+    const provider = card("主模型接口", "两只鲸鱼继续使用各自人设与记忆，共用接口。查询模型列表不会生成回复。");
     const list = el("datalist");
     list.id = "model-options";
     const model = bound(ctx, "模型 ID", ["chatgpt", "model"]);
@@ -524,6 +527,20 @@
       ctx.notice(`找到 ${list.children.length} 个模型，输入框可直接选择或填写。`, "success");
     })));
     root.append(provider);
+    const backup = card("备用模型接口", "主接口故障时使用独立的备用地址、模型和 Key，不会把主 Key 发给备用服务。");
+    backup.append(grid(bound(ctx, "接口切换方式", ["llm_failover", "mode"], {
+      fallback: "off",
+      options: {
+        off: "仅使用主接口",
+        auto: "主接口故障时自动备用",
+        backup: "优先使用备用接口"
+      },
+      help: "先填写备用 Key 再启用。自动模式每轮最多切换一次；优先备用不会请求主接口。"
+    }), bound(ctx, "备用 API 地址", ["llm_failover", "api"], { fallback: "https://api.deepseek.com" }), bound(ctx, "备用模型 ID", ["llm_failover", "model"], { fallback: "deepseek-flash" }), bound(ctx, "备用 API Key", ["llm_failover", "api_key"], {
+      kind: "secret",
+      help: "请在本机填写 DeepSeek 官方 Key；留空保留已保存的值。两套密钥独立保存。"
+    })), note("新版能力链载入后，接口地址、Key、模型与切换方式在下一次请求生效，正在进行的请求不被打断。声音、人设等其它设置仍按各自提示生效。"));
+    root.append(backup);
     const actors = grid();
     for (const [section, label] of [["chatgpt", "大鲸鱼"], ["small_character", "小鲸鱼"]]) {
       const actor = card(`${label} · 人设与记忆`, section === "small_character" ? "独立模型会话、人设与记忆，复用上方接口；由原调度器协调发言。QQ尚未接入。" : "当前主讲与游戏操作角色；历史以角色、渠道和会话 ID 隔离。");
@@ -1233,7 +1250,7 @@ ${waiting.map((title, index) => `${index + 1}. ${title}`).join(`
         this.rawInvalid = false;
         this.fieldBuffers.clear();
         this.invalidFields.clear();
-        this.notice("配置已保存并备份原版本。模型、声音与内容防护设置重新运行核心后生效，舞台公告可直接更新。", "success");
+        this.notice("配置已保存并备份原版本。新版能力链接口切换在下次请求生效；人设、声音与内容防护需重新运行核心，舞台公告可直接更新。", "success");
         this.render();
       } catch (error) {
         this.notice(error instanceof ApiError && error.status === 409 ? "配置已被其他页面或进程修改。本地草稿完整保留；请先核对，重新读取会要求你确认放弃草稿。" : error instanceof Error ? error.message : "保存失败，草稿保留。", "error");

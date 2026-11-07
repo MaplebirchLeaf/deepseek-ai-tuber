@@ -9,9 +9,9 @@ use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 pub type Result<T> = std::result::Result<T, &'static str>;
-pub const ASSEMBLY_SHA: &str = "6398d44aa1675e1f02b63bc668868f970e0f5d3ae5a50f2aced8d06ca084e3b5";
+pub const ASSEMBLY_SHA: &str = "d9abc029f6b390619c31175df5735901aec6dc071c35c50ce5b3fdf92e3ede46";
 pub const MONO_SHA: &str = "6ef9f938fe54c1d4ed6958f892596a39721b488d4ebed1a54f1644ecb230216f";
-pub const VERSION: &str = "probably-stolen-100-rev6:6398d44a";
+pub const VERSION: &str = "probably-stolen-100-rev12:d9abc029";
 
 #[derive(Clone, Debug)]
 pub struct Map {
@@ -139,7 +139,7 @@ impl Process {
         }
         let assembly_path = game_dir.join("Probably Stolen_Data/Managed/Assembly-CSharp.dll");
         let assembly = fs::read(&assembly_path).map_err(|_| "game_files_missing")?;
-        if assembly.len() != 4_612_872 || sha256_bytes(&assembly)? != ASSEMBLY_SHA {
+        if assembly.len() != 4_752_136 || sha256_bytes(&assembly)? != ASSEMBLY_SHA {
             return Err("unsupported_game_version");
         }
         // File::open is O_RDONLY; no write/ptrace permission is requested.

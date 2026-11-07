@@ -1,19 +1,20 @@
 interface StageInteraction {id:number; at:number; kind:'comment'|'gift'|'entrance'|'status'; username:string; text:string}
-interface StageEffect {name:string; seq:number; at:number; actor:Actor|'both'}
-interface StageState {
-  id?:number|string; at?:number; text?:string; speaker?:Actor; playback_id?:string;
-  effect?:string; effect_seq?:number; effect_at?:number; effect_actor?:Actor|'both';
+interface StageEffect {name:string; seq:number; at:number; actor:Actor|'both'; expires_at_ms?:number}
+interface StageCaption {id?:number|string; at?:number; text?:string; speaker?:Actor; playback_id?:string; order?:string}
+interface StageState extends StageCaption {
+  captions?:Partial<Record<Actor,StageCaption>>;
+  effect?:string; effect_seq?:number; effect_at?:number; effect_actor?:Actor|'both'; effect_expires_at_ms?:number;
   interactions?:StageInteraction[];
 }
 interface StageSnapshot {
   state:StageState; connected:boolean; interactions:StageInteraction[]; effect:StageEffect|null;
 }
 interface StageMusic {playing:boolean; preparing:boolean; failed:boolean; title:string; queued:number; pending:number; resolving:boolean; source?:'request'|'recommendation'; recommendationSource?:'daily'|'popular'}
-interface StageMouth {updated_at:number;peak:number;source_pid:number;session_count:number;speaker:Actor;playback_id?:string}
+interface StageMouth {updated_at:number;peak:number;source_pid:number;session_count:number;speaker:Actor;playback_id?:string;actors?:Partial<Record<Actor,StageMouth>>}
 interface StageClientAPI {
   subscribe(listener:(snapshot:StageSnapshot)=>void):()=>void;
   subscribeMusic(listener:(music:StageMusic|null)=>void):()=>void;
-  subscribeMouth(listener:(mouth:StageMouth|null)=>void):()=>void;
+  subscribeMouth(listener:(mouth:StageMouth|null)=>void,actor?:Actor):()=>void;
   start():void; stop():void;
   readonly stats:Readonly<{running:boolean; inFlight:boolean; delayMs:number; stateRequests:number;
     stateSuccesses:number; stateFailures:number; stateSubscribers:number; musicRequests:number;
@@ -28,6 +29,7 @@ interface Window {
   __songroomLipStatus?:LipState & {ready?:boolean;sourcePid?:number;sessionCount?:number;raw?:number;source?:'shared'|'local'};
   __songroomGesture?:{name:string;at:number;automatic?:boolean}|null;
   __stageCaption?:{state:'idle'|'typing'|'holding';id?:string;text?:string;playback_id?:string};
+  __stageCaptions?:Partial<Record<Actor,{state:'idle'|'typing'|'holding';id?:string;text?:string;playback_id?:string}>>;
 }
 
 /* The existing bundled Cubism wrapper exposes this indexed Core/motion surface. */

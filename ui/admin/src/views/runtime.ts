@@ -61,8 +61,11 @@ export function overviewPage(ctx: Context): HTMLElement {
     const runtime = ctx.runtime || {};
     const circuits = object(runtime.provider_circuit_open);
     const blocked = [['main', '大鲸鱼'], ['pet', '小鲸鱼']].filter(([key]) => circuits[key] === true).map(([, label]) => label);
+    const retry = object(runtime.provider_retry_after_seconds);
+    const waits = [retry.main, retry.pet].filter((value): value is number => typeof value === 'number' && Number.isFinite(value) && value > 0);
+    const recovery = runtime.mode === 'running' ? `正在短暂冷却${waits.length ? `，约 ${Math.ceil(Math.max(...waits))} 秒后尝试恢复` : '，到期后尝试恢复'}。` : '当前已暂停，不会自动恢复生成。';
     providerHealth.hidden = blocked.length === 0;
-    providerHealth.textContent = blocked.length === 0 ? '' : `${blocked.join('、')}连续模型异常，已单独暂停调用。检查模型服务后点「恢复生成」重新启用；${blocked.length === 1 ? '另一位和点歌' : '点歌'}仍可继续运行。`;
+    providerHealth.textContent = blocked.length === 0 ? '' : `${blocked.join('、')}连续模型异常，${recovery}也可检查服务后点「恢复生成」手动重试；各角色独立处理，礼物与进场保留短接待。`;
     livePause.hidden = runtime.public_source_state !== 'live' || runtime.mode === 'running';
     livePause.textContent = runtime.mode === 'estopped'
       ? '平台已开播，AI处于紧急停止。先排除问题，再复位并恢复生成。'

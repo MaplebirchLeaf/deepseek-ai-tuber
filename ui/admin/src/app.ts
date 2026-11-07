@@ -117,7 +117,7 @@ class Admin implements Context {
     try {
       const result = await api<ConfigSnapshot>('/api/config', 'PUT', this.draft.payload());
       this.draft.saved(result); this.rawBuffer = null; this.rawInvalid = false; this.fieldBuffers.clear(); this.invalidFields.clear();
-      this.notice('配置已保存并备份原版本。模型、声音与内容防护设置重新运行核心后生效，舞台公告可直接更新。', 'success');
+      this.notice('配置已保存并备份原版本。新版能力链接口切换在下次请求生效；人设、声音与内容防护需重新运行核心，舞台公告可直接更新。', 'success');
       this.render();
     } catch (error) {
       this.notice(error instanceof ApiError && error.status === 409 ? '配置已被其他页面或进程修改。本地草稿完整保留；请先核对，重新读取会要求你确认放弃草稿。' : error instanceof Error ? error.message : '保存失败，草稿保留。', 'error');

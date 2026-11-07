@@ -1,6 +1,6 @@
 //! Pure OpenAI-compatible JSON codec. Provider credentials and I/O live outside.
 use crate::conversation::{
-    Message, ModelReply, ModelRequest, MusicAction, MusicTool, ToolCall, ToolOutcome,
+    Message, ModelReply, ModelRequest, MusicAction, MusicTool, StageTalent, ToolCall, ToolOutcome,
 };
 use serde_json::{Map, Value, json};
 use std::fmt;
@@ -41,11 +41,13 @@ fn action_wire(action: &MusicAction) -> (&'static str, Value) {
         MusicAction::Pause => ("music_pause", json!({})),
         MusicAction::Resume => ("music_resume", json!({})),
         MusicAction::Volume { percent } => ("music_volume", json!({"percent":percent})),
+        MusicAction::StagePerform { name } => ("stage_perform", json!({"name":name.name()})),
     }
 }
 
 fn outcome_wire(outcome: &ToolOutcome) -> Value {
     match outcome {
+        ToolOutcome::Sent => json!({"status":"sent","completion":"unverified"}),
         ToolOutcome::Queued => json!({"status":"queued"}),
         ToolOutcome::Skipped => json!({"status":"skipped"}),
         ToolOutcome::Paused => json!({"status":"paused"}),
@@ -123,8 +125,17 @@ pub fn encode_request(request: &ModelRequest) -> Value {
     }).collect();
     let mut encoded =
         json!({"messages":messages,"max_tokens":request.max_output_tokens,"stream":false,"n":1});
-    if request.music_tools {
-        let enabled = tools(&request.music_actions);
+    {
+        let mut enabled = if request.music_tools {
+            tools(&request.music_actions)
+        } else {
+            Vec::new()
+        };
+        if request.stage_tools {
+            enabled.push(tool_schema("stage_perform",
+                "小鲸鱼可以按观众心情或聊天情境选一个小才艺：spray喷水、bubble吹泡泡、selfie自拍。每轮最多一次，避免反复表演打断倾诉；不适合时自然聊天即可。sent只表示指令发出，不证明演完；失败不重复调用。不要代大鲸鱼说话。",
+                json!({"name":{"type":"string","enum":["spray","bubble","selfie"]}}), json!(["name"])));
+        }
         if !enabled.is_empty() {
             encoded["tools"] = json!(enabled);
             encoded["tool_choice"] = json!("auto");
@@ -163,6 +174,11 @@ fn parse_action(name: &str, raw: &str) -> Result<MusicAction, CodecError> {
         "music_skip" if args.is_empty() => Ok(MusicAction::Skip),
         "music_pause" if args.is_empty() => Ok(MusicAction::Pause),
         "music_resume" if args.is_empty() => Ok(MusicAction::Resume),
+        "stage_perform" if exact_fields(args, &["name"]) => Ok(MusicAction::StagePerform {
+            name: StageTalent::parse(args["name"].as_str().ok_or(CodecError::InvalidArguments)?)
+                .ok_or(CodecError::InvalidArguments)?,
+        }),
+        "stage_perform" => Err(CodecError::InvalidArguments),
         "music_play" | "music_volume" | "music_skip" | "music_pause" | "music_resume" => {
             Err(CodecError::InvalidArguments)
         }

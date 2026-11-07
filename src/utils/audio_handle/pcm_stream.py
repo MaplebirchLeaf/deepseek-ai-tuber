@@ -13,7 +13,7 @@ class PCMSource:
         if not isinstance(text, str) or not text.strip() or len(text) > 4000:
             raise ValueError('invalid_pcm_request')
         self._data, self._text = dict(data), text
-        self._queue = queue.Queue(maxsize=4)
+        self._queue = queue.Queue(maxsize=8)
         self._stop, self._done = threading.Event(), threading.Event()
         self.error = None
         self.timing = {'first_pcm_ms': None, 'bytes': 0}

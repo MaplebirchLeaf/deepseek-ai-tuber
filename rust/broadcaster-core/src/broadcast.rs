@@ -243,6 +243,27 @@ impl BroadcastStore {
         now: u64,
         policy: &Policy,
     ) -> Result<Vec<(String, String)>, BroadcastError> {
+        self.recent_comments_within(room, now, policy, 600)
+    }
+
+    /// Idle/game background expires with the 45s reaction window. Facts stay
+    /// in the ledger, and direct audience replies retain their longer context.
+    pub fn recent_autonomous_comments(
+        &self,
+        room: &str,
+        now: u64,
+        policy: &Policy,
+    ) -> Result<Vec<(String, String)>, BroadcastError> {
+        self.recent_comments_within(room, now, policy, 45)
+    }
+
+    fn recent_comments_within(
+        &self,
+        room: &str,
+        now: u64,
+        policy: &Policy,
+        window_seconds: i64,
+    ) -> Result<Vec<(String, String)>, BroadcastError> {
         if room.len() != 64
             || !room
                 .bytes()
@@ -256,7 +277,7 @@ impl BroadcastStore {
         let rows = query.query_map(
             params![
                 format!("official_companion:{room}"),
-                now.saturating_sub(600),
+                now.saturating_sub(window_seconds),
                 now
             ],
             |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),

@@ -66,18 +66,20 @@ test('running actor circuits remain visible and can be rearmed without bypassing
     globalThis.document={createElement:tag=>({tag,dataset:{},children:[],attributes:{},isConnected:true,
       append(...children){this.children.push(...children);},replaceChildren(...children){this.children=children;},
       setAttribute(k,v){this.attributes[k]=v;},addEventListener(){}})};
-    const ctx={runtime:{mode:'running',provider_circuit_open:{main:false,pet:true}},status:{},refreshers:[]};
+    const ctx={runtime:{mode:'running',provider_circuit_open:{main:false,pet:true},provider_retry_after_seconds:{pet:29}},status:{},refreshers:[]};
     const page=overviewPage(ctx), all=nodes(page);
     const resume=all.find(n=>n.tag==='button'&&n.textContent==='恢复生成');
     assert.equal(resume.disabled,false);
     const warning=all.find(n=>n.textContent?.includes('小鲸鱼连续模型异常'));
     assert.equal(warning.hidden,false);
+    assert.match(warning.textContent,/29 秒后尝试恢复/);
     ctx.runtime={mode:'running',provider_circuit_open:{main:false,pet:false}};
     await Promise.all(ctx.refreshers.map(fn=>fn()));
     assert.equal(resume.disabled,true);assert.equal(warning.hidden,true);
     ctx.runtime={mode:'estopped',provider_circuit_open:{main:false,pet:true}};
     await Promise.all(ctx.refreshers.map(fn=>fn()));
     assert.equal(resume.disabled,true);
+    assert.match(warning.textContent,/不会自动恢复生成/);
   `],{encoding:'utf8',stdio:'pipe'});
 });
 
@@ -140,6 +142,35 @@ test('configuration controls show effective defaults without changing saved valu
     assert.equal(name.value,'main');assert.equal(name.attributes['aria-label'],'角色 ID');
     assert.equal(enabled.checked,true);assert.equal(draft.dirty,false);
     assert.deepEqual(draft.payload().config,{chatgpt:{}});
+  `],{encoding:'utf8',stdio:'pipe'});
+});
+
+test('backup controls keep independent credentials private in drafts and preserve actor personas',()=>{
+  execFileSync(bun,['-e',`
+    import assert from 'node:assert/strict';
+    import {brainPage} from './ui/admin/src/views/settings.ts';
+    import {ConfigDraft} from './ui/admin/src/state.ts';
+    function nodes(n){return [n,...n.children.flatMap(nodes)];}
+    globalThis.document={createElement:tag=>({tag,dataset:{},classList:{add(){}},children:[],attributes:{},events:{},
+      append(...children){this.children.push(...children);},setAttribute(k,v){this.attributes[k]=v;},
+      addEventListener(k,v){this.events[k]=v;},querySelector(){return null;}})};
+    const original={openai:{api_key:['__DAFEIYU_KEEP_SECRET__']},chatgpt:{preset:'main'},small_character:{preset:'pet'}};
+    const draft=new ConfigDraft();draft.load({revision:'r',config:original});
+    const all=nodes(brainPage({draft,fieldBuffers:new Map(),invalidFields:new Set(),changed(){}}));
+    const byLabel=label=>all.find(n=>n.attributes['aria-label']===label);
+    assert.equal(byLabel('备用 API 地址').value,'https://api.deepseek.com');
+    assert.equal(byLabel('备用模型 ID').value,'deepseek-flash');
+    assert.equal(byLabel('接口切换方式').value,'off');
+    assert.equal(draft.dirty,false);
+    const secret=byLabel('备用 API Key');assert.equal(secret.type,'password');
+    secret.value='backup-fixture';secret.events.input();
+    const mode=byLabel('接口切换方式');mode.value='backup';mode.events.input();
+    assert.equal(draft.value.llm_failover.api_key,undefined);
+    assert.ok(!JSON.stringify(draft.value).includes('backup-fixture'));
+    assert.deepEqual(draft.payload().config,{...original,llm_failover:{mode:'backup',api_key:'backup-fixture'}});
+    draft.saved({revision:'r2',config:{...original,llm_failover:{mode:'backup',api_key:'__DAFEIYU_KEEP_SECRET__'}}});
+    assert.equal(draft.hasPendingSecret(['llm_failover','api_key']),false);
+    assert.equal(draft.dirty,false);
   `],{encoding:'utf8',stdio:'pipe'});
 });
 

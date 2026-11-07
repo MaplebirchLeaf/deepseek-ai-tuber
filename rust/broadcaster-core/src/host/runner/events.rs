@@ -10,7 +10,7 @@ use crate::{
 use serde_json::json;
 use std::{
     collections::VecDeque,
-    sync::{Arc, atomic::Ordering},
+    sync::{Arc, atomic::Ordering, mpsc},
     thread,
     time::Duration,
 };
@@ -41,6 +41,7 @@ pub(super) fn poll_loop(app: Arc<App>) {
     let mut audience = AudienceQueue::default();
     let mut room_key = None;
     let songs = SongLane::new(app.clone());
+    let reactions = GiftReactions::new(app.clone());
     while app.running.load(Ordering::SeqCst) {
         let polled = app.core.lock().unwrap().status();
         let epoch = polled.epoch;
@@ -104,6 +105,14 @@ pub(super) fn poll_loop(app: Arc<App>) {
                                 eprintln!("audience_reaction_overflow count=1");
                             }
                         }
+                        let gifts_waiting = gifts.has_pending(current.playback_epoch, now);
+                        let audience_due = audience.autonomy_due(current.playback_epoch, now);
+                        app.audience_waiting.store(
+                            gifts_waiting || !audience.pending.is_empty(),
+                            Ordering::SeqCst,
+                        );
+                        app.audience_due
+                            .store(gifts_waiting || audience_due, Ordering::SeqCst);
                     }
                 } else {
                     // A storage failure is not proof that the public stream ended.
@@ -114,8 +123,19 @@ pub(super) fn poll_loop(app: Arc<App>) {
         } else {
             *app.broadcast_connection.lock().unwrap() = (FeedConnection::Disconnected, 0);
         }
+        dispatch_gift_reaction(&app, &mut gifts, &reactions);
         dispatch_gift(&app, &mut gifts);
-        dispatch_audience(&app, &mut audience, &songs);
+        let state = app.core.lock().unwrap().status();
+        let now = app.started.elapsed();
+        let gifts_waiting = gifts.has_pending(state.playback_epoch, now);
+        let audience_due = audience.autonomy_due(state.playback_epoch, now);
+        app.audience_waiting.store(
+            gifts_waiting || !audience.pending.is_empty(),
+            Ordering::SeqCst,
+        );
+        app.audience_due
+            .store(gifts_waiting || audience_due, Ordering::SeqCst);
+        dispatch_audience(&app, &mut audience, &songs, gifts_waiting);
         app.preempt_game_plan_for_audience();
         let mode = app.core.lock().unwrap().status().mode;
         let (connection, heartbeat) = *app.broadcast_connection.lock().unwrap();
@@ -128,6 +148,107 @@ pub(super) fn poll_loop(app: Arc<App>) {
             }
             thread::sleep(Duration::from_millis(100));
         }
+    }
+}
+
+struct GiftReaction {
+    epoch: u64,
+    actor: Character,
+    room: String,
+    gesture: &'static str,
+    at: Duration,
+}
+/// One bounded media lane: a slow stage must never stall viewer polling.
+struct GiftReactions {
+    sender: Option<mpsc::SyncSender<GiftReaction>>,
+    worker: Option<thread::JoinHandle<()>>,
+}
+impl GiftReactions {
+    fn new(app: Arc<App>) -> Self {
+        let (sender, receiver) = mpsc::sync_channel::<GiftReaction>(1);
+        let worker = thread::spawn(move || {
+            while app.running.load(Ordering::SeqCst) {
+                let command = match receiver.recv_timeout(Duration::from_millis(100)) {
+                    Ok(command) => command,
+                    Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                    Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                };
+                let state = app.core.lock().unwrap().status();
+                if state.mode != Mode::Running
+                    || state.epoch != command.epoch
+                    || app.started.elapsed().saturating_sub(command.at) > Duration::from_secs(2)
+                    || app.active_public_room(command.epoch).as_deref() != Some(&command.room)
+                    || !app
+                        .config
+                        .current_cast()
+                        .is_ok_and(|cast| cast[usize::from(command.actor == Character::Pet)])
+                {
+                    continue;
+                }
+                // A typed stage rejection does not pause chat. Keep the shared
+                // pipe's original deadline/protection; do not shorten it for UI.
+                let sent = app
+                    .capability(
+                        "stage.react",
+                        command.epoch,
+                        command.actor,
+                        json!({"gesture":command.gesture}),
+                        CAP_TIMEOUT,
+                    )
+                    .is_ok_and(|result| result["status"] == "sent");
+                if !sent {
+                    eprintln!("gift_visual_unavailable count=1");
+                }
+            }
+        });
+        Self {
+            sender: Some(sender),
+            worker: Some(worker),
+        }
+    }
+    fn submit(&self, command: GiftReaction) -> bool {
+        self.sender
+            .as_ref()
+            .is_some_and(|sender| sender.try_send(command).is_ok())
+    }
+}
+impl Drop for GiftReactions {
+    fn drop(&mut self) {
+        self.sender.take();
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
+    }
+}
+fn dispatch_gift_reaction(app: &App, gifts: &mut GiftQueue, reactions: &GiftReactions) {
+    let state = app.core.lock().unwrap().status();
+    let Some(room) = app.active_public_room(state.epoch) else {
+        return;
+    };
+    if state.mode != Mode::Running {
+        return;
+    }
+    // A model outage must not suppress the immediate visual acknowledgement.
+    let Some(actor) = audience_actor(app.config.current_cast().unwrap_or([false; 2]), [false; 2])
+    else {
+        return;
+    };
+    let now = app.started.elapsed();
+    let Some(event) = gifts.reaction_ready(state.playback_epoch, now) else {
+        return;
+    };
+    if event_room(&event.session).as_deref() != Some(&room) {
+        return;
+    }
+    let gesture = GiftNotice::new(&event.username, &event.text, event.quantity).gesture();
+    if reactions.submit(GiftReaction {
+        epoch: state.epoch,
+        actor,
+        room,
+        gesture,
+        at: now,
+    }) {
+        gifts.reacted(now);
     }
 }
 
@@ -165,15 +286,17 @@ fn dispatch_gift(app: &App, gifts: &mut GiftQueue) {
         return;
     }
     let cast = app.config.current_cast().unwrap_or([false, false]);
-    let Some(actor) = audience_actor(cast, app.provider_failures.lock().unwrap().map(|n| n >= 3))
+    let Some(actor) = audience_actor(cast, app.provider_blocked())
+        .or_else(|| audience_actor(cast, app.social_outage_actors().map(|outage| !outage)))
     else {
         return;
     };
     let now = app.started.elapsed();
-    let Some(event) = gifts.ready(current.playback_epoch, now) else {
+    let Some(event) = gifts.ready(current.playback_epoch, now).cloned() else {
         return;
     };
     let question = GiftNotice::new(&event.username, &event.text, event.quantity).encode();
+    let gift_visual_reserved = gifts.visual_reserved();
     let result = app.admit(
         EventKind::Gift,
         PendingTurn {
@@ -184,6 +307,8 @@ fn dispatch_gift(app: &App, gifts: &mut GiftQueue) {
             speak: true,
             show: true,
             autonomous: false,
+            viewer_comment: false,
+            gift_visual_reserved,
             game: false,
             game_generation: 0,
             public_room: event_room(&event.session),
@@ -207,13 +332,43 @@ fn dispatch_gift(app: &App, gifts: &mut GiftQueue) {
 #[derive(Default)]
 struct AudienceQueue {
     pending: VecDeque<(AcceptedInteraction, u64, Duration)>,
+    last_welcome: Option<(u64, Duration, bool)>,
+    last_comment: Option<(u64, Character, Duration)>,
+    welcome_busy: bool,
 }
 impl AudienceQueue {
+    fn welcome_cooldown_remaining(&self, epoch: u64, now: Duration) -> Option<Duration> {
+        match self.last_welcome {
+            Some((seen_epoch, last, single)) if seen_epoch == epoch => now
+                .checked_sub(last)
+                .map(|age| Duration::from_secs(if single { 5 } else { 20 }).saturating_sub(age)),
+            _ => Some(Duration::ZERO),
+        }
+    }
+    /// Reserve a near-term audience slot without stopping the game for an
+    /// entire batched-welcome cooldown. Comments and gifts never defer here.
+    fn autonomy_due(&mut self, epoch: u64, now: Duration) -> bool {
+        self.prune(epoch, now);
+        self.pending.iter().any(|(event, _, _)| match event.kind {
+            InteractionKind::Comment => true,
+            InteractionKind::Entrance => self
+                .welcome_cooldown_remaining(epoch, now)
+                .is_none_or(|remaining| remaining <= Duration::from_secs(3)),
+            InteractionKind::Gift => true,
+        })
+    }
     fn prune(&mut self, epoch: u64, now: Duration) {
         let before = self.pending.len();
         self.pending.retain(|(_, seen_epoch, seen)| {
             *seen_epoch == epoch && now >= *seen && now - *seen < Duration::from_secs(45)
         });
+        if !self
+            .pending
+            .iter()
+            .any(|(event, _, _)| event.kind == InteractionKind::Entrance)
+        {
+            self.welcome_busy = false;
+        }
         let expired = before - self.pending.len();
         if expired != 0 {
             eprintln!("audience_reaction_expired count={expired}");
@@ -221,8 +376,59 @@ impl AudienceQueue {
     }
     fn push(&mut self, event: AcceptedInteraction, epoch: u64, now: Duration) -> bool {
         self.prune(epoch, now);
+        if event.kind == InteractionKind::Entrance && event.quantity != 1 {
+            return false;
+        }
+        // Speech-only batching: every original entrance remains in the durable
+        // ledger. Keep one fixed deadline/count rather than one turn per arrival.
+        if event.kind == InteractionKind::Entrance
+            && let Some((batch, _, _)) = self.pending.iter_mut().find(|(queued, _, _)| {
+                queued.kind == InteractionKind::Entrance
+                    && match (event_room(&queued.session), event_room(&event.session)) {
+                        (Some(left), Some(right)) => left == right,
+                        (None, None) => queued.session == event.session,
+                        _ => false,
+                    }
+            })
+        {
+            batch.quantity = batch.quantity.saturating_add(1);
+            // A group welcome belongs to this room/playback scope, never to
+            // the first arrival's long-lived proven-viewer memory.
+            if let Some(room) = event_room(&batch.session) {
+                batch.session = format!("companion_event:{room}:welcome:{epoch}");
+            }
+            batch.username = "新来的朋友".into();
+            return true;
+        }
         if self.pending.len() >= 32 || event.kind == InteractionKind::Gift {
             return false;
+        }
+        let recent = |seen_epoch, at| {
+            seen_epoch == epoch
+                && now
+                    .checked_sub(at)
+                    .is_none_or(|gap| gap < Duration::from_secs(5))
+        };
+        if event.kind == InteractionKind::Entrance
+            && (self
+                .pending
+                .iter()
+                .any(|(event, _, _)| event.kind == InteractionKind::Comment)
+                || self
+                    .last_welcome
+                    .is_some_and(|(epoch, at, _)| recent(epoch, at))
+                || self
+                    .last_comment
+                    .is_some_and(|(epoch, _, at)| recent(epoch, at)))
+            || event.kind == InteractionKind::Comment
+                && self
+                    .pending
+                    .iter()
+                    .any(|(event, _, _)| event.kind == InteractionKind::Entrance)
+        {
+            // Real audience work keeps an already waiting greeting brief even
+            // after the comment/gift is admitted. Game planning is irrelevant.
+            self.welcome_busy = true;
         }
         let index = if event.kind == InteractionKind::Comment {
             self.pending
@@ -240,28 +446,68 @@ impl AudienceQueue {
         self.pending.front().map(|(event, _, _)| event)
     }
     fn pop(&mut self) -> Option<AcceptedInteraction> {
-        self.pending.pop_front().map(|(event, _, _)| event)
+        let event = self.pending.pop_front().map(|(event, _, _)| event);
+        if !self
+            .pending
+            .iter()
+            .any(|(event, _, _)| event.kind == InteractionKind::Entrance)
+        {
+            self.welcome_busy = false;
+        }
+        event
     }
     fn ready_reply(
         &mut self,
         epoch: u64,
         now: Duration,
         songs_enabled: bool,
+        gifts_waiting: bool,
     ) -> Option<&AcceptedInteraction> {
         self.prune(epoch, now);
-        if songs_enabled {
-            // Busy music must not become a second model-driven song request,
-            // nor keep unrelated comments/welcomes behind its original slot.
-            let index = self
+        if gifts_waiting
+            && self
                 .pending
                 .iter()
-                .position(|(event, _, _)| song_query(event).is_none())?;
-            if index != 0 {
-                let next = self.pending.remove(index)?;
-                self.pending.push_front(next);
+                .any(|(event, _, _)| event.kind == InteractionKind::Entrance)
+        {
+            self.welcome_busy = true;
+        }
+        let cooling_down = self
+            .welcome_cooldown_remaining(epoch, now)
+            .is_none_or(|remaining| remaining > Duration::ZERO);
+        // Busy music and a deferred welcome must not block ordinary comments.
+        // A gift keeps priority even during its short batching/rate-limit wait.
+        let index = self.pending.iter().position(|(event, _, seen)| {
+            if event.kind == InteractionKind::Entrance {
+                let settle = if !self.welcome_busy && event.quantity == 1 {
+                    Duration::from_millis(350)
+                } else {
+                    Duration::from_secs(3)
+                };
+                !gifts_waiting && !cooling_down && now - *seen >= settle
+            } else {
+                !songs_enabled || song_query(event).is_none()
             }
+        })?;
+        if index != 0 {
+            let next = self.pending.remove(index)?;
+            self.pending.push_front(next);
         }
         self.ready(epoch, now)
+    }
+    fn delivered(&mut self, epoch: u64, now: Duration, actor: Character) {
+        let single = !self.welcome_busy
+            && self
+                .pending
+                .front()
+                .is_some_and(|(event, _, _)| event.quantity == 1);
+        if let Some(event) = self.pop() {
+            match event.kind {
+                InteractionKind::Entrance => self.last_welcome = Some((epoch, now, single)),
+                InteractionKind::Comment => self.last_comment = Some((epoch, actor, now)),
+                InteractionKind::Gift => {}
+            }
+        }
     }
     fn promote_welcome(&mut self, epoch: u64, now: Duration) {
         self.prune(epoch, now);
@@ -284,6 +530,9 @@ impl AudienceQueue {
     }
     fn clear(&mut self) {
         self.pending.clear();
+        self.last_welcome = None;
+        self.last_comment = None;
+        self.welcome_busy = false;
     }
 }
 
@@ -302,28 +551,101 @@ fn audience_reply_actor(
     cast: [bool; 2],
     blocked: [bool; 2],
 ) -> Option<Character> {
-    if event.kind == InteractionKind::Comment && cast[0] && !blocked[0] {
-        let text = event.text.trim_start();
-        let text = text.strip_prefix('@').unwrap_or(text);
-        let addressed = ["大鲸鱼", "大肥鱼"].iter().any(|name| {
-            text.strip_prefix(name).is_some_and(|rest| {
-                rest.is_empty()
-                    || rest.starts_with(|c: char| {
-                        c.is_whitespace() || ",，.。!！?？:：;；、".contains(c)
-                    })
-            })
-        });
-        if addressed {
-            return Some(Character::Main);
-        }
+    if event.kind == InteractionKind::Comment
+        && let Some(actor) = addressed_actor(&event.text)
+        && cast[usize::from(actor == Character::Pet)]
+        && !blocked[usize::from(actor == Character::Pet)]
+    {
+        return Some(actor);
     }
     audience_actor(cast, blocked)
+}
+
+fn addressed_actor(text: &str) -> Option<Character> {
+    let text = text.trim_start();
+    let text = text.strip_prefix('@').unwrap_or(text);
+    [
+        (Character::Main, ["大鲸鱼", "大肥鱼"]),
+        (Character::Pet, ["小鲸鱼", "小肥鱼"]),
+    ]
+    .into_iter()
+    .find_map(|(actor, names)| {
+        names
+            .iter()
+            .any(|name| {
+                text.strip_prefix(name).is_some_and(|rest| {
+                    rest.is_empty()
+                        || rest.starts_with('你')
+                        || [
+                            "喷水",
+                            "喷个水",
+                            "吹泡泡",
+                            "吹个泡泡",
+                            "自拍",
+                            "拍张",
+                            "来个",
+                        ]
+                        .iter()
+                        .any(|verb| rest.starts_with(verb))
+                        || rest.starts_with(|c: char| {
+                            c.is_whitespace() || ",，.。!！?？:：;；、".contains(c)
+                        })
+                })
+            })
+            .then_some(actor)
+    })
+}
+
+fn audience_burst_actor(
+    event: &AcceptedInteraction,
+    cast: [bool; 2],
+    blocked: [bool; 2],
+    previous: Option<(u64, Character, Duration)>,
+    epoch: u64,
+    now: Duration,
+) -> Option<Character> {
+    let preferred = audience_reply_actor(event, cast, blocked);
+    // Pet owns ordinary interaction. Main may take the next nearby comment,
+    // without duplicating an event or rerouting an explicitly addressed host.
+    if event.kind == InteractionKind::Comment
+        && preferred == Some(Character::Pet)
+        && addressed_actor(&event.text).is_none()
+        && !matches!(
+            event.text.trim().trim_end_matches(['！', '!', '。']),
+            "喷水"
+                | "喷个水"
+                | "吹泡泡"
+                | "吹个泡泡"
+                | "自拍"
+                | "自拍一下"
+                | "表演喷水"
+                | "表演吹泡泡"
+                | "来个自拍"
+        )
+        && cast[0]
+        && !blocked[0]
+        && previous.is_some_and(|(seen_epoch, actor, at)| {
+            seen_epoch == epoch
+                && actor == Character::Pet
+                && now
+                    .checked_sub(at)
+                    .is_some_and(|gap| gap <= Duration::from_secs(6))
+        })
+    {
+        Some(Character::Main)
+    } else {
+        preferred
+    }
 }
 
 fn song_query(event: &AcceptedInteraction) -> Option<&str> {
     if event.kind != InteractionKind::Comment {
         return None;
     }
+    song_query_text(&event.username, &event.text)
+}
+
+fn song_query_text<'a>(username: &str, text: &'a str) -> Option<&'a str> {
     fn query(text: &str) -> Option<&str> {
         let rest = text.trim().strip_prefix("点歌")?;
         if !rest.starts_with(|c: char| c.is_whitespace() || matches!(c, ':' | '：')) {
@@ -340,8 +662,8 @@ fn song_query(event: &AcceptedInteraction) -> Option<&str> {
         (query.chars().count() <= 120 && !query.is_empty() && !query.chars().any(char::is_control))
             .then_some(query)
     }
-    query(&event.text).or_else(|| {
-        let rest = event.text.trim().strip_prefix(&event.username)?;
+    query(text).or_else(|| {
+        let rest = text.trim().strip_prefix(username)?;
         if !rest.starts_with(|c: char| c.is_whitespace() || matches!(c, ':' | '：')) {
             return None;
         }
@@ -349,7 +671,40 @@ fn song_query(event: &AcceptedInteraction) -> Option<&str> {
     })
 }
 
-fn dispatch_audience(app: &App, queue: &mut AudienceQueue, songs: &SongLane) {
+fn background_song_command(username: &str, text: &str) -> bool {
+    if song_query_text(username, text).is_some() {
+        return true;
+    }
+    // The ledger truncates display names to 24 chars, but an observed command
+    // can contain its full (at most 80-char) nickname. Recover only enough to
+    // omit old background; candidates never authorize a real song admission.
+    let text = text.trim();
+    username.chars().count() == 24
+        && text.starts_with(username)
+        && text
+            .char_indices()
+            .skip(25)
+            .take(56)
+            .any(|(end, _)| song_query_text(&text[..end], text).is_some())
+}
+
+/// A scheduler-owned idle turn receives background only. Real song commands
+/// still enter SongLane once through their original accepted event.
+pub(super) fn filter_autonomous_song_context(
+    recent: &mut Vec<super::room_context::PublicTurn>,
+    received: &mut Vec<(String, String)>,
+) {
+    received.retain(|(name, text)| !background_song_command(name, text));
+    recent.retain(|(_, question, _)| !crate::conversation::acknowledged_song_question(question));
+}
+
+fn welcome_question(event: &AcceptedInteraction, single: bool) -> String {
+    json!({"viewer_display_name":event.username,
+        "entrance_welcome":{"style":if single && event.quantity == 1 {"single_low_frequency"} else {"brief"},
+            "quantity":event.quantity}}).to_string()
+}
+
+fn dispatch_audience(app: &App, queue: &mut AudienceQueue, songs: &SongLane, gifts_waiting: bool) {
     let _owner = app.owner.lock().unwrap();
     let state = app.core.lock().unwrap().status();
     let (connection, heartbeat) = *app.broadcast_connection.lock().unwrap();
@@ -389,23 +744,37 @@ fn dispatch_audience(app: &App, queue: &mut AudienceQueue, songs: &SongLane) {
         return;
     }
     queue.promote_welcome(state.playback_epoch, app.started.elapsed());
-    let Some(event) = queue.ready_reply(state.playback_epoch, app.started.elapsed(), songs_enabled)
-    else {
+    let previous_comment = queue.last_comment;
+    let single_welcome = !queue.welcome_busy && !gifts_waiting;
+    let Some(event) = queue.ready_reply(
+        state.playback_epoch,
+        app.started.elapsed(),
+        songs_enabled,
+        gifts_waiting,
+    ) else {
         return;
     };
-    let Some(actor) = audience_reply_actor(
+    let Some(actor) = audience_burst_actor(
         event,
         cast,
-        app.provider_failures.lock().unwrap().map(|n| n >= 3),
-    ) else {
-        return; // Keep the event's original deadline while both roles need operator recovery.
+        app.provider_blocked(),
+        previous_comment,
+        state.playback_epoch,
+        app.started.elapsed(),
+    )
+    .or_else(|| {
+        let actors = if event.kind == InteractionKind::Comment {
+            app.social_comment_actors()
+        } else {
+            app.social_outage_actors()
+        };
+        audience_reply_actor(event, cast, actors.map(|outage| !outage))
+    }) else {
+        return; // A refusal/configuration fault never grants local outage replies.
     };
     let (kind, question) = match event.kind {
         InteractionKind::Comment => (EventKind::Comment, event.text.clone()),
-        InteractionKind::Entrance => (
-            EventKind::Entrance,
-            format!("{}进入了直播间。请简短欢迎。", event.username),
-        ),
+        InteractionKind::Entrance => (EventKind::Entrance, welcome_question(event, single_welcome)),
         InteractionKind::Gift => return,
     };
     let result = app.admit(
@@ -418,6 +787,8 @@ fn dispatch_audience(app: &App, queue: &mut AudienceQueue, songs: &SongLane) {
             speak: true,
             show: true,
             autonomous: false,
+            viewer_comment: false,
+            gift_visual_reserved: false,
             game: false,
             game_generation: 0,
             public_room: event_room(&event.session),
@@ -426,7 +797,7 @@ fn dispatch_audience(app: &App, queue: &mut AudienceQueue, songs: &SongLane) {
     );
     match result {
         Ok(_) => {
-            queue.pop();
+            queue.delivered(state.playback_epoch, app.started.elapsed(), actor);
         }
         Err(response) if response.status == 429 => {}
         Err(_) => {
@@ -485,6 +856,40 @@ mod tests {
         );
     }
     #[test]
+    fn audience_urgency_reserves_settling_welcomes_but_not_the_whole_cooldown() {
+        for single in [true, false] {
+            let mut queue = AudienceQueue::default();
+            queue.push(event(InteractionKind::Entrance, ""), 7, Duration::ZERO);
+            if !single {
+                queue.push(event(InteractionKind::Entrance, ""), 7, Duration::ZERO);
+            }
+            assert!(queue.autonomy_due(7, Duration::ZERO));
+            assert!(queue.ready_reply(7, Duration::ZERO, false, false).is_none());
+            let delivered = if single {
+                Duration::from_millis(350)
+            } else {
+                Duration::from_secs(3)
+            };
+            assert!(queue.ready_reply(7, delivered, false, false).is_some());
+            queue.delivered(7, delivered, Character::Pet);
+            let now = delivered + Duration::from_millis(150);
+            queue.push(event(InteractionKind::Entrance, ""), 7, now);
+            assert!(!queue.autonomy_due(7, now));
+            let cooldown_end = delivered + Duration::from_secs(if single { 5 } else { 20 });
+            assert!(!queue.autonomy_due(7, cooldown_end - Duration::from_millis(3001)));
+            assert!(queue.autonomy_due(7, cooldown_end - Duration::from_secs(3)));
+            assert!(
+                queue
+                    .ready_reply(7, cooldown_end - Duration::from_secs(3), false, false)
+                    .is_none()
+            );
+            assert!(queue.ready_reply(7, cooldown_end, false, false).is_some());
+            queue.push(event(InteractionKind::Comment, "新的留言"), 7, cooldown_end);
+            assert!(queue.autonomy_due(7, cooldown_end));
+            assert!(!queue.autonomy_due(8, cooldown_end));
+        }
+    }
+    #[test]
     fn validated_empty_heartbeats_never_invoke_storage_but_nonempty_batches_do() {
         let empty = batch(vec![]);
         let accepted = ingest_nonempty_batch(&empty, || {
@@ -541,6 +946,311 @@ mod tests {
         assert!(queue.ready(3, Duration::from_secs(52)).is_none());
     }
     #[test]
+    fn entrance_flood_is_one_bounded_welcome_without_renewing_the_first_deadline() {
+        let mut queue = AudienceQueue::default();
+        for index in 0..10_000 {
+            let mut entrance = event(InteractionKind::Entrance, "");
+            entrance.username = format!("观众{index}");
+            assert!(queue.push(entrance, 7, Duration::from_millis(index)));
+        }
+        assert_eq!(queue.pending.len(), 1);
+        assert_eq!(
+            queue.ready(7, Duration::from_secs(10)).unwrap().quantity,
+            10_000
+        );
+        assert!(queue.push(
+            event(InteractionKind::Comment, "你好"),
+            7,
+            Duration::from_secs(10)
+        ));
+        assert_eq!(queue.pop().unwrap().text, "你好");
+        assert!(queue.ready(7, Duration::from_secs(45)).is_none());
+    }
+    #[test]
+    fn welcome_waits_for_a_short_batch_window_while_comments_keep_replying() {
+        let mut queue = AudienceQueue::default();
+        assert!(queue.push(event(InteractionKind::Entrance, ""), 7, Duration::ZERO));
+        assert!(queue.push(
+            event(InteractionKind::Entrance, ""),
+            7,
+            Duration::from_millis(100)
+        ));
+        assert!(
+            queue
+                .ready_reply(7, Duration::from_millis(2999), false, false)
+                .is_none()
+        );
+        assert!(queue.push(
+            event(InteractionKind::Comment, "你好"),
+            7,
+            Duration::from_secs(1)
+        ));
+        assert_eq!(
+            queue
+                .ready_reply(7, Duration::from_secs(1), false, false)
+                .unwrap()
+                .text,
+            "你好"
+        );
+        queue.pop();
+        assert!(
+            queue
+                .ready_reply(7, Duration::from_secs(3), false, false)
+                .unwrap()
+                .kind
+                == InteractionKind::Entrance
+        );
+    }
+    #[test]
+    fn a_quiet_single_arrival_settles_in_350ms_and_uses_a_five_second_cooldown() {
+        let mut queue = AudienceQueue::default();
+        assert!(queue.push(event(InteractionKind::Entrance, ""), 7, Duration::ZERO));
+        assert!(
+            queue
+                .ready_reply(7, Duration::from_millis(349), false, false)
+                .is_none()
+        );
+        assert_eq!(
+            queue
+                .ready_reply(7, Duration::from_millis(350), false, false)
+                .unwrap()
+                .quantity,
+            1
+        );
+        queue.delivered(7, Duration::from_millis(350), Character::Pet);
+        assert!(queue.push(
+            event(InteractionKind::Entrance, ""),
+            7,
+            Duration::from_secs(1)
+        ));
+        assert!(
+            queue
+                .ready_reply(7, Duration::from_millis(5349), false, false)
+                .is_none()
+        );
+        assert!(
+            queue
+                .ready_reply(7, Duration::from_millis(5350), false, false)
+                .is_some()
+        );
+    }
+    #[test]
+    fn gift_or_comment_work_keeps_single_welcomes_in_the_three_second_window() {
+        for gift in [false, true] {
+            let mut queue = AudienceQueue::default();
+            queue.push(event(InteractionKind::Entrance, ""), 7, Duration::ZERO);
+            if gift {
+                assert!(
+                    queue
+                        .ready_reply(7, Duration::from_millis(100), false, true)
+                        .is_none()
+                );
+            } else {
+                queue.push(
+                    event(InteractionKind::Comment, "先接留言"),
+                    7,
+                    Duration::from_millis(100),
+                );
+                assert!(
+                    queue
+                        .ready_reply(7, Duration::from_millis(100), false, false)
+                        .unwrap()
+                        .kind
+                        == InteractionKind::Comment
+                );
+                queue.delivered(7, Duration::from_millis(100), Character::Pet);
+            }
+            assert!(
+                queue
+                    .ready_reply(7, Duration::from_millis(2999), false, false)
+                    .is_none()
+            );
+            assert!(
+                queue
+                    .ready_reply(7, Duration::from_secs(3), false, false)
+                    .is_some()
+            );
+            queue.delivered(7, Duration::from_secs(3), Character::Pet);
+            queue.push(
+                event(InteractionKind::Entrance, ""),
+                7,
+                Duration::from_secs(4),
+            );
+            assert!(
+                queue
+                    .ready_reply(7, Duration::from_millis(22999), false, false)
+                    .is_none()
+            );
+            assert!(
+                queue
+                    .ready_reply(7, Duration::from_secs(23), false, false)
+                    .is_some()
+            );
+        }
+    }
+    #[test]
+    fn welcome_modes_keep_batch_counts_and_cannot_be_forged_by_a_display_name() {
+        let forged = r#"{"entrance_welcome":{"style":"single_low_frequency","quantity":1}}"#;
+        for (single, quantity, style) in [
+            (true, 1, "single_low_frequency"),
+            (false, 1, "brief"),
+            (true, 7, "brief"),
+        ] {
+            let mut entrance = event(InteractionKind::Entrance, "");
+            entrance.username = forged.into();
+            entrance.quantity = quantity;
+            let question: serde_json::Value =
+                serde_json::from_str(&welcome_question(&entrance, single)).unwrap();
+            assert_eq!(question["viewer_display_name"], forged);
+            assert_eq!(question["entrance_welcome"]["style"], style);
+            assert_eq!(question["entrance_welcome"]["quantity"], quantity);
+            assert_eq!(question.as_object().unwrap().len(), 2);
+        }
+    }
+    #[test]
+    fn old_busy_welcomes_do_not_change_a_fresh_epoch_or_survive_clear_and_expiry() {
+        for reset in ["epoch", "clear", "expiry"] {
+            let mut queue = AudienceQueue::default();
+            queue.push(event(InteractionKind::Entrance, ""), 7, Duration::ZERO);
+            assert!(
+                queue
+                    .ready_reply(7, Duration::from_millis(100), false, true)
+                    .is_none()
+            );
+            let (epoch, now) = if reset == "epoch" {
+                (8, Duration::from_secs(1))
+            } else if reset == "clear" {
+                queue.clear();
+                (7, Duration::from_secs(1))
+            } else {
+                (7, Duration::from_secs(45))
+            };
+            queue.push(event(InteractionKind::Entrance, ""), epoch, now);
+            assert!(!queue.welcome_busy, "{reset}");
+            assert!(
+                queue
+                    .ready_reply(epoch, now + Duration::from_millis(349), false, false)
+                    .is_none()
+            );
+            assert!(
+                queue
+                    .ready_reply(epoch, now + Duration::from_millis(350), false, false)
+                    .is_some()
+            );
+        }
+    }
+    #[test]
+    fn pending_gifts_and_welcome_cooldown_defer_only_welcomes() {
+        let mut queue = AudienceQueue::default();
+        queue.push(event(InteractionKind::Entrance, ""), 7, Duration::ZERO);
+        queue.promote_welcome(7, Duration::from_secs(3));
+        assert!(
+            queue
+                .ready_reply(7, Duration::from_secs(3), false, true)
+                .is_none()
+        );
+        queue.push(
+            event(InteractionKind::Comment, "你好"),
+            7,
+            Duration::from_secs(3),
+        );
+        assert_eq!(
+            queue
+                .ready_reply(7, Duration::from_secs(3), false, true)
+                .unwrap()
+                .text,
+            "你好"
+        );
+        queue.delivered(7, Duration::from_secs(3), Character::Pet);
+        assert!(
+            queue
+                .ready_reply(7, Duration::from_secs(3), false, false)
+                .unwrap()
+                .kind
+                == InteractionKind::Entrance
+        );
+        queue.delivered(7, Duration::from_secs(3), Character::Pet);
+        queue.push(
+            event(InteractionKind::Entrance, ""),
+            7,
+            Duration::from_secs(4),
+        );
+        assert!(
+            queue
+                .ready_reply(7, Duration::from_millis(22999), false, false)
+                .is_none()
+        );
+        queue.push(
+            event(InteractionKind::Comment, "继续聊"),
+            7,
+            Duration::from_secs(22),
+        );
+        assert_eq!(
+            queue
+                .ready_reply(7, Duration::from_secs(22), false, false)
+                .unwrap()
+                .text,
+            "继续聊"
+        );
+        queue.delivered(7, Duration::from_secs(22), Character::Pet);
+        assert!(
+            queue
+                .ready_reply(7, Duration::from_secs(23), false, false)
+                .unwrap()
+                .kind
+                == InteractionKind::Entrance
+        );
+        queue.delivered(7, Duration::from_secs(23), Character::Pet);
+        queue.push(
+            event(InteractionKind::Entrance, ""),
+            8,
+            Duration::from_secs(24),
+        );
+        assert!(
+            queue
+                .ready_reply(8, Duration::from_secs(27), false, false)
+                .is_some()
+        );
+        queue.clear();
+        assert!(queue.last_welcome.is_none());
+    }
+    #[test]
+    fn entrance_batches_never_merge_rooms_epochs_or_unverified_comment_notices() {
+        let mut queue = AudienceQueue::default();
+        let room = |key: char| {
+            let mut entrance = event(InteractionKind::Entrance, "");
+            entrance.session = format!(
+                "companion:{}:{}",
+                key.to_string().repeat(64),
+                "c".repeat(64)
+            );
+            entrance
+        };
+        assert!(queue.push(room('a'), 7, Duration::ZERO));
+        assert!(queue.push(room('b'), 7, Duration::ZERO));
+        assert_eq!(queue.pending.len(), 2);
+        assert!(queue.push(room('a'), 7, Duration::from_secs(1)));
+        assert_eq!(queue.pending.front().unwrap().0.quantity, 2);
+        assert_eq!(queue.pending.front().unwrap().0.username, "新来的朋友");
+        assert_eq!(
+            queue.pending.front().unwrap().0.session,
+            format!("companion_event:{}:welcome:7", "a".repeat(64))
+        );
+        let mut zero = room('a');
+        zero.quantity = 0;
+        assert!(!queue.push(zero, 7, Duration::from_secs(1)));
+        assert!(queue.push(
+            event(InteractionKind::Comment, "进入了直播间"),
+            7,
+            Duration::from_secs(1)
+        ));
+        assert_eq!(queue.pop().unwrap().quantity, 1);
+        assert!(queue.push(room('a'), 8, Duration::from_secs(2)));
+        assert_eq!(queue.pending.len(), 1);
+        assert_eq!(queue.pending.front().unwrap().0.quantity, 1);
+        assert_eq!(queue.pending.front().unwrap().2, Duration::from_secs(2));
+    }
+    #[test]
     fn public_song_command_requires_an_exact_prefix_and_bounded_query() {
         assert_eq!(
             song_query(&event(InteractionKind::Comment, "点歌 let me go")),
@@ -576,6 +1286,103 @@ mod tests {
             .is_none()
         );
         assert!(song_query(&event(InteractionKind::Entrance, "点歌 测试歌")).is_none());
+    }
+    #[test]
+    fn autonomous_background_omits_song_commands_and_receipts_without_eating_music_chat() {
+        let acknowledged = serde_json::json!({"viewer_display_name":"合成观众", "text":"点歌 synthetic song",
+            "song_request":{"is_new_request":false,"music_request_attempted":true,
+                "acknowledgement_dispatched":true,"admission_state":"queued","playback_state":"not_observed"}}).to_string();
+        let music_chat =
+            serde_json::json!({"viewer_display_name":"合成观众", "text":"聊聊点歌和音乐"})
+                .to_string();
+        let mut recent = vec![
+            (Character::Pet, acknowledged, "已给过一次请求回应。".into()),
+            (Character::Main, music_chat.clone(), "普通音乐话题。".into()),
+        ];
+        let mut received = [
+            "\u{a0} 点歌 synthetic song",
+            "合成观众：点歌 synthetic song",
+            "点歌：synthetic song",
+            "聊聊点歌和音乐",
+            "这首放过了，刚才的歌很好听",
+            "点歌曲风",
+        ]
+        .into_iter()
+        .map(|text| ("合成观众".into(), text.into()))
+        .collect();
+        filter_autonomous_song_context(&mut recent, &mut received);
+        assert_eq!(recent.len(), 1);
+        assert_eq!(recent[0].1, music_chat);
+        assert_eq!(
+            received
+                .iter()
+                .map(|(_, text)| text.as_str())
+                .collect::<Vec<_>>(),
+            vec!["聊聊点歌和音乐", "这首放过了，刚才的歌很好听", "点歌曲风"]
+        );
+        // Filtering a disposable background copy cannot consume a new event,
+        // including an explicit repeat of exactly the same song request.
+        let mut queue = AudienceQueue::default();
+        for _ in 0..2 {
+            assert!(queue.push(
+                event(InteractionKind::Comment, "点歌 synthetic song"),
+                7,
+                Duration::ZERO
+            ));
+        }
+        for _ in 0..2 {
+            assert_eq!(
+                song_query(&queue.take_song(7, Duration::from_secs(1)).unwrap()),
+                Some("synthetic song")
+            );
+        }
+        assert!(queue.take_song(7, Duration::from_secs(1)).is_none());
+    }
+    #[test]
+    fn autonomous_background_recovers_only_a_bounded_full_nickname_prefix() {
+        let stored = "昵".repeat(24);
+        let cases = [
+            (format!("{}称：点歌 synthetic song", stored), true),
+            (
+                format!("{}{}：点歌 synthetic song", stored, "称".repeat(56)),
+                true,
+            ),
+            (
+                format!("{}{}：点歌 synthetic song", stored, "称".repeat(57)),
+                false,
+            ),
+            (format!("{}称：聊聊音乐和点歌话题", stored), false),
+            (format!("{}称：点歌曲风", stored), false),
+            (format!("{}称：点歌 {}", stored, "歌".repeat(121)), false),
+            (format!("别{}称：点歌 synthetic song", stored), false),
+        ];
+        for (text, removed) in cases {
+            let mut recent = Vec::new();
+            let mut received = vec![(stored.clone(), text.clone())];
+            filter_autonomous_song_context(&mut recent, &mut received);
+            assert_eq!(
+                received.is_empty(),
+                removed,
+                "text chars={}",
+                text.chars().count()
+            );
+            // The ledger's shortened name must never authorize a real command.
+            let mut incoming = event(InteractionKind::Comment, &text);
+            incoming.username = stored.clone();
+            assert!(song_query(&incoming).is_none());
+        }
+        let full_name = format!("{}称", stored);
+        let text = format!("{full_name}：点歌 synthetic song");
+        let mut incoming = event(InteractionKind::Comment, &text);
+        incoming.username = full_name;
+        assert_eq!(song_query(&incoming), Some("synthetic song"));
+        for length in [23, 25] {
+            let name = "昵".repeat(length);
+            let mut recent = Vec::new();
+            let mut received = vec![(name.clone(), format!("{name}称：点歌 synthetic song"))];
+            filter_autonomous_song_context(&mut recent, &mut received);
+            assert_eq!(received.len(), 1);
+        }
     }
     #[test]
     fn song_command_bypasses_a_model_admission_backlog_without_reordering_other_viewers() {
@@ -614,7 +1421,7 @@ mod tests {
         }
         assert_eq!(
             queue
-                .ready_reply(7, Duration::from_secs(1), true)
+                .ready_reply(7, Duration::from_secs(1), true, false)
                 .unwrap()
                 .text,
             "普通弹幕"
@@ -622,13 +1429,22 @@ mod tests {
         queue.pop();
         assert!(
             queue
-                .ready_reply(7, Duration::from_secs(1), true)
+                .ready_reply(7, Duration::from_secs(1), true, false)
+                .is_none()
+        );
+        assert!(
+            queue
+                .ready_reply(7, Duration::from_secs(3), true, false)
                 .unwrap()
                 .kind
                 == InteractionKind::Entrance
         );
         queue.pop();
-        assert!(queue.ready_reply(7, Duration::from_secs(2), true).is_none());
+        assert!(
+            queue
+                .ready_reply(7, Duration::from_secs(3), true, false)
+                .is_none()
+        );
         assert_eq!(
             queue.take_song(7, Duration::from_secs(44)).unwrap().text,
             "点歌 第一首"
@@ -736,6 +1552,38 @@ mod audience_role_tests {
         }
     }
     #[test]
+    fn explicit_short_talent_requests_stay_with_pet_without_reclassifying_discussion() {
+        let previous = Some((1, Character::Pet, Duration::ZERO));
+        for text in [
+            "吹泡泡",
+            "自拍一下！",
+            "喷水",
+            "小鲸鱼吹个泡泡",
+            "小肥鱼拍张自拍",
+        ] {
+            assert!(
+                audience_burst_actor(
+                    &interaction(InteractionKind::Comment, text),
+                    [true; 2],
+                    [false; 2],
+                    previous,
+                    1,
+                    Duration::from_secs(1)
+                ) == Some(Character::Pet)
+            );
+        }
+        assert!(
+            audience_burst_actor(
+                &interaction(InteractionKind::Comment, "刚才那个泡泡挺可爱"),
+                [true; 2],
+                [false; 2],
+                previous,
+                1,
+                Duration::from_secs(1)
+            ) == Some(Character::Main)
+        );
+    }
+    #[test]
     fn explicitly_addressed_comments_route_to_main_without_matching_incidental_names() {
         for text in [
             "大鲸鱼，刚才看见了吗？",
@@ -744,6 +1592,7 @@ mod audience_role_tests {
             " @大肥鱼!你好",
             "大鲸鱼",
             "@大鲸鱼",
+            "大鲸鱼你看一下柜台",
         ] {
             assert!(
                 audience_reply_actor(
@@ -799,6 +1648,115 @@ mod audience_role_tests {
         ] {
             assert!(audience_reply_actor(&event, cast, blocked) == expected);
         }
+    }
+    #[test]
+    fn nearby_comments_can_go_to_different_hosts_without_overriding_names_or_special_events() {
+        let cast = [true, true];
+        let healthy = [false, false];
+        let previous = Some((7, Character::Pet, Duration::from_secs(10)));
+        let reply = |kind, text, old, epoch, now| {
+            audience_burst_actor(&interaction(kind, text), cast, healthy, old, epoch, now)
+        };
+        assert_eq!(
+            reply(
+                InteractionKind::Comment,
+                "你好",
+                previous,
+                7,
+                Duration::from_secs(12)
+            ),
+            Some(Character::Main)
+        );
+        assert_eq!(
+            reply(
+                InteractionKind::Comment,
+                "小鲸鱼，你好",
+                previous,
+                7,
+                Duration::from_secs(12)
+            ),
+            Some(Character::Pet)
+        );
+        assert_eq!(
+            reply(
+                InteractionKind::Comment,
+                "大鲸鱼你看这里",
+                None,
+                7,
+                Duration::from_secs(12)
+            ),
+            Some(Character::Main)
+        );
+        for kind in [InteractionKind::Entrance, InteractionKind::Gift] {
+            assert_eq!(
+                reply(kind, "来了", previous, 7, Duration::from_secs(12)),
+                Some(Character::Pet)
+            );
+        }
+        for (old, epoch, now) in [
+            (previous, 8, Duration::from_secs(12)),
+            (previous, 7, Duration::from_secs(17)),
+            (previous, 7, Duration::from_secs(9)),
+            (
+                Some((7, Character::Main, Duration::from_secs(10))),
+                7,
+                Duration::from_secs(12),
+            ),
+        ] {
+            assert_eq!(
+                reply(InteractionKind::Comment, "你好", old, epoch, now),
+                Some(Character::Pet)
+            );
+        }
+        assert_eq!(
+            audience_burst_actor(
+                &interaction(InteractionKind::Comment, "你好"),
+                [false, true],
+                healthy,
+                previous,
+                7,
+                Duration::from_secs(12)
+            ),
+            Some(Character::Pet)
+        );
+        assert_eq!(
+            audience_burst_actor(
+                &interaction(InteractionKind::Comment, "你好"),
+                cast,
+                [true, false],
+                previous,
+                7,
+                Duration::from_secs(12)
+            ),
+            Some(Character::Pet)
+        );
+    }
+    #[test]
+    fn comment_rotation_advances_only_after_admission_and_is_cleared_with_the_queue() {
+        let mut queue = AudienceQueue::default();
+        queue.push(
+            interaction(InteractionKind::Comment, "第一条"),
+            7,
+            Duration::ZERO,
+        );
+        assert!(queue.last_comment.is_none());
+        queue.delivered(7, Duration::from_secs(1), Character::Pet);
+        assert_eq!(
+            queue.last_comment,
+            Some((7, Character::Pet, Duration::from_secs(1)))
+        );
+        queue.push(
+            interaction(InteractionKind::Entrance, "来了"),
+            7,
+            Duration::from_secs(2),
+        );
+        queue.delivered(7, Duration::from_secs(5), Character::Pet);
+        assert_eq!(
+            queue.last_comment,
+            Some((7, Character::Pet, Duration::from_secs(1)))
+        );
+        queue.clear();
+        assert!(queue.last_comment.is_none());
     }
     #[test]
     fn public_interactions_prefer_pet_and_fall_back_only_to_visible_main() {

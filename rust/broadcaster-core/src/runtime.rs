@@ -297,11 +297,37 @@ impl<T> Runtime<T> {
     }
 
     pub fn start_next(&mut self, now: Duration) -> Result<Lease, RuntimeError> {
+        self.start_next_ready(now, [true, true])
+    }
+
+    /// `[main, pet]` readiness only filters dispatch; waiting entries keep their leases.
+    pub fn start_next_ready(
+        &mut self,
+        now: Duration,
+        ready: [bool; 2],
+    ) -> Result<Lease, RuntimeError> {
+        self.start_next_social_ready(now, ready, [false; 2])
+    }
+
+    /// A social outage exception filters by the trusted event kind as well as
+    /// actor. It cannot make a queued comment eligible through an entrance.
+    pub fn start_next_social_ready(
+        &mut self,
+        now: Duration,
+        ready: [bool; 2],
+        social_ready: [bool; 2],
+    ) -> Result<Lease, RuntimeError> {
         self.require_running()?;
         if self.inflight.is_some() {
             return Err(RuntimeError::InflightBusy);
         }
-        if self.scheduler.is_empty() {
+        let available = |entry: &Pending<T>| {
+            let actor = usize::from(entry.event.character == Character::Pet);
+            ready[actor]
+                || social_ready[actor]
+                    && matches!(entry.event.kind, EventKind::Gift | EventKind::Entrance)
+        };
+        if !self.scheduler.queue.iter().any(available) {
             return Err(RuntimeError::NoPending);
         }
         self.observe_time(now)?;
@@ -311,7 +337,18 @@ impl<T> Runtime<T> {
         {
             return Err(RuntimeError::SpeechRateLimited);
         }
-        let pending = self.scheduler.queue.pop().ok_or(RuntimeError::NoPending)?;
+        let mut waiting = Vec::new();
+        let selected = loop {
+            let Some(pending) = self.scheduler.queue.pop() else {
+                break None;
+            };
+            if available(&pending) {
+                break Some(pending);
+            }
+            waiting.push(pending);
+        };
+        self.scheduler.queue.extend(waiting);
+        let pending = selected.ok_or(RuntimeError::NoPending)?;
         let lease = pending.lease;
         self.inflight = Some(pending);
         self.last_speech = Some(now);

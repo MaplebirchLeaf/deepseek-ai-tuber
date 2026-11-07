@@ -3,16 +3,37 @@ from collections import OrderedDict
 from copy import deepcopy
 from html.parser import HTMLParser
 import json
+import os
 import re
 import threading
 import time
 import unicodedata
 from urllib.error import HTTPError, URLError
-from urllib.parse import quote, urlencode
+from urllib.parse import quote, urlencode, urlsplit
 from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
 
 
 BASE = 'https://wiki.biligame.com/probablystolen/'
+
+
+def _local_http_proxy(value):
+    """Accept a literal no-auth loopback endpoint, never a caller-supplied route."""
+    if not isinstance(value, str) or not 1 <= len(value) <= 128:
+        return None
+    try:
+        parsed = urlsplit(value)
+        port = parsed.port
+        if (parsed.scheme != 'http' or parsed.hostname not in ('127.0.0.1', '::1')
+                or port is None or not 1 <= port <= 65535
+                or parsed.username is not None or parsed.password is not None
+                or parsed.path or parsed.query or parsed.fragment):
+            return None
+        host = '[::1]' if parsed.hostname == '::1' else '127.0.0.1'
+        canonical = f'http://{host}:{port}'
+        # Also reject stripped controls, whitespace and empty ?/# suffixes.
+        return canonical if value == canonical else None
+    except ValueError:
+        return None
 
 
 class _NoRedirect(HTTPRedirectHandler):
@@ -63,14 +84,22 @@ class GameWiki:
     CACHE_SECONDS = 3600
     NAMES = {'game_wiki_search': 'query', 'game_wiki_read': 'title'}
 
-    def __init__(self):
+    def __init__(self, *, proxy_url=None):
         self._requests = 0
         self._last_request = 0
         self._blocked = False
         self._cache = OrderedDict()
         self._lock = threading.RLock()
-        # No proxy credentials inherited from the environment, cookie jar or login headers.
-        self._opener = build_opener(ProxyHandler({}), _NoRedirect())
+        if proxy_url is None:
+            proxy = next((valid for key in ('HTTPS_PROXY', 'https_proxy', 'HTTP_PROXY', 'http_proxy')
+                          if (valid := _local_http_proxy(os.environ.get(key))) is not None), None)
+        else:
+            proxy = _local_http_proxy(proxy_url)
+            if proxy is None:
+                raise ValueError('Wiki 只接受无认证的本机 HTTP 代理。')
+        # Explicit mapping disables urllib's general proxy discovery. Neither
+        # route installs authentication, cookies, redirects or secret headers.
+        self._opener = build_opener(ProxyHandler({'https': proxy} if proxy else {}), _NoRedirect())
 
     @staticmethod
     def _term(value):

@@ -1,8 +1,11 @@
 """Explicit media assembly. No import of the legacy brain, platforms or timers."""
 import asyncio
 from http.client import HTTPConnection, HTTPException
+import json
+import math
 import threading
-from time import monotonic_ns
+from time import monotonic, monotonic_ns, time
+from urllib.parse import urlencode
 from copy import deepcopy
 from pathlib import Path
 from .audio_adapter import build_speech_message, create_audio_executor, require_media_dispatch
@@ -23,7 +26,7 @@ class MockAudio:
 
 class MockProvider:
     def __init__(self, delay=0): self.delay = delay
-    async def complete(self, body, actor):
+    async def complete(self, body, actor, *, request_class=None):
         # A deterministic fixture, not an API request or a claim of model autonomy.
         await asyncio.sleep(self.delay)
         return {'choices': [{'index': 0, 'finish_reason': 'stop',
@@ -31,7 +34,7 @@ class MockProvider:
 
 
 class MediaPorts:
-    def __init__(self, config=None, *, mock=False, root=None, provider=None):
+    def __init__(self, config=None, *, mock=False, root=None, provider=None, reference=None):
         from utils.runtime_control import RuntimeControl
         from project_paths import ROOT
         self.root = Path(root or ROOT).resolve()
@@ -40,6 +43,11 @@ class MediaPorts:
         self._thinking_order = 0
         self._game_slot = threading.Lock()
         self._synthesis_slot = threading.Lock()
+        self._reference_lock = threading.RLock()
+        self._reference_scope = None
+        self._stage_slot = threading.Lock()
+        self._stage_cooldowns = {}
+        self.reference = reference
         from .broadcast_adapter import BroadcastAdapter
         self.broadcast = BroadcastAdapter(self.root, None if mock else config)
         self.runtime = RuntimeControl({'start_paused': True})
@@ -57,7 +65,9 @@ class MediaPorts:
             self.audio = Audio(str(config.config_path), capability_mode=True)
             self.songs = SongRequests(config, self.audio)
             self.game = ProbablyStolenBackend()
-            self.provider = provider or RawProvider(config)
+            self.provider = provider if provider is not None else RawProvider(config, config_path=config.config_path)
+            if provider is None:
+                self.provider.prepare_sdk()
             def builder(actor, text):
                 speech = config.get('small_character', 'speech') or {} if actor == 'pet' else {}
                 selected = speech.get('provider') or config.get('audio_synthesis_type')
@@ -77,6 +87,9 @@ class MediaPorts:
         self._build_speech = builder
         self.executor = create_audio_executor(self.runtime, self.audio, builder, command_mode='monotonic')
         if self.songs is not None: self.songs.start()
+        if not mock and self.reference is None:
+            from .game_reference import GameReference
+            self.reference = GameReference(reference_path=self.root / 'configs/game_skills/probably-stolen-reference.json')
 
     def notify_thinking(self, on, actor):
         """Best-effort owned presentation, never model content or a caller URL."""
@@ -91,6 +104,71 @@ class MediaPorts:
             return False
         finally:
             connection.close()
+
+    def _stage_effect(self, name, actor):
+        if self.mock:
+            return
+        connection = HTTPConnection('127.0.0.1', 5500, timeout=.2)
+        try:
+            payload = {'name': name, 'actor': actor, 'order': monotonic_ns()}
+            if name != 'talent:cancel':
+                payload['expires_at_ms'] = int(time()*1000) + 1500
+            connection.request('GET', '/effect?' + urlencode(payload))
+            response = connection.getresponse()
+            if response.status != 200:
+                raise CapabilityRejected('stage_unavailable')
+            raw = response.read(4097)
+            if len(raw) > 4096:
+                raise CapabilityRejected('stage_unavailable')
+            reply = json.loads(raw)
+            if (type(reply) is not dict or type(reply.get('code')) is not int or reply['code'] != 200
+                    or reply.get('applied', True) is not True
+                    or reply.get('name') != name or reply.get('actor') != actor
+                    or type(reply.get('seq')) is not int or not 1 <= reply['seq'] < 2**64
+                    or type(reply.get('at')) not in (int, float)
+                    or not math.isfinite(reply['at']) or reply['at'] <= 0):
+                raise CapabilityRejected('stage_unavailable')
+        except (OSError, HTTPException, ValueError, UnicodeError, OverflowError):
+            raise CapabilityRejected('stage_unavailable') from None
+        finally:
+            connection.close()
+
+    def stage(self, action, data, actor, lease):
+        # Only the Rust owner can reach this fixed, small inventory through RPC.
+        if actor not in ('main', 'pet'):
+            raise CapabilityRejected('invalid_actor')
+        if action == 'perform':
+            if actor != 'pet': raise CapabilityRejected('invalid_actor')
+            name = data.get('name')
+            if type(name) is not str or name not in ('spray', 'bubble', 'selfie'):
+                raise CapabilityRejected('invalid_stage_action')
+            effect, key, cooldown = 'talent:' + name, 'perform', 8.
+        elif action == 'react':
+            from .executor import gift_gesture
+            effect = 'gift:gesture:' + gift_gesture(data.get('gesture'))
+            key, cooldown = 'react:' + actor, .4
+        else:
+            raise CapabilityRejected('invalid_stage_action')
+        if not self._stage_slot.acquire(blocking=False):
+            raise CapabilityRejected('stage_busy')
+        try:
+            if not lease.is_current(): raise CapabilityRejected('cancelled')
+            current = monotonic()
+            if current < self._stage_cooldowns.get(key, 0):
+                raise CapabilityRejected('stage_cooldown')
+            self._stage_effect(effect, actor)
+            if not lease.is_current(): raise CapabilityRejected('cancelled')
+            self._stage_cooldowns[key] = current + cooldown
+            return {'status': 'sent', **({'simulated': True} if self.mock else {})}
+        finally:
+            self._stage_slot.release()
+
+    def cancel_stage(self):
+        # Serialize a newer cancellation after any bounded in-flight send. The
+        # server's order gate also rejects a timed-out older HTTP request arriving late.
+        with self._stage_slot:
+            try: self._stage_effect('talent:cancel', 'both')
+            except CapabilityRejected: pass
 
     def speech_status(self):
         if self.mock:
@@ -165,6 +243,40 @@ class MediaPorts:
             return {'status': 'unavailable', 'source': 'live_process', 'reason': 'mock_game'}
         return self.game.read_state()
 
+    def reset_game_reference(self):
+        """Revoke old references without replacing an occupied HTTP worker."""
+        with self._reference_lock:
+            self._reference_scope = None
+            if self.reference is not None: self.reference.reset()
+
+    def game_reference(self, action, parameters, generation, lease, boot_id, epoch):
+        """Nonblocking owned lookup/status; no game input, provider or speech."""
+        from dataclasses import asdict
+        from .game_reference import ReferenceScope
+        with self._reference_lock:
+            self.check_game_generation(generation)
+            if self.game_mode != 'auto' or not lease.is_current():
+                raise CapabilityRejected('game_not_running')
+            if self.reference is None:
+                return {'ok':False,'status':'unavailable','untrusted':True,
+                    'reference_only':True,'not_for_broadcast':True}
+            session = getattr(self.game, 'frame_session_id', None)
+            if (type(session) is not str or len(session)!=64
+                    or any(char not in '0123456789abcdef' for char in session)):
+                raise CapabilityRejected('game_reference_unavailable')
+            scope = ReferenceScope(boot_id, epoch, generation, session)
+            if self._reference_scope != scope:
+                self.reference.reset(scope)
+                self._reference_scope = scope
+            if action == 'status':
+                result = self.reference.snapshot(scope)
+            else:
+                name = {'search':'game_wiki_search','read':'game_wiki_read'}.get(action)
+                if name is None: raise CapabilityRejected('invalid_reference_request')
+                result = self.reference.request(scope, name, parameters)
+            if not lease.is_current(): raise CapabilityRejected('cancelled')
+            return {**result, 'scope':asdict(scope)}
+
     def check_game_generation(self, value, *, new=False):
         if type(value) is not int or not 0 < value < 2**64:
             raise CapabilityRejected('invalid_game_generation')
@@ -178,6 +290,7 @@ class MediaPorts:
         self.game_generation = generation
         self.game_epoch += 1
         self.game_mode = 'auto' if action == 'resume' else 'manual'
+        self.reset_game_reference()
         if action == 'estop' and self.game is not None: self.game.estop()
         return {'mode': self.game_mode, 'simulated': self.mock, 'game_generation': generation}
 
@@ -224,6 +337,9 @@ class MediaPorts:
 
     def close(self):
         self.game_mode = 'manual'; self.game_epoch += 1
+        with self._reference_lock:
+            self._reference_scope = None
+            if self.reference is not None: self.reference.close()
         self.broadcast.close()
         if self.songs is not None: self.songs.close()
         try:

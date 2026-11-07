@@ -18,8 +18,9 @@
     let lastToken, lastReply, pending;
     let transportPaused = false, transportGeneration = 0;
     let pollTimer, unsubscribe;
-    let manualUntil = 0, lastMood = 0, active;
+    let manualUntil = 0, lastMood = 0, lastTalent = 0, active;
     let motion = null, restore = null, gesture = null;
+    let reaction = null;
     const expressions = new Map, affected = new Set;
     let parameterIndices;
     function parameterIndex(model, id) {
@@ -115,6 +116,21 @@
       if (active?.kind === "motion")
         active.phase = "完成并复位";
     }
+    function finishReaction(model) {
+      const current = reaction;
+      if (!current)
+        return;
+      reaction = null;
+      if (motion && motion === current.motion)
+        finishMotion(model);
+      if (gesture === current.gesture)
+        gesture = null;
+      clearExpressions();
+      for (const [name, item] of current.previous) {
+        if (!item.ending && (!item.until || item.until > Date.now()))
+          expressions.set(name, item);
+      }
+    }
     function beginMotion(model, entry) {
       if (motion)
         finishMotion(model);
@@ -208,13 +224,34 @@
       const age = Date.now() / 1000 - Number(data.effect_at);
       if (age < 0 || age > 12 || !["both", actor].includes(data.effect_actor || "both"))
         return;
+      const expires = data.effect_expires_at_ms == null ? undefined : data.effect_expires_at_ms;
+      if (expires !== undefined && (!Number.isSafeInteger(expires) || expires <= Date.now() || expires - Date.now() > 2000))
+        return;
+      if (data.effect === "talent:cancel") {
+        pending = { kind: "cancel", name: "cancel", automatic: true, token };
+        return;
+      }
+      const reaction = /^gift:gesture:(nod|look|tilt|bounce)$/.exec(data.effect || "");
+      if (reaction) {
+        pending = { kind: "react", name: reaction[1], automatic: true, token, expires };
+        return;
+      }
+      const talent = /^talent:(spray|bubble|selfie)$/.exec(data.effect || "");
+      if (talent) {
+        if (expires === undefined || actor !== "pet" || modelName !== "DSWhale" || !enabled() || Date.now() < manualUntil || motion || reaction || Date.now() - lastTalent < 8000)
+          return;
+        const names = { spray: "鲸鱼喷水", bubble: "吹泡泡糖", selfie: "自拍" };
+        pending = { kind: "motion", name: names[talent[1]], automatic: true, token, expires };
+        lastTalent = Date.now();
+        return;
+      }
       const match = /^live2d:(reset|clear|expression|motion|performance)(?::(.+))?$/.exec(data.effect || "");
       if (match)
         pending = { kind: match[1], name: match[2] || "恢复默认", token };
     }
     function automatic(data) {
       const reply = `${data.id}:${data.at}`;
-      if (enabled() && Date.now() > manualUntil && !motion) {
+      if (enabled() && Date.now() > manualUntil && !motion && !reaction) {
         if (lastReply !== undefined && reply !== lastReply && Date.now() / 1000 - Number(data.at) < 10) {
           if ((data.speaker || "main") === actor) {
             const mood = performance.emotion(data.text || "");
@@ -284,6 +321,43 @@
       return;
     }
     function apply(model, command) {
+      if (command.kind === "cancel") {
+        finishReaction(model);
+        if (motion?.automatic)
+          finishMotion(model);
+        if (gesture?.automatic)
+          gesture = null;
+        if (window.__songroomGesture?.automatic)
+          window.__songroomGesture = null;
+        if (active?.automatic)
+          active.phase = "已取消";
+        return;
+      }
+      if (command.automatic && (!enabled() || Date.now() < manualUntil || command.expires !== undefined && Date.now() >= command.expires))
+        return;
+      if (command.automatic && reaction && command.kind !== "react")
+        return;
+      if (command.kind === "react") {
+        if (motion && !motion.automatic)
+          return;
+        finishReaction(model);
+        if (motion?.automatic)
+          finishMotion(model);
+        const preset = performance.reaction(modelName, command.name);
+        if (!preset)
+          return;
+        gesture = { name: command.name, at: Date.now(), automatic: true };
+        reaction = { previous: new Map([...expressions].map(([name, item]) => [name, { ...item }])), until: Date.now() + 1800, gesture };
+        for (const name of preset.expressions)
+          enableExpression(name, reaction.until);
+        const entry = motionByName(preset.motion);
+        if (entry && model._motions.getValue(`${entry.group}_${entry.index}`)) {
+          reaction.motion = beginMotion(model, entry);
+          reaction.motion.automatic = true;
+        }
+        active = { ...command, phase: "已回应" };
+        return;
+      }
       if (["expression", "clear"].includes(command.kind) && !expressionByName(command.name))
         throw new Error("未知表情");
       if (command.kind === "performance" && !performance.preset(modelName, command.name))
@@ -292,6 +366,7 @@
         throw new Error("未知动作");
       if (!command.automatic) {
         manualUntil = command.kind === "reset" ? 0 : Date.now() + 15000;
+        finishReaction(model);
         if (motion)
           finishMotion(model);
       }
@@ -315,7 +390,7 @@
         const entry = motionByName(command.name);
         if (!entry)
           throw new Error("未知动作");
-        beginMotion(model, entry);
+        beginMotion(model, entry).automatic = command.automatic;
       } else if (command.kind === "performance")
         playPerformance(model, command.name, command.automatic);
       active = { ...command, phase: command.kind === "reset" ? "已交回自动" : "已应用" };
@@ -335,11 +410,14 @@
         if (!enabled()) {
           if (pending?.automatic)
             pending = null;
+          finishReaction(model);
           if (motion?.automatic)
             finishMotion(model);
           if (gesture?.automatic)
             gesture = null;
         }
+        if (reaction && Date.now() >= reaction.until)
+          finishReaction(model);
         if (pending) {
           const command = pending;
           pending = null;

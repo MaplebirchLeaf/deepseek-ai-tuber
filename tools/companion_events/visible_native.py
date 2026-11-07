@@ -122,8 +122,10 @@ def desktop_unlocked():
         raise ReaderRejected('desktop_locked_or_unknown')
 
 
-def _canonical_gift_identity(sender, name):
-    return hashlib.sha256(json.dumps(['typed-system-gift-v1',sender,name],
+def _canonical_gift_identity(name):
+    # The feed tracks the proven sender separately. A display-name change must
+    # not make the same gift type become a new cumulative counter.
+    return hashlib.sha256(json.dumps(['typed-system-gift-v2',name],
         ensure_ascii=False,separators=(',',':')).encode()).hexdigest()
 
 
@@ -144,7 +146,7 @@ def _system_gift_shape(row):
             or sender and current and sender!=current):
         return None
     sender=sender or current
-    identity=_canonical_gift_identity(sender,name)
+    identity=_canonical_gift_identity(name)
     return int(match[2]),identity,sender,name
 
 
@@ -223,7 +225,7 @@ def gift_values(snapshot, config, spans=None):
             # decorative text outside them. Keep the same canonical combo.
             sender=row.get('nickname','').strip(' :：\t\r\n')
             if sender:
-                row['gift_identity']=_canonical_gift_identity(sender,next(iter(names)))
+                row['gift_identity']=_canonical_gift_identity(next(iter(names)))
         if row.get('quantity') is not None:
             continue
         recovered=_system_gift_template(row,prices)

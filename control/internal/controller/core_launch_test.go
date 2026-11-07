@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -86,5 +87,24 @@ func TestCoreReadinessRequiresRustBackend(t *testing.T) {
 				t.Errorf("backend %q accepted=%v", backend, got)
 			}
 		})
+	}
+}
+
+func TestStageSignalsSharePrivateStateOutsideTheCheckout(t *testing.T) {
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	t.Setenv("LUNA_STAGE_SIGNAL_DIR", "")
+	root := t.TempDir()
+	state, err := StateDirectory(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := "LUNA_STAGE_SIGNAL_DIR=" + filepath.Join(state, "stage-signals")
+	if !slices.Contains(Environment(root, "fixture.json"), want) {
+		t.Fatal("stage and media must share volatile signals outside the checkout")
+	}
+	custom := filepath.Join(t.TempDir(), "isolated-signals")
+	t.Setenv("LUNA_STAGE_SIGNAL_DIR", custom)
+	if !slices.Contains(Environment(root, "fixture.json"), "LUNA_STAGE_SIGNAL_DIR="+custom) {
+		t.Fatal("explicit rehearsal signal directory was overwritten")
 	}
 }

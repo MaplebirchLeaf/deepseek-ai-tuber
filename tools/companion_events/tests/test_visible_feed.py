@@ -204,6 +204,47 @@ def test_same_proven_viewer_renaming_during_metadata_loss_does_not_restart_a_com
     assert new['combo_key']==combo and new['quantity']==2 and new['viewer_key']=='a'*64
 
 
+@pytest.mark.parametrize('gap',[False,True])
+def test_complete_system_gift_sender_rename_keeps_proven_viewer_combo(monkeypatch,gap):
+    from tools.companion_events import visible_native as native,gift_catalog
+    prices=[{'小心心':1}]
+    monkeypatch.setattr(gift_catalog,'load_prices',lambda _:prices[0])
+    config={'prefix':'/private/prefix','gift_catalog':'/private/prefix/drive_c/users/fixture/AppData/Roaming/webcast_mate/WBStore/giftStore.json'}
+    def version(name,count):
+        item=row(kind='gift',text=f'{name} 送出 小心心 x{count}')
+        item.update(nickname=name,viewer_key='a'*64)
+        value=snapshot(item);native.gift_values(value,config)
+        return value
+    f=feed();f.accept(snapshot());f.accept(version('旧昵称',1))
+    first=f.poll();combo=first['events'][0]['combo_key'];f.ack(first['batch_id'])
+    if gap:
+        prices[0]={};f.accept(version('新昵称',2));unknown=f.poll()
+        assert len(unknown['events'])==1 and unknown['events'][0]['kind']=='comment'
+        f.ack(unknown['batch_id']);prices[0]={'小心心':1}
+    f.accept(version('新昵称',2));event=f.poll()['events'][0]
+    assert event['kind']=='gift' and event['quantity']==2 and event['combo_key']==combo
+    assert event['viewer_key']=='a'*64
+
+
+@pytest.mark.parametrize('changed',['viewer','gift','anonymous_name'])
+def test_complete_gift_templates_keep_distinct_sender_and_gift_boundaries(monkeypatch,changed):
+    from tools.companion_events import visible_native as native,gift_catalog
+    monkeypatch.setattr(gift_catalog,'load_prices',lambda _:{'小心心':1,'玫瑰':2})
+    config={'prefix':'/private/prefix','gift_catalog':'/private/prefix/drive_c/users/fixture/AppData/Roaming/webcast_mate/WBStore/giftStore.json'}
+    def version(name,gift,key):
+        item=row(kind='gift',text=f'{name} 送出 {gift} x1');item['nickname']=name
+        if key:item['viewer_key']=key*64
+        value=snapshot(item);native.gift_values(value,config);return value
+    f=feed();f.accept(snapshot())
+    f.accept(version('旧昵称','小心心',None if changed=='anonymous_name' else 'a'))
+    first=f.poll();combo=first['events'][0]['combo_key'];f.ack(first['batch_id'])
+    f.accept(version('新昵称' if changed=='anonymous_name' else '旧昵称',
+        '玫瑰' if changed=='gift' else '小心心',
+        None if changed=='anonymous_name' else 'b' if changed=='viewer' else 'a'))
+    event=f.poll()['events'][0]
+    assert event['combo_key']!=combo and event['quantity']==1
+
+
 def test_known_counter_survives_a_catalogue_and_count_span_gap_without_losing_its_increment(monkeypatch):
     from tools.companion_events import visible_native as native,gift_catalog
     prices=[{'小心心':1}]

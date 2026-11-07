@@ -8,6 +8,7 @@ import re
 import secrets
 import threading
 from .executor import CapabilityRejected, CommandEnvelope, gift_gesture
+from .provider import ProviderRateLimited
 
 MAX_FRAME = 2*1024*1024
 BASE = {'protocol', 'rpc_id', 'op'}
@@ -21,6 +22,7 @@ PARAMETERS = {
     'speech.gift': ENVELOPE | {'text', 'gesture'},
     'speech.priority': ENVELOPE | {'text'}, 'speech.background': ENVELOPE | {'text'}, 'speech.synthesize': ENVELOPE | {'text'},
     'speech.cancel': ENVELOPE, 'speech.register_asset': ENVELOPE | {'file_path'},
+    'stage.perform': ENVELOPE | {'name'}, 'stage.react': ENVELOPE | {'gesture'},
     'speech.replay': ENVELOPE | {'asset_id', 'content'},
     'music.play': ENVELOPE | {'query'}, 'music.skip': ENVELOPE, 'music.stop': ENVELOPE,
     'music.volume': ENVELOPE | {'percent'}, 'music.status': OWNER, 'game.status': OWNER,
@@ -31,6 +33,9 @@ PARAMETERS = {
     'game.move': ENVELOPE | GAME_GENERATION | {'x', 'y'}, 'game.click': ENVELOPE | GAME_GENERATION | {'x', 'y'},
     'game.right_click': ENVELOPE | GAME_GENERATION | {'x', 'y'},
     'game.drag': ENVELOPE | GAME_GENERATION | {'fromX', 'fromY', 'toX', 'toY'},
+    'game.reference.search': ENVELOPE | GAME_GENERATION | {'query'},
+    'game.reference.read': ENVELOPE | GAME_GENERATION | {'title'},
+    'game.reference.status': ENVELOPE | GAME_GENERATION,
 }
 
 
@@ -57,6 +62,7 @@ class Worker:
         self.provider_task = self.game_task = self.synthesis_task = None
         self.broadcast_task = None
         self.state_task = None
+        self.stage_task = None
         self.state_thread = None
         self.assets = {}
         self.closed = False
@@ -82,10 +88,17 @@ class Worker:
         try: self.ports.notify_thinking(on, actor)
         except Exception: pass
 
-    async def reply(self, rpc_id, *, result=None, error=None):
+    async def reply(self, rpc_id, *, result=None, error=None, retry_after_seconds=None):
         if self.closed: return
         value = {'protocol': 1, 'rpc_id': rpc_id, 'ok': error is None}
         value.update({'result': result} if error is None else {'error': error})
+        if error == 'provider_rate_limited':
+            if type(retry_after_seconds) is int and 1 <= retry_after_seconds <= 300:
+                value['retry_after_seconds'] = retry_after_seconds
+            else:
+                value = {'protocol': 1, 'rpc_id': rpc_id, 'ok': False, 'error': 'invalid_response'}
+        elif retry_after_seconds is not None:
+            value = {'protocol': 1, 'rpc_id': rpc_id, 'ok': False, 'error': 'invalid_response'}
         try:
             encoded = json.dumps(value, ensure_ascii=False, allow_nan=False).encode()+b'\n'
             if len(encoded)>MAX_FRAME: raise ValueError('oversized_response')
@@ -97,7 +110,7 @@ class Worker:
     def envelope(self, data):
         return CommandEnvelope(data['boot_id'], data['epoch'], data['command_id'], data['actor'])
 
-    async def background(self, rpc_id, lease, operation, *args, plan=None):
+    async def background(self, rpc_id, lease, operation, *args, plan=None, request_class=None):
         if plan is not None:
             plan['started'] = True
         try:
@@ -108,7 +121,9 @@ class Worker:
                 token = self.begin_thinking(lease, args[1])
                 try:
                     if not lease.is_current(): raise CapabilityRejected('cancelled')
-                    value = {'completion': await self.ports.provider.complete(*args)}
+                    completion = (self.ports.provider.complete(*args, request_class=request_class)
+                                  if request_class is not None else self.ports.provider.complete(*args))
+                    value = {'completion': await completion}
                 finally:
                     self.end_thinking(token)
             else:
@@ -117,7 +132,8 @@ class Worker:
                 loop = asyncio.get_running_loop(); future = loop.create_future()
                 def execute():
                     try:
-                        execute_port = self.ports.game_execute if operation == 'game' else self.ports.synthesize
+                        execute_port = getattr(self.ports, {'game':'game_execute', 'synthesis':'synthesize',
+                                                          'stage':'stage'}[operation])
                         outcome, error = execute_port(*args, lease), None
                     except Exception as caught: outcome, error = None, caught
                     def finish():
@@ -134,11 +150,16 @@ class Worker:
             await self.reply(rpc_id, result=value)
         except asyncio.CancelledError:
             await self.reply(rpc_id, error='provider_preempted' if plan is not None and plan['preempted'] and lease.is_current() else 'cancelled')
+        except ProviderRateLimited as error:
+            await self.reply(rpc_id, error=error.code, retry_after_seconds=error.retry_after_seconds)
         except CapabilityRejected as error:
-            await self.reply(rpc_id, error=error.code)
+            code = ('cancelled' if error.code in ('welcome_timeout', 'provider_unavailable', 'provider_cooling_down')
+                    and not lease.is_current() else error.code)
+            await self.reply(rpc_id, error=code)
         except Exception:
             error = ('provider_preempted' if plan is not None and plan['preempted'] and lease.is_current()
-                     else {'provider':'provider_failed','game':'game_failed','synthesis':'synthesis_failed'}[operation])
+                     else {'provider':'provider_failed','game':'game_failed','synthesis':'synthesis_failed',
+                           'stage':'stage_unavailable'}[operation])
             await self.reply(rpc_id, error=error)
         finally:
             if plan is not None and self.provider_plan is plan:
@@ -147,10 +168,12 @@ class Worker:
     def revoke_background(self):
         self.end_thinking()
         self.provider_plan = None
-        for task in (self.provider_task, self.game_task, self.synthesis_task, self.broadcast_task, self.state_task):
+        for task in (self.provider_task, self.game_task, self.synthesis_task, self.broadcast_task, self.state_task, self.stage_task):
             if task is not None and not task.done(): task.cancel()
+        self.ports.cancel_stage()
         self.ports.game_mode = 'manual'
         self.ports.game_epoch += 1
+        self.ports.reset_game_reference()
 
     async def game_state_query(self, rpc, data):
         # This read may need bounded cold discovery. Keep control/estop on the
@@ -218,7 +241,10 @@ class Worker:
         rpc, op = data['rpc_id'], data.get('op')
         try:
             plan_fields = op == 'provider.complete' and set(data) == BASE | PARAMETERS['provider.complete'] | {'planning_id','game_generation'}
-            if type(op) is not str or op not in PARAMETERS or (set(data) != BASE | PARAMETERS[op] and not plan_fields):
+            social_fields = op == 'provider.complete' and set(data) == BASE | PARAMETERS['provider.complete'] | {'request_class'}
+            if type(op) is not str or op not in PARAMETERS or (set(data) != BASE | PARAMETERS[op] and not plan_fields and not social_fields):
+                raise CapabilityRejected('invalid_request')
+            if social_fields and (type(data['request_class']) is not str or data['request_class'] not in ('welcome','gift')):
                 raise CapabilityRejected('invalid_request')
             executor = self.ports.executor
             if op == 'hello':
@@ -233,7 +259,10 @@ class Worker:
             elif op == 'control':
                 result = executor.control(data['boot_id'], data['epoch'], data['action'])
                 if data['action'] != 'resume': self.revoke_background()
-                elif self._thinking is not None and not self._thinking[2].is_current(): self.end_thinking()
+                else:
+                    self.ports.reset_game_reference()
+                    self.ports.cancel_stage()
+                    if self._thinking is not None and not self._thinking[2].is_current(): self.end_thinking()
                 if data['action'] == 'estop' and self.ports.songs is not None: self.ports.songs.control('stop')
             elif op in ('music.status', 'game.status', 'speech.status'):
                 executor.check_owner(data['boot_id'], data['epoch'], data['actor'])
@@ -295,10 +324,16 @@ class Worker:
                         if type(data[key]) is not int or not 0 <= data[key] < 4096:
                             raise CapabilityRejected('invalid_coordinates')
                     if self.game_task is not None and not self.game_task.done(): raise CapabilityRejected('game_busy')
+                if op.startswith('stage.') and self.stage_task is not None and not self.stage_task.done():
+                    raise CapabilityRejected('stage_busy')
                 cleanup = op in ('speech.register_asset', 'speech.synthesize', 'music.stop', 'music.volume') or (
                     op == 'game.control' and data['action'] in ('pause', 'takeover', 'estop'))
                 lease = executor.claim(self.envelope(data), require_running=not cleanup,
                     allow_paused=op in ('music.play', 'music.skip'))
+                if op.startswith('stage.'):
+                    self.stage_task = asyncio.create_task(self.background(rpc, lease, 'stage', op.split('.')[1],
+                        {key:data[key] for key in PARAMETERS[op]-ENVELOPE}, data['actor']))
+                    return
                 if op == 'provider.complete':
                     plan = None
                     if plan_fields:
@@ -313,7 +348,8 @@ class Worker:
                         plan = {'identity':(data['boot_id'],data['epoch'],data['game_generation'],data['planning_id']),
                                 'lease':lease,'preempted':False,'started':False}
                     self.provider_plan = plan
-                    self.provider_task = asyncio.create_task(self.background(rpc, lease, 'provider', data['body'], data['actor'], plan=plan))
+                    self.provider_task = asyncio.create_task(self.background(rpc, lease, 'provider', data['body'], data['actor'],
+                        plan=plan, request_class=data.get('request_class')))
                     return
                 if op == 'speech.synthesize':
                     self.synthesis_task = asyncio.create_task(self.background(rpc, lease, 'synthesis', data['text'], data['actor']))
@@ -332,6 +368,10 @@ class Worker:
                         raise CapabilityRejected('asset_changed')
                     result = self.ports.replay(path, data['content'], data['actor'], lease)
                 elif op == 'game.control': result = self.ports.game_control(data['action'], data['game_generation'])
+                elif op.startswith('game.reference.'):
+                    result = self.ports.game_reference(op.rsplit('.',1)[1],
+                        {key:data[key] for key in PARAMETERS[op]-ENVELOPE-GAME_GENERATION},
+                        data['game_generation'],lease,data['boot_id'],data['epoch'])
                 else: result = self.ports.music(op.split('.')[1], data)
             await self.reply(rpc, result=result)
         except CapabilityRejected as error:
@@ -345,7 +385,7 @@ class Worker:
         self.closed = True
         self.revoke_background()
         self.ports.broadcast.close()
-        await asyncio.gather(*(task for task in (self.provider_task, self.game_task, self.synthesis_task, self.broadcast_task, self.state_task)
+        await asyncio.gather(*(task for task in (self.provider_task, self.game_task, self.synthesis_task, self.broadcast_task, self.state_task, self.stage_task)
                                if task is not None), return_exceptions=True)
         self.assets.clear()
         try:

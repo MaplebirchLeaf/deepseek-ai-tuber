@@ -55,6 +55,60 @@ def test_provider_reuses_one_owned_client_without_retries_and_closes_it_once(mon
     asyncio.run(run())
 
 
+def test_sdk_preparation_only_loads_modules_without_credentials_client_or_network():
+    import os
+    import subprocess
+    import sys
+    script = '''
+import socket, sys
+from capabilities.provider import RawProvider
+assert 'openai' not in sys.modules and 'httpx2' not in sys.modules
+def forbidden(*args, **kwargs): raise AssertionError('network must not start')
+socket.socket.connect = forbidden
+class Config:
+    def get(self, *_): raise AssertionError('preparation cannot read credentials')
+provider = RawProvider(Config())
+provider.prepare_sdk()
+assert 'openai' in sys.modules and 'httpx2' in sys.modules
+assert provider._client is None and provider._client_fingerprint is None
+print('prepared without client or network')
+'''
+    result = subprocess.run([sys.executable, '-c', script], capture_output=True, text=True,
+                            timeout=10, env={**os.environ, 'LUNA_CAPABILITY_WORKER': '1'})
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.strip() == 'prepared without client or network'
+
+
+@pytest.mark.parametrize('mock,injected', [(False,False),(False,True),(True,False),(True,True)])
+def test_only_owned_live_provider_prepares_sdk_before_worker_ready(monkeypatch, tmp_path, mock, injected):
+    from capabilities.live import MediaPorts, MockAudio
+    from capabilities.stdio import Worker
+    from fakes import FakeConfig
+    from utils import audio, probably_stolen_backend, song_requests
+    events = []
+    class Audio(MockAudio):
+        def __init__(self, *_args, **_kwargs): super().__init__()
+    monkeypatch.setattr(audio, 'Audio', Audio)
+    monkeypatch.setattr(song_requests, 'SongRequests', lambda *_: SimpleNamespace(
+        start=lambda: None, close=lambda: None, control=lambda _: None))
+    monkeypatch.setattr(probably_stolen_backend, 'ProbablyStolenBackend', lambda: object())
+    monkeypatch.setattr(RawProvider, 'prepare_sdk', lambda self: events.append('prepared'), raising=False)
+    config = FakeConfig({}); config.config_path = tmp_path/'unused.json'
+    supplied = object() if injected else None
+    async def run():
+        ports = MediaPorts(config, mock=mock, provider=supplied, root=tmp_path)
+        replies = []
+        worker = Worker(ports, replies.append)
+        try:
+            await worker.handle({'protocol':1, 'rpc_id':'r1', 'op':'hello'})
+            assert json.loads(replies[0])['result']['ready'] is True
+            events.append('ready')
+            if injected: assert ports.provider is supplied
+        finally: await worker.close()
+    asyncio.run(run())
+    assert events == (['prepared','ready'] if not mock and not injected else ['ready'])
+
+
 def test_provider_rotates_credentials_without_retaining_them_in_pool_identity(monkeypatch):
     monkeypatch.delenv('DEEPSEEK_API_KEY', raising=False)
     monkeypatch.delenv('OPENAI_API_KEY', raising=False)
@@ -228,7 +282,8 @@ def test_chat_has_a_total_deadline_and_releases_a_stalled_provider_without_retry
         return SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=create)), close=close)
     request = body({'type': 'json_object'})
     del request['response_format']
-    with pytest.raises(TimeoutError):
+    from capabilities.executor import CapabilityRejected
+    with pytest.raises(CapabilityRejected, match='^provider_unavailable$'):
         asyncio.run(complete_and_close(RawProvider(Config(), factory), request, 'pet'))
     assert len(calls) == 1 and closed == [True]
     assert options[0]['timeout'] == .02 and options[0]['max_retries'] == 0
@@ -285,13 +340,24 @@ def test_provider_failure_logs_only_fixed_shape_and_preserves_error_without_retr
 
     data = body({'type': 'json_object'})
     data['messages'][0]['content'] = 'PRIVATE_PROMPT PRIVATE_REASONING'
+    from capabilities.provider import ProviderRateLimited
+    from capabilities.executor import CapabilityRejected
+    transient = failure in ('timeout', 'connection', 503)
     with caplog.at_level(logging.WARNING, logger='capabilities.provider'):
-        with pytest.raises(type(error)) as caught:
+        with pytest.raises(ProviderRateLimited if failure == 429 else CapabilityRejected if transient else type(error)) as caught:
             asyncio.run(complete_and_close(RawProvider(Config(), factory), data, actor))
-    assert caught.value is error
+    if failure == 429:
+        assert caught.value.code == 'provider_rate_limited' and caught.value.retry_after_seconds == 30
+    elif transient:
+        assert caught.value.code == 'provider_unavailable' and str(caught.value) == 'provider_unavailable'
+    else:
+        assert caught.value is error
     assert calls == [True] and closed == [True]
     assert options[0]['timeout'] == 60 and options[0]['max_retries'] == 0
-    records = [r for r in caplog.records if r.name == 'capabilities.provider']
+    records = [r for r in caplog.records if r.name == 'capabilities.provider' and r.getMessage().startswith('PROVIDER_FAILURE ')]
+    routes = [r for r in caplog.records if r.name == 'capabilities.provider' and r.getMessage().startswith('PROVIDER_ROUTE ')]
+    assert len(routes) == 1 and json.loads(routes[0].getMessage().split(' ', 1)[1]) == {
+        'route':'primary','reason':'configured_primary'}
     assert len(records) == 1 and records[0].exc_info is None
     message = records[0].getMessage()
     assert message.startswith('PROVIDER_FAILURE ')
@@ -301,3 +367,125 @@ def test_provider_failure_logs_only_fixed_shape_and_preserves_error_without_retr
     assert diagnostic['actor'] == (actor if actor in ('main', 'pet') else 'unknown')
     assert type(diagnostic['elapsed_ms']) is int and diagnostic['elapsed_ms'] >= 0
     assert 'PRIVATE_' not in caplog.text and 'provider.invalid' not in caplog.text
+
+
+@pytest.mark.parametrize('header,expected', [('1', 1), ('29', 29), ('300', 300),
+    (None, 30), ('0', 30), ('301', 30), ('-1', 30), ('1.5', 30), ('1e2', 30),
+    ('+20', 30), (' 20 ', 30), ('Wed, 21 Oct 2030 07:28:00 GMT', 30), ('PRIVATE_HEADER', 30)])
+def test_only_429_becomes_typed_bounded_retry_after_without_retry(monkeypatch, header, expected):
+    import httpx
+    from openai import APIStatusError
+    from capabilities.executor import CapabilityRejected
+    monkeypatch.delenv('DEEPSEEK_API_KEY', raising=False)
+    monkeypatch.delenv('OPENAI_API_KEY', raising=False)
+    request = httpx.Request('POST', 'https://provider.invalid/PRIVATE_URL')
+    headers = {} if header is None else {'Retry-After': header}
+    error = APIStatusError('PRIVATE_ERROR', response=httpx.Response(429, request=request,
+        headers=headers), body={'error': 'PRIVATE_BODY'})
+    calls = []
+    async def create(**_):
+        calls.append(True)
+        raise error
+    async def close(): pass
+    def factory(**_):
+        return SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=create)), close=close)
+    with pytest.raises(CapabilityRejected, match='^provider_rate_limited$') as caught:
+        asyncio.run(complete_and_close(RawProvider(Config(), factory), body({'type':'json_object'}), 'main'))
+    assert caught.value.retry_after_seconds == expected
+    assert calls == [True] and 'PRIVATE' not in str(caught.value)
+
+
+def test_social_deadlines_are_internal_and_keep_normal_and_game_budgets(monkeypatch):
+    monkeypatch.delenv('DEEPSEEK_API_KEY', raising=False)
+    monkeypatch.delenv('OPENAI_API_KEY', raising=False)
+    calls, options = [], []
+    async def create(**request):
+        calls.append(request)
+        return SimpleNamespace(model_dump=lambda **_: {'choices': []})
+    async def close(): pass
+    def factory(**kwargs):
+        options.append(kwargs)
+        return SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=create)), close=close)
+    provider=RawProvider(Config(),factory)
+    request=body({'type':'json_object'}); del request['response_format']
+    original=deepcopy(request)
+    async def run():
+        try:
+            await provider.complete(request,'pet',request_class='welcome')
+            await provider.complete(request,'pet',request_class='gift')
+            await provider.complete(request,'pet')
+            await provider.complete(body({'type':'json_object'}),'main')
+        finally: await provider.aclose()
+    asyncio.run(run())
+    assert [call['timeout'] for call in calls] == [3,3,20,60]
+    assert len(options)==1 and options[0]['max_retries']==0
+    assert all('request_class' not in call for call in calls)
+    assert request==original
+
+
+@pytest.mark.parametrize('timeout_kind',['total','sdk'])
+def test_welcome_timeout_is_soft_fixed_code_cancels_once_without_failure_log(monkeypatch,caplog,timeout_kind):
+    import capabilities.provider as provider
+    import httpx
+    from openai import APITimeoutError
+    from capabilities.executor import CapabilityRejected
+    monkeypatch.delenv('DEEPSEEK_API_KEY', raising=False)
+    monkeypatch.delenv('OPENAI_API_KEY', raising=False)
+    monkeypatch.setattr(provider,'WELCOME_DEADLINE_SECONDS',.01,raising=False)
+    calls, options, cancelled = [], [], []
+    async def create(**request):
+        calls.append(request)
+        if timeout_kind=='sdk':
+            raise APITimeoutError(request=httpx.Request('POST','https://private.invalid/PRIVATE_URL'))
+        try: await asyncio.Event().wait()
+        finally: cancelled.append(True)
+    async def close(): pass
+    def factory(**kwargs):
+        options.append(kwargs)
+        return SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=create)),close=close)
+    p=RawProvider(Config(),factory)
+    request=body({'type':'json_object'});del request['response_format']
+    request['messages'][0]['content']='PRIVATE_BODY PRIVATE_REASONING'
+    async def run():
+        try:
+            with pytest.raises(CapabilityRejected,match='^welcome_timeout$'):
+                await p.complete(request,'pet',request_class='welcome')
+        finally: await p.aclose()
+    with caplog.at_level(logging.WARNING,logger='capabilities.provider'):
+        asyncio.run(run())
+    assert len(calls)==1 and options[0]['timeout']==.01 and options[0]['max_retries']==0
+    assert cancelled==([True] if timeout_kind=='total' else [])
+    records=[r.getMessage() for r in caplog.records if r.name=='capabilities.provider']
+    assert len(records)==1 and records[0].startswith('PROVIDER_ROUTE ')
+    assert json.loads(records[0].split(' ',1)[1])=={'route':'primary','reason':'configured_primary'}
+    assert 'PRIVATE' not in caplog.text
+
+
+@pytest.mark.parametrize('request_class',['normal','WELCOME','',True,{}])
+def test_invalid_internal_request_class_fails_before_private_config(request_class):
+    class NoRead:
+        def get(self,*_):pytest.fail('classification cannot read private config')
+    with pytest.raises(ValueError,match='^invalid_provider_request$'):
+        asyncio.run(RawProvider(NoRead()).complete(body({'type':'json_object'}),'pet',request_class=request_class))
+
+
+def test_welcome_429_still_has_typed_retry_after_and_no_automatic_retry(monkeypatch):
+    import httpx
+    from openai import APIStatusError
+    from capabilities.provider import ProviderRateLimited
+    monkeypatch.delenv('DEEPSEEK_API_KEY', raising=False)
+    monkeypatch.delenv('OPENAI_API_KEY', raising=False)
+    calls=[]
+    async def create(**request):
+        calls.append(request)
+        raise APIStatusError('PRIVATE_ERROR',response=httpx.Response(429,
+            request=httpx.Request('POST','https://private.invalid'),headers={'Retry-After':'17'}),body={'private':'PRIVATE_BODY'})
+    async def close():pass
+    p=RawProvider(Config(),lambda **_:SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=create)),close=close))
+    async def run():
+        try:
+            with pytest.raises(ProviderRateLimited) as error:
+                await p.complete(body({'type':'json_object'}),'pet',request_class='welcome')
+            assert error.value.retry_after_seconds==17
+        finally:await p.aclose()
+    asyncio.run(run());assert len(calls)==1
